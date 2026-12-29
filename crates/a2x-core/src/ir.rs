@@ -78,7 +78,15 @@ pub enum Operand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SegBase {
+    None,
+    Fs,
+    Gs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MemAddr {
+    pub seg: SegBase,
     pub abs_base: Option<u64>,
     pub base: Option<u8>,
     pub index: Option<u8>,
@@ -290,6 +298,36 @@ pub enum IrInst {
         src_xmm: u8,
         width: Width,
     },
+    BitScan {
+        dst: u8,
+        src: Operand,
+        width: Width,
+        reverse: bool,
+        count_zeros: bool,
+    },
+    Rotate {
+        dst: u8,
+        count: Operand,
+        width: Width,
+        left: bool,
+    },
+    RepMovs {
+        elem_size: Width,
+    },
+    RepStos {
+        elem_size: Width,
+    },
+    AtomicCmpXchg {
+        addr: MemAddr,
+        src_reg: u8,
+        width: Width,
+    },
+    AtomicXadd {
+        addr: MemAddr,
+        src_reg: u8,
+        width: Width,
+    },
+    Fence,
     Nop,
 }
 
@@ -308,6 +346,9 @@ pub enum Terminator {
     },
     IndirectBranch {
         reg: u8,
+    },
+    IndirectMemBranch {
+        addr: MemAddr,
     },
     Return,
     Exit {

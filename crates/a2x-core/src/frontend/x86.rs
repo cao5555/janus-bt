@@ -8,7 +8,7 @@
 use crate::frontend::GuestFrontend;
 use crate::ir::{
     AluBinOp, BasicBlock, CondCode, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, MemOrder,
-    Operand, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
+    Operand, SegBase, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
 };
 use crate::state::{EXIT_HALT, EXIT_INT, EXIT_SYSCALL, EXIT_UNIMPL, REG_RAX, REG_RBP, REG_RSP};
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
@@ -377,6 +377,9 @@ impl GuestFrontend for X86Frontend {
                         } else if inst.op_kind(0) == OpKind::Register {
                             let reg = reg_index(inst.op_register(0))?;
                             term = Terminator::IndirectBranch { reg };
+                        } else if inst.op_kind(0) == OpKind::Memory {
+                            let addr = extract_mem_addr(inst)?;
+                            term = Terminator::IndirectMemBranch { addr };
                         } else {
                             term = Terminator::Exit {
                                 next_rip: va,
@@ -397,6 +400,9 @@ impl GuestFrontend for X86Frontend {
                         } else if inst.op_kind(0) == OpKind::Register {
                             let reg = reg_index(inst.op_register(0))?;
                             term = Terminator::IndirectBranch { reg };
+                        } else if inst.op_kind(0) == OpKind::Memory {
+                            let addr = extract_mem_addr(inst)?;
+                            term = Terminator::IndirectMemBranch { addr };
                         } else {
                             term = Terminator::Exit {
                                 next_rip: va,
@@ -436,7 +442,65 @@ impl GuestFrontend for X86Frontend {
                         };
                         break;
                     }
+                    // --- Atomics, Fences, String ops, BitScan, Rotate ---
+                    Mnemonic::Cmpxchg => {
+                        let addr = extract_mem_addr(inst)?;
+                        let width = mem_width(inst);
+                        let src_reg = reg_index(inst.op_register(1))?;
+                        insts.push(IrInst::AtomicCmpXchg {
+                            addr,
+                            src_reg,
+                            width,
+                        });
+                    }
+                    Mnemonic::Xadd => {
+                        let addr = extract_mem_addr(inst)?;
+                        let width = mem_width(inst);
+                        let src_reg = reg_index(inst.op_register(1))?;
+                        insts.push(IrInst::AtomicXadd {
+                            addr,
+                            src_reg,
+                            width,
+                        });
+                    }
+                    Mnemonic::Mfence | Mnemonic::Lfence | Mnemonic::Sfence => {
+                        insts.push(IrInst::Fence);
+                    }
+                    Mnemonic::Pause => insts.push(IrInst::Nop),
+                    Mnemonic::Movsb => insts.push(IrInst::RepMovs { elem_size: Width::B8 }),
+                    Mnemonic::Movsw => insts.push(IrInst::RepMovs { elem_size: Width::B16 }),
+                    Mnemonic::Movsq => insts.push(IrInst::RepMovs { elem_size: Width::B64 }),
+                    Mnemonic::Stosb => insts.push(IrInst::RepStos { elem_size: Width::B8 }),
+                    Mnemonic::Stosw => insts.push(IrInst::RepStos { elem_size: Width::B16 }),
+                    Mnemonic::Stosd => insts.push(IrInst::RepStos { elem_size: Width::B32 }),
+                    Mnemonic::Stosq => insts.push(IrInst::RepStos { elem_size: Width::B64 }),
+                    Mnemonic::Bsf | Mnemonic::Bsr | Mnemonic::Tzcnt | Mnemonic::Lzcnt => {
+                        let dst = reg_index(inst.op_register(0))?;
+                        let width = reg_width(inst.op_register(0));
+                        let src = extract_operand_or_mem(inst, 1, width)?;
+                        insts.push(IrInst::BitScan {
+                            dst,
+                            src,
+                            width,
+                            reverse: matches!(m, Mnemonic::Bsr | Mnemonic::Lzcnt),
+                            count_zeros: matches!(m, Mnemonic::Tzcnt | Mnemonic::Lzcnt),
+                        });
+                    }
+                    Mnemonic::Rol | Mnemonic::Ror => {
+                        let dst = reg_index(inst.op_register(0))?;
+                        let width = reg_width(inst.op_register(0));
+                        let count = extract_operand(inst, 1, width)?;
+                        insts.push(IrInst::Rotate {
+                            dst,
+                            count,
+                            width,
+                            left: m == Mnemonic::Rol,
+                        });
+                    }
                     // --- SSE / SSE2 scalar FP & 128-bit SIMD ---
+                    Mnemonic::Movsd if inst.op_kind(0) == OpKind::MemoryESDI => {
+                        insts.push(IrInst::RepMovs { elem_size: Width::B32 });
+                    }
                     Mnemonic::Movsd => lift_xmm_mov(inst, SimdElem::F64, &mut insts)?,
                     Mnemonic::Movss => lift_xmm_mov(inst, SimdElem::F32, &mut insts)?,
                     Mnemonic::Movaps
@@ -706,8 +770,14 @@ fn lift_imul(inst: &Instruction, insts: &mut Vec<IrInst>) -> Result<(), String> 
 }
 
 fn extract_mem_addr(inst: &Instruction) -> Result<MemAddr, String> {
+    let seg = match inst.segment_prefix() {
+        Register::FS => SegBase::Fs,
+        Register::GS => SegBase::Gs,
+        _ => SegBase::None,
+    };
     if inst.memory_base() == Register::RIP || inst.memory_base() == Register::EIP {
         return Ok(MemAddr {
+            seg,
             abs_base: Some(inst.ip_rel_memory_address()),
             base: None,
             index: None,
@@ -728,6 +798,7 @@ fn extract_mem_addr(inst: &Instruction) -> Result<MemAddr, String> {
     let scale = inst.memory_index_scale() as u8;
     let disp = inst.memory_displacement64() as i32;
     Ok(MemAddr {
+        seg,
         abs_base: None,
         base,
         index,

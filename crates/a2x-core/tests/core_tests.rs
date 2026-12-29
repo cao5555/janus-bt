@@ -312,3 +312,91 @@ fn test_sse2_packed_128bit_simd() {
     }
     assert_eq!(st.xmm[3], [0, 0]);
 }
+
+#[test]
+fn test_lse_atomics_cmpxchg_and_xadd() {
+    let mut slot: u64 = 100;
+    // lock cmpxchg [rdi], rsi  (expects rax==100 -> writes 200, rax stays 100)
+    // lock cmpxchg [rdi], rdx  (expects rax==100 -> fails, rax becomes 200, mem stays 200)
+    // lock xadd [rdi], rcx     (adds 5 -> mem becomes 205, rcx becomes old 200)
+    // mfence
+    // ret
+    let code = vec![
+        0xF0, 0x48, 0x0F, 0xB1, 0x37, // lock cmpxchg [rdi], rsi
+        0xF0, 0x48, 0x0F, 0xB1, 0x17, // lock cmpxchg [rdi], rdx
+        0xF0, 0x48, 0x0F, 0xC1, 0x0F, // lock xadd [rdi], rcx
+        0x0F, 0xAE, 0xF0,             // mfence
+        0xC3,                         // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0x9000, 0x9000, GuestArch::X86_64).unwrap();
+    let mut st = CpuState::new(0x9000, false);
+    st.regs[REG_RDI as usize] = (&mut slot as *mut u64) as u64;
+    st.regs[REG_RAX as usize] = 100;
+    st.regs[REG_RSI as usize] = 200;
+    st.regs[REG_RDX as usize] = 999;
+    st.regs[REG_RCX as usize] = 5;
+    reg.execute_once(&mut st);
+    assert_eq!(slot, 205);
+    assert_eq!(st.regs[REG_RAX as usize], 200);
+    assert_eq!(st.regs[REG_RCX as usize], 200);
+}
+
+#[test]
+fn test_rep_movsb_and_rep_stosb() {
+    let src = b"Hello a2x REP MOVSB!";
+    let mut dst = vec![0u8; src.len()];
+    let mut fill = vec![0u8; 16];
+    // rep movsb; mov rdi, rdx; mov rcx, 16; mov al, 0x5A; rep stosb; ret
+    let code = vec![
+        0xF3, 0xA4,                   // rep movsb
+        0x48, 0x89, 0xD7,             // mov rdi, rdx
+        0xB9, 16, 0, 0, 0,            // mov ecx, 16
+        0xB0, 0x5A,                   // mov al, 0x5A
+        0xF3, 0xAA,                   // rep stosb
+        0xC3,                         // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0xA000, 0xA000, GuestArch::X86_64).unwrap();
+    let mut st = CpuState::new(0xA000, false);
+    st.regs[REG_RSI as usize] = src.as_ptr() as u64;
+    st.regs[REG_RDI as usize] = dst.as_mut_ptr() as u64;
+    st.regs[REG_RCX as usize] = src.len() as u64;
+    st.regs[REG_RDX as usize] = fill.as_mut_ptr() as u64;
+    reg.execute_once(&mut st);
+    assert_eq!(&dst[..], &src[..]);
+    assert_eq!(fill, vec![0x5Au8; 16]);
+}
+
+#[test]
+fn test_fs_tls_bitscan_rotate_and_indirect_mem_jmp() {
+    let tls_block: [u64; 2] = [0x1111_2222_3333_4444, 0xCAFE_BABE_DEAD_BEEF];
+    let target_va: u64 = 0xB020;
+    let code = vec![
+        // @ 0xB000: mov rax, fs:[8]; bsf rbx, rcx; bsr rdx, rcx; ror esi, 4; jmp [rdi]
+        0x64, 0x48, 0x8B, 0x04, 0x25, 0x08, 0x00, 0x00, 0x00, // mov rax, fs:[8] (9B)
+        0x48, 0x0F, 0xBC, 0xD9,                               // bsf rbx, rcx (4B)
+        0x48, 0x0F, 0xBD, 0xD1,                               // bsr rdx, rcx (4B)
+        0xC1, 0xCE, 0x04,                                     // ror esi, 4 (3B)
+        0xFF, 0x27,                                           // jmp [rdi] (2B) -> @ 0xB016
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // pad to 0xB020
+        // @ 0xB020: add rax, 1; ret
+        0x48, 0x83, 0xC0, 0x01,
+        0xC3,
+    ];
+    let mut stack = vec![0u8; 4096];
+    stack[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let mut st = CpuState::new(0xB000, false);
+    st.fs_base = tls_block.as_ptr() as u64;
+    st.regs[REG_RCX as usize] = 0b1010_0000; // bit 5 .. bit 7
+    st.regs[REG_RSI as usize] = 0x1234_5678;
+    st.regs[REG_RDI as usize] = (&target_va as *const u64) as u64;
+    st.regs[REG_RSP as usize] = stack.as_ptr() as u64 + 4080;
+    eng.call_guest_fn(&code, 0xB000, GuestArch::X86_64, &mut st).unwrap();
+    assert_eq!(st.regs[REG_RAX as usize], 0xCAFE_BABE_DEAD_BEF0);
+    assert_eq!(st.regs[REG_RBX as usize], 5);
+    assert_eq!(st.regs[REG_RDX as usize], 7);
+    assert_eq!(st.regs[REG_RSI as usize] as u32, 0x8123_4567);
+}

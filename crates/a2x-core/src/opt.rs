@@ -51,6 +51,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 }
                 Terminator::DirectBranchExt { .. }
                 | Terminator::IndirectBranch { .. }
+                | Terminator::IndirectMemBranch { .. }
                 | Terminator::Return
                 | Terminator::Exit { .. } => true,
             };
@@ -58,7 +59,12 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             for inst in b.insts.iter().rev() {
                 match inst {
                     IrInst::CMov { .. } | IrInst::SetCc { .. } => out = true,
-                    IrInst::Cmp { .. } | IrInst::Test { .. } | IrInst::XmmCmp { .. } => out = false,
+                    IrInst::Cmp { .. }
+                    | IrInst::Test { .. }
+                    | IrInst::XmmCmp { .. }
+                    | IrInst::AtomicCmpXchg { .. }
+                    | IrInst::AtomicXadd { .. }
+                    | IrInst::BitScan { .. } => out = false,
                     IrInst::Neg { .. } => out = false,
                     IrInst::Alu { op, .. } | IrInst::AluMem { op, .. } if op_clobbers_flags(*op) => {
                         out = false;
@@ -84,6 +90,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             Terminator::CondBranch { .. }
             | Terminator::DirectBranchExt { .. }
             | Terminator::IndirectBranch { .. }
+            | Terminator::IndirectMemBranch { .. }
             | Terminator::Return
             | Terminator::Exit { .. } => true,
         };
@@ -92,7 +99,12 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 IrInst::CMov { .. } | IrInst::SetCc { .. } => {
                     live = true;
                 }
-                IrInst::Cmp { .. } | IrInst::Test { .. } | IrInst::XmmCmp { .. } => {
+                IrInst::Cmp { .. }
+                | IrInst::Test { .. }
+                | IrInst::XmmCmp { .. }
+                | IrInst::AtomicCmpXchg { .. }
+                | IrInst::AtomicXadd { .. }
+                | IrInst::BitScan { .. } => {
                     live = false;
                 }
                 IrInst::Neg { set_flags, .. } => {

@@ -3,8 +3,8 @@
 use a2x_core::ir::GuestArch;
 use a2x_core::runtime::SyscallHandler;
 use a2x_core::state::{
-    CpuState, REG_RAX, REG_RBX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, SENTINEL_RETURN_VA,
-    SENTINEL_RETURN_VA_32,
+    CpuState, REG_R10, REG_R8, REG_R9, REG_RAX, REG_RBX, REG_RCX, REG_RDI, REG_RDX, REG_RSI,
+    SENTINEL_RETURN_VA, SENTINEL_RETURN_VA_32,
 };
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -253,6 +253,109 @@ impl SyscallHandler for LinuxSyscallHandler {
                 state.regs[REG_RAX as usize] = len as u64;
                 Ok(true)
             }
+            3 => {
+                // close(fd)
+                #[cfg(unix)]
+                {
+                    extern "C" {
+                        fn close(fd: i32) -> i32;
+                    }
+                    let fd = state.regs[REG_RDI as usize] as i32;
+                    let r = if fd > 2 { unsafe { close(fd) } } else { 0 };
+                    state.regs[REG_RAX as usize] = r as i64 as u64;
+                }
+                #[cfg(not(unix))]
+                {
+                    state.regs[REG_RAX as usize] = 0;
+                }
+                Ok(true)
+            }
+            8 => {
+                // lseek(fd, offset, whence)
+                #[cfg(unix)]
+                {
+                    extern "C" {
+                        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+                    }
+                    let r = unsafe {
+                        lseek(
+                            state.regs[REG_RDI as usize] as i32,
+                            state.regs[REG_RSI as usize] as i64,
+                            state.regs[REG_RDX as usize] as i32,
+                        )
+                    };
+                    state.regs[REG_RAX as usize] = r as u64;
+                }
+                #[cfg(not(unix))]
+                {
+                    state.regs[REG_RAX as usize] = (-38i64) as u64;
+                }
+                Ok(true)
+            }
+            9 => {
+                // mmap(addr, len, prot, flags, fd, off)
+                extern "C" {
+                    fn mmap(
+                        addr: *mut u8,
+                        len: usize,
+                        prot: i32,
+                        flags: i32,
+                        fd: i32,
+                        off: i64,
+                    ) -> *mut u8;
+                }
+                let addr = state.regs[REG_RDI as usize] as *mut u8;
+                let len = state.regs[REG_RSI as usize] as usize;
+                let prot = state.regs[REG_RDX as usize] as i32;
+                let flags = state.regs[REG_R10 as usize] as i32;
+                let fd = state.regs[REG_R8 as usize] as i32;
+                let off = state.regs[REG_R9 as usize] as i64;
+                let host_flags = if cfg!(target_os = "macos") {
+                    let mut f = flags & 0x0013; // MAP_SHARED | MAP_PRIVATE | MAP_FIXED
+                    if (flags & 0x20) != 0 {
+                        f |= 0x1000; // macOS MAP_ANON
+                    }
+                    f
+                } else {
+                    flags
+                };
+                let p = unsafe { mmap(addr, len, prot, host_flags, fd, off) };
+                if (p as isize) == -1 {
+                    state.regs[REG_RAX as usize] = (-12i64) as u64; // -ENOMEM
+                } else {
+                    state.regs[REG_RAX as usize] = p as u64;
+                }
+                Ok(true)
+            }
+            10 => {
+                // mprotect(addr, len, prot)
+                extern "C" {
+                    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+                }
+                let r = unsafe {
+                    mprotect(
+                        state.regs[REG_RDI as usize] as *mut u8,
+                        state.regs[REG_RSI as usize] as usize,
+                        state.regs[REG_RDX as usize] as i32,
+                    )
+                };
+                state.regs[REG_RAX as usize] = r as i64 as u64;
+                Ok(true)
+            }
+            11 => {
+                // munmap(addr, len)
+                extern "C" {
+                    fn munmap(addr: *mut u8, len: usize) -> i32;
+                }
+                let r = unsafe {
+                    munmap(
+                        state.regs[REG_RDI as usize] as *mut u8,
+                        state.regs[REG_RSI as usize] as usize,
+                    )
+                };
+                state.regs[REG_RAX as usize] = r as i64 as u64;
+                Ok(true)
+            }
             12 => {
                 // brk(addr)
                 let req = state.regs[REG_RDI as usize];
@@ -260,6 +363,34 @@ impl SyscallHandler for LinuxSyscallHandler {
                     self.brk_cur = req;
                 }
                 state.regs[REG_RAX as usize] = self.brk_cur;
+                Ok(true)
+            }
+            13 | 14 => {
+                // rt_sigaction / rt_sigprocmask (minimal stub for runtime bootstrap)
+                state.regs[REG_RAX as usize] = 0;
+                Ok(true)
+            }
+            20 => {
+                // writev(fd, iov, iovcnt)
+                let fd = state.regs[REG_RDI as usize] as i32;
+                let iov_ptr = state.regs[REG_RSI as usize] as *const [u64; 2];
+                let iov_cnt = state.regs[REG_RDX as usize] as usize;
+                let mut total = 0u64;
+                use std::io::Write;
+                for i in 0..iov_cnt {
+                    let entry = unsafe { *iov_ptr.add(i) };
+                    let bytes = unsafe { std::slice::from_raw_parts(entry[0] as *const u8, entry[1] as usize) };
+                    if fd == 1 || fd == 2 {
+                        self.stdout_capture.extend_from_slice(bytes);
+                        if fd == 1 {
+                            let _ = std::io::stdout().write_all(bytes);
+                        } else {
+                            let _ = std::io::stderr().write_all(bytes);
+                        }
+                    }
+                    total += entry[1];
+                }
+                state.regs[REG_RAX as usize] = total;
                 Ok(true)
             }
             39 => {
@@ -271,6 +402,62 @@ impl SyscallHandler for LinuxSyscallHandler {
                 // exit / exit_group
                 self.exit_code = Some(state.regs[REG_RDI as usize] as i32);
                 Ok(false)
+            }
+            63 => {
+                // uname(buf) - 5 fields * 65 bytes
+                let buf = state.regs[REG_RDI as usize] as *mut u8;
+                if !buf.is_null() {
+                    unsafe {
+                        std::ptr::write_bytes(buf, 0, 65 * 5);
+                        for (idx, val) in [
+                            (0usize, b"Linux".as_slice()),
+                            (65, b"a2x".as_slice()),
+                            (130, b"6.1.0-a2x".as_slice()),
+                            (195, b"#1 SMP a2x".as_slice()),
+                            (260, b"x86_64".as_slice()),
+                        ] {
+                            std::ptr::copy_nonoverlapping(val.as_ptr(), buf.add(idx), val.len());
+                        }
+                    }
+                }
+                state.regs[REG_RAX as usize] = 0;
+                Ok(true)
+            }
+            158 => {
+                // arch_prctl(code, addr)
+                let code = state.regs[REG_RDI as usize];
+                let addr = state.regs[REG_RSI as usize];
+                match code {
+                    0x1002 => {
+                        state.fs_base = addr;
+                        state.regs[REG_RAX as usize] = 0;
+                    }
+                    0x1001 => {
+                        state.gs_base = addr;
+                        state.regs[REG_RAX as usize] = 0;
+                    }
+                    0x1003 => {
+                        if addr != 0 {
+                            unsafe { (addr as *mut u64).write(state.fs_base) };
+                        }
+                        state.regs[REG_RAX as usize] = 0;
+                    }
+                    0x1004 => {
+                        if addr != 0 {
+                            unsafe { (addr as *mut u64).write(state.gs_base) };
+                        }
+                        state.regs[REG_RAX as usize] = 0;
+                    }
+                    _ => {
+                        state.regs[REG_RAX as usize] = (-22i64) as u64; // -EINVAL
+                    }
+                }
+                Ok(true)
+            }
+            186 | 218 => {
+                // gettid / set_tid_address
+                state.regs[REG_RAX as usize] = std::process::id() as u64;
+                Ok(true)
             }
             228 => {
                 // clock_gettime(clk_id, tp)
@@ -285,6 +472,43 @@ impl SyscallHandler for LinuxSyscallHandler {
                     }
                 }
                 state.regs[REG_RAX as usize] = 0;
+                Ok(true)
+            }
+            257 => {
+                // openat(dirfd, pathname, flags, mode)
+                #[cfg(unix)]
+                {
+                    extern "C" {
+                        fn open(path: *const std::ffi::c_char, oflag: i32, ...) -> i32;
+                    }
+                    let path_ptr = state.regs[REG_RSI as usize] as *const std::ffi::c_char;
+                    let flags = state.regs[REG_RDX as usize] as i32;
+                    let mode = state.regs[REG_R10 as usize] as u32;
+                    let fd = unsafe { open(path_ptr, flags, mode) };
+                    state.regs[REG_RAX as usize] = fd as i64 as u64;
+                }
+                #[cfg(not(unix))]
+                {
+                    state.regs[REG_RAX as usize] = (-2i64) as u64;
+                }
+                Ok(true)
+            }
+            273 => {
+                // set_robust_list
+                state.regs[REG_RAX as usize] = 0;
+                Ok(true)
+            }
+            318 => {
+                // getrandom(buf, buflen, flags)
+                let buf = state.regs[REG_RDI as usize] as *mut u8;
+                let len = state.regs[REG_RSI as usize] as usize;
+                let mut filled = 0usize;
+                if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                    use std::io::Read;
+                    let slice = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+                    filled = f.read(slice).unwrap_or(0);
+                }
+                state.regs[REG_RAX as usize] = filled as u64;
                 Ok(true)
             }
             other => Err(format!("unimplemented Linux x86_64 syscall {other}")),

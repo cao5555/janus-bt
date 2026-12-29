@@ -18,11 +18,12 @@ use crate::backend::{CompiledCode, HostBackend};
 use crate::caps::TargetCaps;
 use crate::ir::{
     AluBinOp, CondCode, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand,
-    SideTableEntry, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
+    SegBase, SideTableEntry, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
 };
 use crate::state::{
     EXIT_BRANCH, EXIT_INT, EXIT_RETURN, EXIT_SYSCALL, OFF_EXIT_IMM, OFF_EXIT_REASON,
-    OFF_IBC_HITS, OFF_IBC_PTR, OFF_RIP, OFF_XMM, REG_RAX, REG_RDX, REG_RSP,
+    OFF_FS_BASE, OFF_GS_BASE, OFF_IBC_HITS, OFF_IBC_PTR, OFF_RIP, OFF_XMM, REG_RAX, REG_RCX,
+    REG_RDI, REG_RDX, REG_RSI, REG_RSP,
 };
 
 const SCR0: u32 = 16;
@@ -467,6 +468,97 @@ impl HostBackend for Arm64Backend {
                     } => {
                         em.emit(fmov_fp_to_gpr(width.is_64(), dst_gpr as u32, src_xmm as u32));
                     }
+                    IrInst::BitScan {
+                        dst,
+                        src,
+                        width,
+                        reverse,
+                        count_zeros,
+                    } => {
+                        let is64 = width.is_64();
+                        let d = dst as u32;
+                        let s = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
+                        if !reverse {
+                            em.emit(rbit(is64, SCR1, s));
+                            em.emit(clz(is64, d, SCR1));
+                        } else if count_zeros {
+                            em.emit(clz(is64, d, s));
+                        } else {
+                            // BSR: (bits - 1) - clz(src)
+                            em.emit(clz(is64, SCR1, s));
+                            em.emit_mov_imm32(SCR2, if is64 { 63 } else { 31 });
+                            em.emit(sub_reg(is64, false, d, SCR2, SCR1));
+                        }
+                    }
+                    IrInst::Rotate {
+                        dst,
+                        count,
+                        width,
+                        left,
+                    } => {
+                        let is64 = width.is_64();
+                        let d = dst as u32;
+                        let cnt = em.load_operand(SCR0, count, width, MemOrder::Tso, caps);
+                        if left {
+                            em.emit(sub_reg(is64, false, SCR1, XZR, cnt));
+                            em.emit(rorv_reg(is64, d, d, SCR1));
+                        } else {
+                            em.emit(rorv_reg(is64, d, d, cnt));
+                        }
+                    }
+                    IrInst::RepMovs { elem_size } => {
+                        let rcx = REG_RCX as u32;
+                        let rsi = REG_RSI as u32;
+                        let rdi = REG_RDI as u32;
+                        let step = elem_size.bytes();
+                        // loop: cbz rcx, +7; ldr scr0, [rsi]; str scr0, [rdi]; add rsi; add rdi; sub rcx; b -6
+                        em.emit(encode_branch(FixupKind::Cbz(rcx), 7));
+                        em.emit(ldr_uimm0(elem_size, SCR0, rsi));
+                        em.emit(str_uimm0(elem_size, SCR0, rdi));
+                        em.emit(add_imm12(true, false, rsi, rsi, step));
+                        em.emit(add_imm12(true, false, rdi, rdi, step));
+                        em.emit(sub_imm12(true, false, rcx, rcx, 1));
+                        em.emit(encode_branch(FixupKind::B, -6));
+                    }
+                    IrInst::RepStos { elem_size } => {
+                        let rax = REG_RAX as u32;
+                        let rcx = REG_RCX as u32;
+                        let rdi = REG_RDI as u32;
+                        let step = elem_size.bytes();
+                        // loop: cbz rcx, +5; str rax, [rdi]; add rdi; sub rcx; b -4
+                        em.emit(encode_branch(FixupKind::Cbz(rcx), 5));
+                        em.emit(str_uimm0(elem_size, rax, rdi));
+                        em.emit(add_imm12(true, false, rdi, rdi, step));
+                        em.emit(sub_imm12(true, false, rcx, rcx, 1));
+                        em.emit(encode_branch(FixupKind::B, -4));
+                    }
+                    IrInst::AtomicCmpXchg {
+                        addr,
+                        src_reg,
+                        width,
+                    } => {
+                        let is64 = width.is_64();
+                        let rax = REG_RAX as u32;
+                        em.emit_addr(SCR0, addr);
+                        em.emit(mov_reg(is64, SCR1, rax));
+                        em.emit(casal(width, SCR1, src_reg as u32, SCR0));
+                        em.emit(sub_reg(is64, true, XZR, SCR1, rax)); // ZF=1 if equal
+                        em.emit(mov_reg(is64, rax, SCR1));
+                    }
+                    IrInst::AtomicXadd {
+                        addr,
+                        src_reg,
+                        width,
+                    } => {
+                        let is64 = width.is_64();
+                        em.emit_addr(SCR0, addr);
+                        em.emit(ldaddal(width, src_reg as u32, SCR1, SCR0));
+                        em.emit(add_reg(is64, true, XZR, SCR1, src_reg as u32));
+                        em.emit(mov_reg(is64, src_reg as u32, SCR1));
+                    }
+                    IrInst::Fence => {
+                        em.emit(0xD503_3BBF); // DMB ISH
+                    }
                 }
             }
 
@@ -515,6 +607,16 @@ impl HostBackend for Arm64Backend {
                 }
                 Terminator::IndirectBranch { reg } => {
                     em.emit(mov_reg(true, SCR0, reg as u32));
+                    let wi = em.words.len();
+                    em.emit(0x1400_0000);
+                    ibc_fixups.push(LabelFixup {
+                        word_idx: wi,
+                        kind: FixupKind::B,
+                    });
+                }
+                Terminator::IndirectMemBranch { addr } => {
+                    em.emit_addr(SCR0, addr);
+                    em.emit(ldr_uimm0(ptr_w, SCR0, SCR0));
                     let wi = em.words.len();
                     em.emit(0x1400_0000);
                     ibc_fixups.push(LabelFixup {
@@ -682,28 +784,39 @@ impl Emitter {
     fn emit_addr(&mut self, dst: u32, addr: MemAddr) {
         if let Some(abs) = addr.abs_base {
             self.emit_mov_imm64(dst, abs);
-            return;
+        } else {
+            match addr.base {
+                Some(b) => self.emit(mov_reg(true, dst, b as u32)),
+                None => self.emit(movz(true, dst, 0, 0)),
+            }
+            if let Some(idx) = addr.index {
+                let sh = match addr.scale {
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    _ => 0,
+                };
+                self.emit(add_reg_lsl(true, dst, dst, idx as u32, sh));
+            }
+            if addr.disp > 0 && addr.disp <= 0xFFF {
+                self.emit(add_imm12(true, false, dst, dst, addr.disp as u32));
+            } else if addr.disp < 0 && (-addr.disp) <= 0xFFF {
+                self.emit(sub_imm12(true, false, dst, dst, (-addr.disp) as u32));
+            } else if addr.disp != 0 {
+                self.emit_mov_imm64(SCR2, addr.disp as i64 as u64);
+                self.emit(add_reg(true, false, dst, dst, SCR2));
+            }
         }
-        match addr.base {
-            Some(b) => self.emit(mov_reg(true, dst, b as u32)),
-            None => self.emit(movz(true, dst, 0, 0)),
-        }
-        if let Some(idx) = addr.index {
-            let sh = match addr.scale {
-                2 => 1,
-                4 => 2,
-                8 => 3,
-                _ => 0,
-            };
-            self.emit(add_reg_lsl(true, dst, dst, idx as u32, sh));
-        }
-        if addr.disp > 0 && addr.disp <= 0xFFF {
-            self.emit(add_imm12(true, false, dst, dst, addr.disp as u32));
-        } else if addr.disp < 0 && (-addr.disp) <= 0xFFF {
-            self.emit(sub_imm12(true, false, dst, dst, (-addr.disp) as u32));
-        } else if addr.disp != 0 {
-            self.emit_mov_imm64(SCR2, addr.disp as i64 as u64);
-            self.emit(add_reg(true, false, dst, dst, SCR2));
+        match addr.seg {
+            SegBase::Fs => {
+                self.emit(ldr_uimm(Width::B64, SCR2, STATE_PTR, OFF_FS_BASE));
+                self.emit(add_reg(true, false, dst, dst, SCR2));
+            }
+            SegBase::Gs => {
+                self.emit(ldr_uimm(Width::B64, SCR2, STATE_PTR, OFF_GS_BASE));
+                self.emit(add_reg(true, false, dst, dst, SCR2));
+            }
+            SegBase::None => {}
         }
     }
 
@@ -1103,4 +1216,26 @@ fn fmov_fp_to_gpr(is64: bool, rd: u32, vn: u32) -> u32 {
     } else {
         0x1E26_0000 | (vn << 5) | rd
     }
+}
+
+// --- Bit manipulation & ARMv8.1 LSE atomic helpers ---
+
+fn clz(is64: bool, rd: u32, rn: u32) -> u32 {
+    sf(is64) | 0x5AC0_1000 | (rn << 5) | rd
+}
+
+fn rbit(is64: bool, rd: u32, rn: u32) -> u32 {
+    sf(is64) | 0x5AC0_0000 | (rn << 5) | rd
+}
+
+fn rorv_reg(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    sf(is64) | 0x1AC0_2C00 | (rm << 16) | (rn << 5) | rd
+}
+
+fn casal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
+    (size_bits(w) << 30) | 0x08E0_FC00 | (rs << 16) | (rn << 5) | rt
+}
+
+fn ldaddal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
+    (size_bits(w) << 30) | 0x38E0_0000 | (rs << 16) | (rn << 5) | rt
 }
