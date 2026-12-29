@@ -878,6 +878,7 @@ impl X86Frontend {
                     Mnemonic::Pand | Mnemonic::Andps | Mnemonic::Andpd => {
                         lift_xmm_bit(inst, SimdBitOp::And, &mut insts)?
                     }
+                    Mnemonic::Pandn => lift_xmm_bit(inst, SimdBitOp::AndNot, &mut insts)?,
                     Mnemonic::Por | Mnemonic::Orps | Mnemonic::Orpd => {
                         lift_xmm_bit(inst, SimdBitOp::Or, &mut insts)?
                     }

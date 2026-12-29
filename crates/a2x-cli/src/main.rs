@@ -5,6 +5,7 @@ use a2x_core::runtime::{EngineConfig, ExecutionEngine};
 use a2x_core::state::{
     CpuState, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP, SENTINEL_RETURN_VA,
 };
+use a2x_os::darwin_macho::MappedMachO;
 use a2x_os::linux_elf::{LinuxSyscallHandler, MappedElf};
 use a2x_thunk::{BuiltinThunk, ThunkRegistry};
 use std::env;
@@ -35,6 +36,7 @@ fn main() {
             cmd_bench(iters);
         }
         "run" => cmd_run(&args[2..]),
+        "macho-info" => cmd_macho_info(&args[2..]),
         "-h" | "--help" => print_usage(),
         _ => cmd_run(&args[1..]),
     }
@@ -45,6 +47,7 @@ fn print_usage() {
     println!("Usage:");
     println!("  a2x info");
     println!("  a2x bench [--iters N]");
+    println!("  a2x macho-info <mach-o>");
     println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--no-sched] [--aot-cache <dir>] [--dump-ir] <elf>");
 }
 
@@ -491,6 +494,42 @@ fn cmd_bench(iters: u64) {
     let _ = BuiltinThunk::Memcpy;
     println!("\n[THUNK] native memcpy verified (calls={})", thunks.calls_memcpy);
     let _ = fs::remove_dir_all(&cache_dir);
+}
+
+fn cmd_macho_info(args: &[String]) {
+    let Some(path) = args.first() else {
+        print_usage();
+        std::process::exit(2);
+    };
+    let data = fs::read(path).expect("failed to read Mach-O");
+    let mapped = MappedMachO::from_bytes(&data).expect("failed to parse/map Mach-O");
+    let m = &mapped.macho;
+    println!("Mach-O    : {path}");
+    println!("Arch      : {:?} (arm64e={})", m.arch, m.is_arm64e);
+    println!("Entry VA  : 0x{:x} (mapped=0x{:x})", m.entry_va, mapped.initial_pc);
+    println!(
+        "VM Range  : 0x{:x}..0x{:x} (guest_base=0x{:x}, align=0x{:x})",
+        m.min_vmaddr,
+        m.max_vmaddr,
+        mapped.guest_base,
+        mapped.guest_base & 0xFFF
+    );
+    println!("Segments  : {}", m.segments.len());
+    for s in &m.segments {
+        println!(
+            "  {:<14} vm=0x{:09x}..0x{:09x} file=0x{:x} ({} B)",
+            s.name,
+            s.vmaddr,
+            s.vmaddr + s.vmsize,
+            s.fileoff,
+            s.filesize
+        );
+    }
+    println!("Symbols   : {}", m.symbols.len());
+    println!("Dylibs    : {}", m.dylibs.len());
+    for d in &m.dylibs {
+        println!("  - {d}");
+    }
 }
 
 fn cmd_run(args: &[String]) {

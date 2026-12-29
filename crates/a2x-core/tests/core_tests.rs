@@ -1452,3 +1452,51 @@ fn test_arm64_to_x86_64_win64_abi_and_encoding() {
     assert!(saw_xmm6_save, "Win64 prologue must save callee-saved XMM6..XMM15");
     assert!(saw_sub_168, "Win64 prologue must allocate 168B (160B XMM + 8B align)");
 }
+
+#[test]
+fn test_arm64_to_x86_64_roundtrip_csinc_csneg_msub_umulh_udiv_shifted() {
+    // Tests real Apple clang -O3 ARM64 idioms:
+    //   cmp x0, x1
+    //   csinc x2, x0, x1, hi     (0x9A81_8402) -> if x0 > x1 { x0 } else { x1 + 1 }
+    //   csinv x3, x0, x1, hi     (0xDA81_8003) -> if x0 > x1 { x0 } else { !x1 }
+    //   csneg x4, x0, x1, hi     (0xDA81_8404) -> if x0 > x1 { x0 } else { -x1 }
+    //   msub  x5, x0, x1, x2     (0x9B01_8805) -> x2 - x0 * x1
+    //   umulh x6, x0, x1         (0x9BC1_7C06)
+    //   udiv  x7, x1, x0         (0x9AC0_0827)
+    //   eor   x8, x0, x1, lsr #3 (0xCA41_0C08)
+    //   sbfx  w9, w0, #0, #1     (0x1300_0009)
+    //   ret                      (0xD65F_03C0)
+    let code = arm64_words_to_bytes(&[
+        0xEB01_001F,
+        0x9A81_8402,
+        0xDA81_8003,
+        0xDA81_8404,
+        0x9B01_8805,
+        0x9BC1_7C06,
+        0x9AC0_0827,
+        0xCA41_0C08,
+        0x1300_0009,
+        0xD65F_03C0,
+    ]);
+    let eng = ExecutionEngine::new(EngineConfig::default());
+    let (compiled, _) = eng
+        .compile_arm64_to_x86_64(&code, 0x1000, 0x1000, a2x_core::backend::X86HostAbi::SysV)
+        .expect("ARM64 -> x86_64 compile failed");
+    assert_valid_x86_64_code(&compiled.code);
+
+    let mut st = CpuState::new(0x1000, false);
+    st.set_arm64_reg(0, 5);
+    st.set_arm64_reg(1, 23);
+    st.set_arm64_reg(30, 0xCAFE_0000);
+    run_x86_64_sysv_roundtrip(&compiled.code, &mut st);
+
+    // 5 <= 23 -> false branch taken for all CS*
+    assert_eq!(st.arm64_reg(2), 24);
+    assert_eq!(st.arm64_reg(3), !23u64);
+    assert_eq!(st.arm64_reg(4), (!23u64).wrapping_add(1));
+    assert_eq!(st.arm64_reg(5), 24u64.wrapping_sub(5 * 23));
+    assert_eq!(st.arm64_reg(6), ((5u128 * 23u128) >> 64) as u64);
+    assert_eq!(st.arm64_reg(7), 23 / 5);
+    assert_eq!(st.arm64_reg(8), 5u64 ^ (23u64 >> 3));
+    assert_eq!(st.arm64_reg(9) as u32, u32::MAX); // bit 0 of 5 is 1 -> sign-extended -1
+}

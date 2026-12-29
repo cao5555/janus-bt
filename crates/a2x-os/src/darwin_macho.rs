@@ -1,4 +1,22 @@
-//! Phase 3 placeholder: native Darwin Mach-O personality for post-Rosetta macOS 28+.
+//! Zero-dependency Darwin Mach-O 64-bit (`MH_MAGIC_64` + Universal Fat) loader &
+//! 4 KiB-aligned memory mapper (`MappedMachO`) for `arm64`/`arm64e` guests.
+
+use a2x_core::ir::GuestArch;
+use std::collections::HashMap;
+
+const MH_MAGIC_64: u32 = 0xFEED_FACF;
+const FAT_MAGIC_BE: u32 = 0xCAFE_BABE;
+const FAT_CIGAM_LE: u32 = 0xBEBA_FECA;
+
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+const CPU_SUBTYPE_ARM64E: u32 = 2;
+
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_SYMTAB: u32 = 0x02;
+const LC_UNIXTHREAD: u32 = 0x05;
+const LC_LOAD_DYLIB: u32 = 0x0C;
+const LC_MAIN: u32 = 0x8000_0028;
 
 pub fn detect_macho_magic(data: &[u8]) -> Option<&'static str> {
     if data.len() < 4 {
@@ -6,9 +24,520 @@ pub fn detect_macho_magic(data: &[u8]) -> Option<&'static str> {
     }
     let m = u32::from_le_bytes(data[0..4].try_into().ok()?);
     match m {
-        0xFEED_FACF => Some("Mach-O 64-bit (MH_MAGIC_64)"),
+        MH_MAGIC_64 => Some("Mach-O 64-bit (MH_MAGIC_64)"),
         0xFEED_FACE => Some("Mach-O 32-bit (MH_MAGIC)"),
-        0xBEBA_FECA | 0xCAFE_BABE => Some("Mach-O Universal Fat"),
+        FAT_CIGAM_LE | FAT_MAGIC_BE => Some("Mach-O Universal Fat"),
         _ => None,
+    }
+}
+
+/// Strip ARM64e Pointer Authentication Code (PAC) signature bits, preserving canonical 48-bit VA.
+pub const fn strip_pac(ptr: u64) -> u64 {
+    let masked = ptr & 0x0000_FFFF_FFFF_FFFF;
+    if (masked & (1u64 << 47)) != 0 {
+        masked | 0xFFFF_0000_0000_0000
+    } else {
+        masked
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MachOSegment {
+    pub name: String,
+    pub vmaddr: u64,
+    pub vmsize: u64,
+    pub fileoff: u64,
+    pub filesize: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedMachO {
+    pub arch: GuestArch,
+    pub is_arm64e: bool,
+    pub entry_va: u64,
+    pub min_vmaddr: u64,
+    pub max_vmaddr: u64,
+    pub segments: Vec<MachOSegment>,
+    pub symbols: HashMap<String, u64>,
+    pub dylibs: Vec<String>,
+}
+
+/// Contiguous, **4 KiB-aligned** mapped Mach-O image (so `ADRP` resolves with zero relocations),
+/// paired with a 1 MiB guest stack and a 4 KiB fake Darwin pthread TSD page (`tpidrro_el0`).
+pub struct MappedMachO {
+    pub macho: LoadedMachO,
+    backing: Box<[u8]>,
+    base_offset: usize,
+    image_len: usize,
+    pub guest_base: u64,
+    pub stack: Box<[u8]>,
+    pub initial_sp: u64,
+    pub initial_pc: u64,
+    pub tsd_page: Box<[u8]>,
+    pub tpidrro_el0: u64,
+}
+
+impl MappedMachO {
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        let macho = parse_macho64(data)?;
+        if macho.segments.is_empty() {
+            return Err("Mach-O contains no loadable non-__PAGEZERO segments".to_string());
+        }
+        let image_len = (macho.max_vmaddr - macho.min_vmaddr).max(4096) as usize;
+        // Allocate + 4096 padding so `guest_base` is strictly 4 KiB aligned (`& 0xFFF == 0`).
+        let mut backing = vec![0u8; image_len + 4096].into_boxed_slice();
+        let raw_addr = backing.as_ptr() as usize;
+        let aligned_addr = (raw_addr + 4095) & !4095usize;
+        let base_offset = aligned_addr - raw_addr;
+        let guest_base = aligned_addr as u64;
+        debug_assert_eq!(guest_base & 0xFFF, 0);
+
+        let image = &mut backing[base_offset..base_offset + image_len];
+        for seg in &macho.segments {
+            let off = (seg.vmaddr - macho.min_vmaddr) as usize;
+            let copy_len = seg.data.len().min(image_len.saturating_sub(off));
+            if copy_len > 0 {
+                image[off..off + copy_len].copy_from_slice(&seg.data[..copy_len]);
+            }
+        }
+
+        let stack_len = 1024 * 1024;
+        let stack = vec![0u8; stack_len].into_boxed_slice();
+        let initial_sp = (stack.as_ptr() as u64 + (stack_len as u64 - 64)) & !15u64;
+        let tsd_page = vec![0u8; 4096].into_boxed_slice();
+        let tpidrro_el0 = tsd_page.as_ptr() as u64;
+
+        let initial_pc = if macho.entry_va >= macho.min_vmaddr && macho.entry_va < macho.max_vmaddr {
+            guest_base + (macho.entry_va - macho.min_vmaddr)
+        } else {
+            guest_base
+        };
+
+        Ok(Self {
+            macho,
+            backing,
+            base_offset,
+            image_len,
+            guest_base,
+            stack,
+            initial_sp,
+            initial_pc,
+            tsd_page,
+            tpidrro_el0,
+        })
+    }
+
+    pub fn image(&self) -> &[u8] {
+        &self.backing[self.base_offset..self.base_offset + self.image_len]
+    }
+
+    pub fn image_mut(&mut self) -> &mut [u8] {
+        let s = self.base_offset;
+        let e = s + self.image_len;
+        &mut self.backing[s..e]
+    }
+
+    pub fn lookup_symbol(&self, name: &str) -> Option<u64> {
+        let orig_va = *self.macho.symbols.get(name)?;
+        if orig_va >= self.macho.min_vmaddr && orig_va < self.macho.max_vmaddr {
+            Some(self.guest_base + (orig_va - self.macho.min_vmaddr))
+        } else {
+            None
+        }
+    }
+
+    pub fn va_to_offset(&self, va: u64) -> Option<usize> {
+        if va >= self.guest_base && va < self.guest_base + self.image_len as u64 {
+            Some((va - self.guest_base) as usize)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn parse_macho64(raw: &[u8]) -> Result<LoadedMachO, String> {
+    let data = unwrap_universal_fat_arm64(raw)?;
+    if data.len() < 32 {
+        return Err("truncated mach_header_64".to_string());
+    }
+    let magic = read_u32_le(data, 0)?;
+    if magic != MH_MAGIC_64 {
+        return Err(format!("not a 64-bit little-endian Mach-O (magic=0x{magic:08x})"));
+    }
+    let cputype = read_u32_le(data, 4)?;
+    let cpusubtype = read_u32_le(data, 8)?;
+    let ncmds = read_u32_le(data, 16)? as usize;
+    let sizeofcmds = read_u32_le(data, 20)? as usize;
+
+    let arch = match cputype {
+        CPU_TYPE_ARM64 => GuestArch::Arm64,
+        CPU_TYPE_X86_64 => GuestArch::X86_64,
+        other => return Err(format!("unsupported Mach-O cputype=0x{other:08x}")),
+    };
+    let is_arm64e = arch == GuestArch::Arm64 && (cpusubtype & 0xFF) == CPU_SUBTYPE_ARM64E;
+
+    let cmds_end = 32usize.checked_add(sizeofcmds).ok_or("sizeofcmds overflow")?;
+    if cmds_end > data.len() {
+        return Err("Mach-O load commands extend past EOF".to_string());
+    }
+
+    let mut segments = Vec::new();
+    let mut symbols = HashMap::new();
+    let mut dylibs = Vec::new();
+    let mut text_vmaddr: Option<u64> = None;
+    let mut main_entryoff: Option<u64> = None;
+    let mut thread_pc: Option<u64> = None;
+
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        if off + 8 > cmds_end {
+            break;
+        }
+        let cmd = read_u32_le(data, off)?;
+        let cmdsize = read_u32_le(data, off + 4)? as usize;
+        if cmdsize < 8 || off + cmdsize > cmds_end {
+            return Err(format!("invalid Mach-O load command size={cmdsize} at 0x{off:x}"));
+        }
+        match cmd {
+            LC_SEGMENT_64 if cmdsize >= 72 => {
+                let name = parse_cstr(&data[off + 8..off + 24]);
+                let vmaddr = read_u64_le(data, off + 24)?;
+                let vmsize = read_u64_le(data, off + 32)?;
+                let fileoff = read_u64_le(data, off + 40)?;
+                let filesize = read_u64_le(data, off + 48)?;
+                if name != "__PAGEZERO" && vmsize > 0 {
+                    if name == "__TEXT" {
+                        text_vmaddr = Some(vmaddr);
+                    }
+                    let fo = fileoff as usize;
+                    let fs = filesize as usize;
+                    let seg_data = if fs > 0 && fo.saturating_add(fs) <= data.len() {
+                        data[fo..fo + fs].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    segments.push(MachOSegment {
+                        name,
+                        vmaddr,
+                        vmsize,
+                        fileoff,
+                        filesize,
+                        data: seg_data,
+                    });
+                }
+            }
+            LC_MAIN if cmdsize >= 24 => {
+                main_entryoff = Some(read_u64_le(data, off + 8)?);
+            }
+            LC_UNIXTHREAD if arch == GuestArch::Arm64 && cmdsize >= 16 + 33 * 8 => {
+                // ARM_THREAD_STATE64: x0..x28, fp, lr, sp, pc (index 32)
+                thread_pc = Some(read_u64_le(data, off + 16 + 32 * 8)?);
+            }
+            LC_SYMTAB if cmdsize >= 24 => {
+                let symoff = read_u32_le(data, off + 8)? as usize;
+                let nsyms = read_u32_le(data, off + 12)? as usize;
+                let stroff = read_u32_le(data, off + 16)? as usize;
+                let strsize = read_u32_le(data, off + 20)? as usize;
+                if stroff.saturating_add(strsize) <= data.len() {
+                    let strtab = &data[stroff..stroff + strsize];
+                    for i in 0..nsyms {
+                        let so = symoff + i * 16; // sizeof(nlist_64) == 16
+                        if so + 16 > data.len() {
+                            break;
+                        }
+                        let strx = read_u32_le(data, so)? as usize;
+                        let n_type = data[so + 4];
+                        let n_value = read_u64_le(data, so + 8)?;
+                        // Skip STAB debug symbols (n_type & 0xE0 != 0) and undefined (n_value == 0).
+                        if (n_type & 0xE0) == 0 && n_value != 0 && strx < strtab.len() {
+                            let sname = parse_cstr(&strtab[strx..]);
+                            if !sname.is_empty() {
+                                symbols.insert(sname, n_value);
+                            }
+                        }
+                    }
+                }
+            }
+            LC_LOAD_DYLIB if cmdsize >= 24 => {
+                let name_off = read_u32_le(data, off + 8)? as usize;
+                if name_off < cmdsize {
+                    let path = parse_cstr(&data[off + name_off..off + cmdsize]);
+                    if !path.is_empty() {
+                        dylibs.push(path);
+                    }
+                }
+            }
+            _ => {}
+        }
+        off += cmdsize;
+    }
+
+    if segments.is_empty() {
+        return Err("Mach-O has no non-__PAGEZERO LC_SEGMENT_64 entries".to_string());
+    }
+    let min_vmaddr = segments.iter().map(|s| s.vmaddr).min().unwrap();
+    let max_vmaddr = segments.iter().map(|s| s.vmaddr + s.vmsize).max().unwrap();
+    let entry_va = match (main_entryoff, text_vmaddr, thread_pc) {
+        (Some(eo), Some(tv), _) => tv + eo,
+        (_, _, Some(pc)) => strip_pac(pc),
+        _ => min_vmaddr,
+    };
+
+    Ok(LoadedMachO {
+        arch,
+        is_arm64e,
+        entry_va,
+        min_vmaddr,
+        max_vmaddr,
+        segments,
+        symbols,
+        dylibs,
+    })
+}
+
+fn unwrap_universal_fat_arm64(data: &[u8]) -> Result<&[u8], String> {
+    if data.len() < 8 {
+        return Err("truncated Mach-O binary".to_string());
+    }
+    let magic_be = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    if magic_be != FAT_MAGIC_BE {
+        return Ok(data);
+    }
+    let nfat = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
+    let mut best: Option<(usize, usize)> = None;
+    for i in 0..nfat {
+        let ao = 8 + i * 20;
+        if ao + 20 > data.len() {
+            break;
+        }
+        let cputype = u32::from_be_bytes(data[ao..ao + 4].try_into().unwrap());
+        let slice_off = u32::from_be_bytes(data[ao + 8..ao + 12].try_into().unwrap()) as usize;
+        let slice_sz = u32::from_be_bytes(data[ao + 12..ao + 16].try_into().unwrap()) as usize;
+        if slice_off.saturating_add(slice_sz) <= data.len() {
+            if cputype == CPU_TYPE_ARM64 {
+                best = Some((slice_off, slice_sz));
+                break;
+            }
+            if best.is_none() {
+                best = Some((slice_off, slice_sz));
+            }
+        }
+    }
+    let (so, ss) = best.ok_or_else(|| "Universal Fat Mach-O has no usable slice".to_string())?;
+    Ok(&data[so..so + ss])
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Result<u32, String> {
+    data.get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| format!("out-of-bounds u32 at 0x{off:x}"))
+}
+
+fn read_u64_le(data: &[u8], off: usize) -> Result<u64, String> {
+    data.get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| format!("out-of-bounds u64 at 0x{off:x}"))
+}
+
+fn parse_cstr(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a2x_core::backend::x86_64::verify_x86_64_encoding;
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{
+        CpuState, EXIT_BRANCH, EXIT_RETURN, REG_RDI, REG_RSP, SENTINEL_RETURN_VA,
+    };
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::Path;
+
+    fn build_synthetic_macho64() -> Vec<u8> {
+        let mut buf = vec![0u8; 4096];
+        // mach_header_64 (32 bytes): MH_MAGIC_64, ARM64, ARM64E subtype, 2 cmds, sizeofcmds = 72+24=96
+        buf[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        buf[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+        buf[8..12].copy_from_slice(&CPU_SUBTYPE_ARM64E.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&96u32.to_le_bytes());
+        // LC_SEGMENT_64 (72 bytes) @ 32: __TEXT vmaddr=0x100000000 vmsize=0x1000 fileoff=0 filesize=0x1000
+        buf[32..36].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        buf[36..40].copy_from_slice(&72u32.to_le_bytes());
+        buf[40..46].copy_from_slice(b"__TEXT");
+        buf[56..64].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        buf[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[72..80].copy_from_slice(&0u64.to_le_bytes());
+        buf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+        // LC_MAIN (24 bytes) @ 104: entryoff=0x200
+        buf[104..108].copy_from_slice(&LC_MAIN.to_le_bytes());
+        buf[108..112].copy_from_slice(&24u32.to_le_bytes());
+        buf[112..120].copy_from_slice(&0x200u64.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_macho64_parse_and_map_synthetic_and_real() {
+        assert_eq!(strip_pac(0xAB12_0001_0000_0548), 0x0000_0001_0000_0548);
+        assert_eq!(strip_pac(0x1234_FFFF_8000_1234), 0xFFFF_FFFF_8000_1234);
+
+        let syn = build_synthetic_macho64();
+        let m_syn = MappedMachO::from_bytes(&syn).expect("synthetic Mach-O map failed");
+        assert_eq!(m_syn.macho.arch, GuestArch::Arm64);
+        assert!(m_syn.macho.is_arm64e);
+        assert_eq!(m_syn.guest_base & 0xFFF, 0);
+        assert_eq!(m_syn.macho.entry_va, 0x1_0000_0200);
+        assert_eq!(m_syn.initial_pc, m_syn.guest_base + 0x200);
+
+        let real_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/real_c_native");
+        if real_path.exists() {
+            let bytes = fs::read(&real_path).unwrap();
+            let mapped = MappedMachO::from_bytes(&bytes).expect("real_c_native Mach-O map failed");
+            assert_eq!(mapped.macho.arch, GuestArch::Arm64);
+            assert_eq!(mapped.guest_base & 0xFFF, 0);
+            assert!(mapped.lookup_symbol("_crc32_calc").is_some());
+            assert!(mapped.lookup_symbol("_qsort_u64").is_some());
+            assert!(mapped.lookup_symbol("_crc_buf").is_some());
+            assert!(mapped.lookup_symbol("_sort_buf").is_some());
+            assert!(!mapped.macho.dylibs.is_empty());
+        }
+    }
+
+    fn run_arm64_macho_fn_via_x86_64_roundtrip(
+        mapped: &MappedMachO,
+        entry_va: u64,
+        arm_st: &mut CpuState,
+    ) {
+        let eng = ExecutionEngine::new(EngineConfig {
+            enable_sched: false,
+            ..EngineConfig::default()
+        });
+        let mut cache: HashMap<u64, a2x_core::runtime::CompiledRegion> = HashMap::new();
+        let mut host_eng = ExecutionEngine::new(EngineConfig {
+            enable_sched: false,
+            ..EngineConfig::default()
+        });
+        let mut stack = vec![0u8; 16384];
+        stack[16000..16008].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+        let sp = unsafe { stack.as_mut_ptr().add(16000) } as u64;
+
+        let sentinel = arm_st.arm64_reg(30);
+        arm_st.rip = entry_va;
+
+        for _ in 0..50_000 {
+            let pc = arm_st.rip;
+            if pc == sentinel {
+                return;
+            }
+            let reg = cache.entry(pc).or_insert_with(|| {
+                let (x64, _stats) = eng
+                    .compile_arm64_to_x86_64(
+                        mapped.image(),
+                        mapped.guest_base,
+                        pc,
+                        X86HostAbi::SysV,
+                    )
+                    .unwrap_or_else(|e| panic!("ARM64->x86_64 failed at 0x{pc:x}: {e}"));
+                verify_x86_64_encoding(&x64.code)
+                    .unwrap_or_else(|e| panic!("bad x86_64 at 0x{pc:x}: {e}"));
+                host_eng
+                    .compile_region(&x64.code, 0x3000_0000, 0x3000_0000, GuestArch::X86_64)
+                    .unwrap_or_else(|e| panic!("round-trip compile failed at 0x{pc:x}: {e}"))
+            });
+
+            let mut host_st = CpuState::new(0x3000_0000, false);
+            host_st.regs[REG_RDI as usize] = (arm_st as *mut CpuState) as u64;
+            host_st.regs[REG_RSP as usize] = sp;
+            reg.execute_once(&mut host_st);
+            assert_eq!(host_st.rip, SENTINEL_RETURN_VA);
+            assert!(
+                matches!(arm_st.exit_reason, EXIT_RETURN | EXIT_BRANCH),
+                "unexpected ARM64 exit_reason={} at 0x{:x}",
+                arm_st.exit_reason,
+                arm_st.rip
+            );
+        }
+        panic!("exceeded max ARM64->x86_64 round-trip transitions");
+    }
+
+    #[test]
+    fn test_real_macho_arm64_to_x86_64_roundtrip_crc32_and_recursive_qsort() {
+        let real_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/real_c_native");
+        if !real_path.exists() {
+            return;
+        }
+        let bytes = fs::read(&real_path).unwrap();
+        let mut mapped = MappedMachO::from_bytes(&bytes).unwrap();
+
+        let crc_fn = mapped.lookup_symbol("_crc32_calc").unwrap();
+        let crc_buf_va = mapped.lookup_symbol("_crc_buf").unwrap();
+        let qsort_fn = mapped.lookup_symbol("_qsort_u64").unwrap();
+        let sort_buf_va = mapped.lookup_symbol("_sort_buf").unwrap();
+
+        // Also audit Win64 ABI encoding for both real Apple clang -O3 functions!
+        let eng_audit = ExecutionEngine::new(EngineConfig::default());
+        for (name, va) in [("_crc32_calc", crc_fn), ("_qsort_u64", qsort_fn)] {
+            let (win_x64, _) = eng_audit
+                .compile_arm64_to_x86_64(mapped.image(), mapped.guest_base, va, X86HostAbi::Win64)
+                .unwrap_or_else(|e| panic!("Win64 compile {name} failed: {e}"));
+            let n = verify_x86_64_encoding(&win_x64.code)
+                .unwrap_or_else(|e| panic!("Win64 invalid encoding in {name}: {e}"));
+            assert!(n > 10, "{name} Win64 code suspiciously short");
+        }
+
+        // 1. Initialize _crc_buf (256 KiB) identically to benchmarks/real_c_kernels.c
+        let crc_off = mapped.va_to_offset(crc_buf_va).unwrap();
+        for i in 0..0x40000usize {
+            mapped.image_mut()[crc_off + i] =
+                (i.wrapping_mul(31).wrapping_add(17) ^ (i >> 5)) as u8;
+        }
+        let mut st_crc = CpuState::new(crc_fn, false);
+        st_crc.set_arm64_reg(30, 0xDEAD_BEEF_0000);
+        st_crc.set_arm64_reg(31, mapped.initial_sp);
+        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, crc_fn, &mut st_crc);
+        assert_eq!(
+            st_crc.arm64_reg(0) as u32,
+            0x1d2ccc02,
+            "real Apple clang -O3 _crc32_calc ARM64->x86_64 mismatch!"
+        );
+
+        // 2. Recursive _qsort_u64(0, 255) on 256 pseudo-random u64 elements
+        let n_elems = 256usize;
+        let sort_off = mapped.va_to_offset(sort_buf_va).unwrap();
+        let mut expected = Vec::with_capacity(n_elems);
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        for i in 0..n_elems {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = seed ^ (seed >> 17);
+            mapped.image_mut()[sort_off + i * 8..sort_off + i * 8 + 8]
+                .copy_from_slice(&v.to_le_bytes());
+            expected.push(v);
+        }
+        expected.sort_unstable();
+
+        let mut st_qs = CpuState::new(qsort_fn, false);
+        st_qs.set_arm64_reg(0, 0);
+        st_qs.set_arm64_reg(1, (n_elems - 1) as u64);
+        st_qs.set_arm64_reg(30, 0xDEAD_BEEF_1000);
+        st_qs.set_arm64_reg(31, mapped.initial_sp);
+        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, qsort_fn, &mut st_qs);
+
+        let mut got = Vec::with_capacity(n_elems);
+        for i in 0..n_elems {
+            let v = u64::from_le_bytes(
+                mapped.image()[sort_off + i * 8..sort_off + i * 8 + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            got.push(v);
+        }
+        assert_eq!(got, expected, "recursive _qsort_u64 ARM64->x86_64 mismatch!");
     }
 }

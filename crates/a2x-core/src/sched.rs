@@ -271,6 +271,55 @@ fn effects_of(inst: &IrInst) -> InstEffects {
                 e.latency = e.latency.max(3);
             }
         }
+        IrInst::Alu3Shifted {
+            op,
+            dst,
+            lhs,
+            rhs,
+            set_flags,
+            ..
+        } => {
+            e.gpr_read |= gpr_bit(lhs) | gpr_bit(rhs);
+            e.gpr_write |= gpr_bit(dst);
+            e.flags_write = set_flags;
+            if op == crate::ir::AluBinOp::Mul {
+                e.latency = e.latency.max(3);
+            }
+        }
+        IrInst::CondSelect {
+            dst, t_reg, f_reg, ..
+        } => {
+            e.gpr_read |= gpr_bit(t_reg) | gpr_bit(f_reg);
+            e.flags_read = true;
+            e.gpr_write |= gpr_bit(dst);
+        }
+        IrInst::Msub {
+            dst,
+            mul_lhs,
+            mul_rhs,
+            minuend,
+            ..
+        } => {
+            e.gpr_read |= gpr_bit(mul_lhs) | gpr_bit(mul_rhs) | gpr_bit(minuend);
+            e.gpr_write |= gpr_bit(dst);
+            e.latency = 3;
+        }
+        IrInst::MulHigh { dst, lhs, rhs, .. } => {
+            e.gpr_read |= gpr_bit(lhs) | gpr_bit(rhs);
+            e.gpr_write |= gpr_bit(dst);
+            e.latency = 4;
+        }
+        IrInst::Div3 { dst, lhs, rhs, .. } => {
+            e.gpr_read |= gpr_bit(lhs) | gpr_bit(rhs);
+            e.gpr_write |= gpr_bit(dst);
+            e.latency = 10;
+        }
+        IrInst::XmmCmpEqZero { dst, src, .. } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.latency = 2;
+            e.pipe = Pipe::Fp;
+        }
         IrInst::ReadSysReg { dst, .. } => {
             e.gpr_write |= gpr_bit(dst);
         }

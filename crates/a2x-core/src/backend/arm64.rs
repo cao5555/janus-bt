@@ -465,6 +465,120 @@ impl Arm64Backend {
                             }
                         }
                     }
+                    IrInst::Alu3Shifted {
+                        op,
+                        dst,
+                        lhs,
+                        rhs,
+                        shift,
+                        shift_amt,
+                        invert_rhs,
+                        width,
+                        set_flags,
+                    } => {
+                        let is64 = width.is_64();
+                        let bits = if is64 { 64u32 } else { 32u32 };
+                        let r_in = if rhs == 31 { XZR } else { rhs as u32 };
+                        let l_in = if lhs == 31 { XZR } else { lhs as u32 };
+                        let d = if dst == 31 { XZR } else { dst as u32 };
+                        let s = (shift_amt as u32) & (bits - 1);
+                        let mut r = r_in;
+                        if s != 0 {
+                            let ins = match shift {
+                                crate::ir::ShiftKind::Lsl => ubfm(is64, SCR0, r_in, bits - s, bits - 1 - s),
+                                crate::ir::ShiftKind::Lsr => ubfm(is64, SCR0, r_in, s, bits - 1),
+                                crate::ir::ShiftKind::Asr => sbfm(is64, SCR0, r_in, s, bits - 1),
+                                crate::ir::ShiftKind::Ror => extr(is64, SCR0, r_in, r_in, s),
+                            };
+                            em.emit(ins);
+                            r = SCR0;
+                        }
+                        if invert_rhs {
+                            em.emit(orn_reg(is64, SCR0, XZR, r));
+                            r = SCR0;
+                        }
+                        em.emit_alu(op, is64, set_flags, d, l_in, r);
+                        if set_flags {
+                            match op {
+                                AluBinOp::Sub => cf_inverted = true,
+                                AluBinOp::Add | AluBinOp::And | AluBinOp::Or | AluBinOp::Xor => {
+                                    cf_inverted = false;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    IrInst::CondSelect {
+                        dst,
+                        t_reg,
+                        f_reg,
+                        cc,
+                        width,
+                        f_op,
+                    } => {
+                        let is64 = width.is_64();
+                        let d = if dst == 31 { XZR } else { dst as u32 };
+                        let t = if t_reg == 31 { XZR } else { t_reg as u32 };
+                        let f = if f_reg == 31 { XZR } else { f_reg as u32 };
+                        let arm_cc = cc_to_arm64(cc);
+                        let opc = match f_op {
+                            crate::ir::CondSelOp::Plain => 0x1A80_0000,
+                            crate::ir::CondSelOp::Inc => 0x1A80_0400,
+                            crate::ir::CondSelOp::Inv => 0x5A80_0000,
+                            crate::ir::CondSelOp::Neg => 0x5A80_0400,
+                        };
+                        em.emit(sf(is64) | opc | (f << 16) | (arm_cc << 12) | (t << 5) | d);
+                    }
+                    IrInst::Msub {
+                        dst,
+                        mul_lhs,
+                        mul_rhs,
+                        minuend,
+                        width,
+                    } => {
+                        em.emit(msub_reg(
+                            width.is_64(),
+                            dst as u32,
+                            mul_lhs as u32,
+                            mul_rhs as u32,
+                            minuend as u32,
+                        ));
+                    }
+                    IrInst::MulHigh {
+                        dst,
+                        lhs,
+                        rhs,
+                        signed,
+                    } => {
+                        let op = if signed { 0x9B40_7C00 } else { 0x9BC0_7C00 };
+                        em.emit(op | ((rhs as u32) << 16) | ((lhs as u32) << 5) | (dst as u32));
+                    }
+                    IrInst::Div3 {
+                        dst,
+                        lhs,
+                        rhs,
+                        width,
+                        signed,
+                    } => {
+                        let is64 = width.is_64();
+                        em.emit(if signed {
+                            sdiv_reg(is64, dst as u32, lhs as u32, rhs as u32)
+                        } else {
+                            udiv_reg(is64, dst as u32, lhs as u32, rhs as u32)
+                        });
+                    }
+                    IrInst::XmmCmpEqZero {
+                        dst,
+                        src,
+                        elem_size,
+                    } => {
+                        em.emit(
+                            0x4E20_9800
+                                | (size_bits(elem_size) << 22)
+                                | ((src as u32) << 5)
+                                | (dst as u32),
+                        );
+                    }
                     IrInst::ReadSysReg { dst, sys } => {
                         let off = match sys {
                             crate::ir::SysReg::TpidrEl0 => crate::state::OFF_TPIDR_EL0,
@@ -1029,6 +1143,7 @@ impl Arm64Backend {
                             SimdBitOp::And => neon_and_16b(d, d, r),
                             SimdBitOp::Or => neon_orr_16b(d, d, r),
                             SimdBitOp::Xor => neon_eor_16b(d, d, r),
+                            SimdBitOp::AndNot => 0x4E60_1C00 | (d << 16) | (r << 5) | d, // BIC Vd.16B, Vr.16B, Vd.16B
                         });
                     }
                     IrInst::XmmPshufd { dst, src, imm8 } => {
@@ -2709,6 +2824,11 @@ fn inst_written_gpr_mask(inst: &IrInst) -> u16 {
         | IrInst::Lea { dst, .. }
         | IrInst::Alu { dst, .. }
         | IrInst::Alu3 { dst, .. }
+        | IrInst::Alu3Shifted { dst, .. }
+        | IrInst::CondSelect { dst, .. }
+        | IrInst::Msub { dst, .. }
+        | IrInst::MulHigh { dst, .. }
+        | IrInst::Div3 { dst, .. }
         | IrInst::ReadSysReg { dst, .. }
         | IrInst::Neg { dst, .. }
         | IrInst::Not { dst, .. }

@@ -50,6 +50,8 @@ pub fn optimize_region_full(
             for inst in &b.insts {
                 match inst {
                     IrInst::Alu { set_flags: true, .. }
+                    | IrInst::Alu3 { set_flags: true, .. }
+                    | IrInst::Alu3Shifted { set_flags: true, .. }
                     | IrInst::AluMem { set_flags: true, .. }
                     | IrInst::Neg { set_flags: true, .. } => before += 1,
                     _ => {}
@@ -289,6 +291,13 @@ fn unroll_counted_ne_loops(region: &mut IrRegion) -> usize {
                 | IrInst::MovSx { dst, .. }
                 | IrInst::Lea { dst, .. }
                 | IrInst::Alu { dst, .. }
+                | IrInst::Alu3 { dst, .. }
+                | IrInst::Alu3Shifted { dst, .. }
+                | IrInst::CondSelect { dst, .. }
+                | IrInst::Msub { dst, .. }
+                | IrInst::MulHigh { dst, .. }
+                | IrInst::Div3 { dst, .. }
+                | IrInst::ReadSysReg { dst, .. }
                 | IrInst::Neg { dst, .. }
                 | IrInst::Not { dst, .. }
                 | IrInst::CMov { dst, .. }
@@ -774,7 +783,9 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             };
             for inst in b.insts.iter().rev() {
                 match inst {
-                    IrInst::CMov { .. } | IrInst::SetCc { .. } => out = true,
+                    IrInst::CMov { .. } | IrInst::SetCc { .. } | IrInst::CondSelect { .. } => {
+                        out = true
+                    }
                     IrInst::Cmp { .. }
                     | IrInst::CmpMem { .. }
                     | IrInst::Test { .. }
@@ -785,7 +796,10 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                     | IrInst::BitScan { .. }
                     | IrInst::Neg { .. } => out = false,
                     IrInst::Adc { .. } | IrInst::Sbb { .. } => out = true,
-                    IrInst::Alu { op, .. } | IrInst::AluMem { op, .. }
+                    IrInst::Alu { op, .. }
+                    | IrInst::Alu3 { op, .. }
+                    | IrInst::Alu3Shifted { op, .. }
+                    | IrInst::AluMem { op, .. }
                         if op_clobbers_flags(*op) =>
                     {
                         out = false;
@@ -822,7 +836,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
         };
         for inst in b.insts.iter_mut().rev() {
             match inst {
-                IrInst::CMov { .. } | IrInst::SetCc { .. } => {
+                IrInst::CMov { .. } | IrInst::SetCc { .. } | IrInst::CondSelect { .. } => {
                     live = true;
                 }
                 IrInst::Cmp { .. }
@@ -856,7 +870,10 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                     }
                     live = false;
                 }
-                IrInst::Alu { op, set_flags, .. } | IrInst::AluMem { op, set_flags, .. } => {
+                IrInst::Alu { op, set_flags, .. }
+                | IrInst::Alu3 { op, set_flags, .. }
+                | IrInst::Alu3Shifted { op, set_flags, .. }
+                | IrInst::AluMem { op, set_flags, .. } => {
                     if *set_flags {
                         before += 1;
                         if !live {

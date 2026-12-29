@@ -116,10 +116,28 @@ pub enum FpBinOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShiftKind {
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CondSelOp {
+    Plain,
+    Inc,
+    Inv,
+    Neg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SimdBitOp {
     And,
     Or,
     Xor,
+    /// `dst = (!dst) & src` (x86_64 `PANDN dst, src`, ARM64 `BIC Vd, Vsrc, Vd`).
+    AndNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -173,6 +191,52 @@ pub enum IrInst {
         rhs: Operand,
         width: Width,
         set_flags: bool,
+    },
+    /// 3-operand ALU with shifted/optionally-inverted RHS (`dst = lhs op (shift(rhs))`).
+    Alu3Shifted {
+        op: AluBinOp,
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        shift: ShiftKind,
+        shift_amt: u8,
+        invert_rhs: bool,
+        width: Width,
+        set_flags: bool,
+    },
+    /// ARM64 `CSEL`/`CSINC`/`CINC`/`CSINV`/`CSNEG` without clobbering flags.
+    CondSelect {
+        dst: u8,
+        t_reg: u8,
+        f_reg: u8,
+        cc: CondCode,
+        width: Width,
+        f_op: CondSelOp,
+    },
+    Msub {
+        dst: u8,
+        mul_lhs: u8,
+        mul_rhs: u8,
+        minuend: u8,
+        width: Width,
+    },
+    MulHigh {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        signed: bool,
+    },
+    Div3 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        width: Width,
+        signed: bool,
+    },
+    XmmCmpEqZero {
+        dst: u8,
+        src: u8,
+        elem_size: Width,
     },
     ReadSysReg {
         dst: u8,
