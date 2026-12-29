@@ -21,6 +21,8 @@ pub struct CompiledCode {
     pub ordered_loads: usize,
     pub addr_modes_fused: usize,
     pub imm_shifts_emitted: usize,
+    pub licm_consts_hoisted: usize,
+    pub ea_cse_hits: usize,
 }
 
 #[derive(Debug, Clone, Copy)]

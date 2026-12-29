@@ -865,3 +865,95 @@ fn test_sse2_pshufd_pcmpeq_punpck_and_movd_mem() {
     assert_eq!(st.xmm[3], [0x5555_6666_7777_8888, 0x5555_6666_7777_8888]);
     assert_eq!(st.xmm[4], [u64::MAX, u64::MAX]);
 }
+
+#[test]
+fn test_licm_const_hoist_and_ea_cse() {
+    let mut buf = vec![0u32; 8196];
+    for (i, v) in buf.iter_mut().enumerate() {
+        *v = (i as u32).wrapping_mul(3).wrapping_add(1);
+    }
+    let code = vec![
+        0x8B, 0x44, 0x8F, 0x04,             // mov eax, [rdi + rcx*4 + 4]
+        0x8B, 0x5C, 0x8F, 0x08,             // mov ebx, [rdi + rcx*4 + 8]  (EA CSE hit #1)
+        0x01, 0xD8,                         // add eax, ebx
+        0xC6, 0x44, 0x8F, 0x0C, 0x01,       // mov byte ptr [rdi + rcx*4 + 12], 1 (EA CSE hit #2 + LICM imm 1)
+        0x48, 0x01, 0xC2,                   // add rdx, rax
+        0x48, 0x83, 0xC1, 0x01,             // add rcx, 1
+        0x48, 0x81, 0xF9, 0x00, 0x20, 0x00, 0x00, // cmp rcx, 0x2000 (LICM imm 0x2000)
+        0x72, 0xE1,                         // jb -31 (-> +0)
+        0xC3,                               // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0xF300, 0xF300, GuestArch::X86_64).unwrap();
+    assert!(
+        reg.opt_stats.licm_consts_hoisted >= 2,
+        "expected >= 2 LICM hoisted constants, got {}",
+        reg.opt_stats.licm_consts_hoisted
+    );
+    assert!(
+        reg.opt_stats.ea_cse_hits >= 2,
+        "expected >= 2 EA CSE hits, got {}",
+        reg.opt_stats.ea_cse_hits
+    );
+
+    let mut expected_buf = buf.clone();
+    let mut expected_sum = 0u64;
+    for rcx in 0..0x2000usize {
+        let a = expected_buf[rcx + 1];
+        let b = expected_buf[rcx + 2];
+        let sum = a.wrapping_add(b) as u64;
+        expected_buf[rcx + 3] = (expected_buf[rcx + 3] & !0xFF) | 1;
+        expected_sum = expected_sum.wrapping_add(sum);
+    }
+
+    let mut st = CpuState::new(0xF300, false);
+    st.regs[REG_RDI as usize] = buf.as_mut_ptr() as u64;
+    st.regs[REG_RCX as usize] = 0;
+    st.regs[REG_RDX as usize] = 0;
+    reg.execute_once(&mut st);
+
+    assert_eq!(st.regs[REG_RDX as usize], expected_sum);
+    assert_eq!(buf, expected_buf);
+}
+
+#[test]
+fn test_native_thunk_route_memcpy_and_memset() {
+    use a2x_core::runtime::{thunk_sysv_memcpy, thunk_sysv_memset};
+    let src: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(5).wrapping_add(3)).collect();
+    let mut dst = vec![0u8; 48];
+    let mut fill = vec![0u8; 32];
+
+    let code = vec![
+        // @ 0x8F00:
+        0xE8, 0xFB, 0x00, 0x00, 0x00,             // call 0x9000 (memcpy)
+        0x48, 0x89, 0xC3,                         // mov rbx, rax
+        0x4C, 0x89, 0xC7,                         // mov rdi, r8
+        0x48, 0xC7, 0xC6, 0x5A, 0x00, 0x00, 0x00, // mov rsi, 0x5A
+        0x48, 0xC7, 0xC2, 0x20, 0x00, 0x00, 0x00, // mov rdx, 32
+        0xE8, 0xF2, 0x00, 0x00, 0x00,             // call 0x9010 (memset)
+        0xC3,                                     // ret
+    ];
+    let mut stack = vec![0u8; 4096];
+    stack[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+
+    let mut eng = ExecutionEngine::new(EngineConfig {
+        enable_inline: false,
+        ..EngineConfig::default()
+    });
+    eng.register_native_thunk(0x9000, thunk_sysv_memcpy);
+    eng.register_native_thunk(0x9010, thunk_sysv_memset);
+
+    let mut st = CpuState::new(0x8F00, false);
+    st.regs[REG_RDI as usize] = dst.as_mut_ptr() as u64;
+    st.regs[REG_RSI as usize] = src.as_ptr() as u64;
+    st.regs[REG_RDX as usize] = src.len() as u64;
+    st.regs[8] = fill.as_mut_ptr() as u64;
+    st.regs[REG_RSP as usize] = stack.as_ptr() as u64 + 4080;
+
+    eng.call_guest_fn(&code, 0x8F00, GuestArch::X86_64, &mut st).unwrap();
+    assert_eq!(eng.native_thunk_hits, 2);
+    assert_eq!(dst, src);
+    assert_eq!(st.regs[REG_RBX as usize], dst.as_ptr() as u64);
+    assert_eq!(fill, vec![0x5Au8; 32]);
+    assert_eq!(st.regs[REG_RAX as usize], fill.as_ptr() as u64);
+}

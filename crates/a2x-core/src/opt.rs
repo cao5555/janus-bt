@@ -21,6 +21,8 @@ pub struct OptStats {
     pub strength_reduced: usize,
     pub cbz_fused: usize,
     pub madd_fused: usize,
+    pub licm_consts_hoisted: usize,
+    pub ea_cse_hits: usize,
     pub dead_insts_removed: usize,
 }
 

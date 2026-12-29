@@ -29,7 +29,9 @@ pub const EXIT_BRANCH: u32 = 5;
 pub const SENTINEL_RETURN_VA: u64 = 0xDEAD_0000_0000_0000;
 pub const SENTINEL_RETURN_VA_32: u64 = 0xDEAD_0000;
 
-pub const IBC_SIZE: usize = 4096;
+/// 16K-entry inline Indirect Branch Cache (256 KiB, fits in Apple Silicon L2)
+/// for low-collision `CALL`/`RET`/indirect jumps.
+pub const IBC_SIZE: usize = 16384;
 pub const IBC_MASK: usize = IBC_SIZE - 1;
 
 /// 16-byte entry in the inline Indirect Branch Cache (IBC).

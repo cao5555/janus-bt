@@ -23,6 +23,47 @@ pub trait SyscallHandler {
     fn handle_int(&mut self, vec: u8, state: &mut CpuState) -> Result<bool, String>;
 }
 
+/// NullMoth `a2xroute`-style native host thunk interceptor operating on SysV `CpuState`.
+pub type NativeThunkFn = fn(&mut CpuState);
+
+/// Built-in SysV x86_64 `memcpy(dst=rdi, src=rsi, len=rdx) -> rax=dst`.
+pub fn thunk_sysv_memcpy(st: &mut CpuState) {
+    let dst = st.regs[crate::state::REG_RDI as usize] as *mut u8;
+    let src = st.regs[crate::state::REG_RSI as usize] as *const u8;
+    let len = st.regs[crate::state::REG_RDX as usize] as usize;
+    if len > 0 {
+        unsafe {
+            ptr::copy(src, dst, len);
+        }
+    }
+    st.regs[crate::state::REG_RAX as usize] = dst as u64;
+}
+
+/// Built-in SysV x86_64 `memset(dst=rdi, byte=sil, len=rdx) -> rax=dst`.
+pub fn thunk_sysv_memset(st: &mut CpuState) {
+    let dst = st.regs[crate::state::REG_RDI as usize] as *mut u8;
+    let val = (st.regs[crate::state::REG_RSI as usize] & 0xFF) as u8;
+    let len = st.regs[crate::state::REG_RDX as usize] as usize;
+    if len > 0 {
+        unsafe {
+            ptr::write_bytes(dst, val, len);
+        }
+    }
+    st.regs[crate::state::REG_RAX as usize] = dst as u64;
+}
+
+/// Built-in SysV x86_64 `strlen(s=rdi) -> rax=len`.
+pub fn thunk_sysv_strlen(st: &mut CpuState) {
+    let s = st.regs[crate::state::REG_RDI as usize] as *const u8;
+    let mut n = 0usize;
+    unsafe {
+        while *s.add(n) != 0 {
+            n += 1;
+        }
+    }
+    st.regs[crate::state::REG_RAX as usize] = n as u64;
+}
+
 enum CodeBacking {
     Owned(JitMemory),
     Arena(*const u8),
@@ -125,8 +166,10 @@ pub struct ExecutionEngine {
     arena: Option<JitArena>,
     regions: HashMap<u64, CompiledRegion>,
     pending_patches: HashMap<u64, Vec<(*const u8, bool)>>,
+    native_thunks: HashMap<u64, NativeThunkFn>,
     ibc: Box<[IbcEntry; IBC_SIZE]>,
     pub direct_patches_applied: usize,
+    pub native_thunk_hits: usize,
 }
 
 impl ExecutionEngine {
@@ -137,9 +180,15 @@ impl ExecutionEngine {
             arena: None,
             regions: HashMap::new(),
             pending_patches: HashMap::new(),
+            native_thunks: HashMap::new(),
             ibc,
             direct_patches_applied: 0,
+            native_thunk_hits: 0,
         }
+    }
+
+    pub fn register_native_thunk(&mut self, guest_va: u64, handler: NativeThunkFn) {
+        self.native_thunks.insert(guest_va, handler);
     }
 
     pub fn reset_ibc(&mut self) {
@@ -228,6 +277,8 @@ impl ExecutionEngine {
             },
         )?;
         opt_stats.addr_modes_fused = compiled.addr_modes_fused;
+        opt_stats.licm_consts_hoisted = compiled.licm_consts_hoisted;
+        opt_stats.ea_cse_hits = compiled.ea_cse_hits;
 
         if let (Some(key), Some(cache)) = (cache_key, self.config.aot_cache.as_mut()) {
             let art = CachedArtifact {
@@ -348,7 +399,11 @@ impl ExecutionEngine {
                         .entry(ps.target_va)
                         .or_default()
                         .push((site_ptr, ps.is_call));
-                    if ps.is_call && ps.target_va >= base_va && ps.target_va < end_va {
+                    if ps.is_call
+                        && ps.target_va >= base_va
+                        && ps.target_va < end_va
+                        && !self.native_thunks.contains_key(&ps.target_va)
+                    {
                         unresolved_calls.push(ps.target_va);
                     }
                 }
@@ -389,7 +444,9 @@ impl ExecutionEngine {
                     if eager_count >= MAX_EAGER {
                         break;
                     }
-                    if self.regions.contains_key(&callee_va) {
+                    if self.regions.contains_key(&callee_va)
+                        || self.native_thunks.contains_key(&callee_va)
+                    {
                         continue;
                     }
                     eager_count += 1;
@@ -457,6 +514,23 @@ impl ExecutionEngine {
             let cur_rip = state.rip;
             if cur_rip == sentinel {
                 return Ok(());
+            }
+            // NullMoth `a2xroute`-style native host thunk interception.
+            if let Some(&thunk) = self.native_thunks.get(&cur_rip) {
+                thunk(state);
+                let sp = state.regs[crate::state::REG_RSP as usize];
+                let ret_va = if arch == GuestArch::I386 {
+                    let v = unsafe { (sp as *const u32).read_unaligned() } as u64;
+                    state.regs[crate::state::REG_RSP as usize] = sp.wrapping_add(4);
+                    v
+                } else {
+                    let v = unsafe { (sp as *const u64).read_unaligned() };
+                    state.regs[crate::state::REG_RSP as usize] = sp.wrapping_add(8);
+                    v
+                };
+                state.rip = ret_va;
+                self.native_thunk_hits += 1;
+                continue;
             }
             let reg = self.ensure_region_and_ibc(code, base_va, cur_rip, arch)?;
             let f = reg.backing.as_fn();
