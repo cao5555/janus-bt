@@ -1,3 +1,5 @@
+use a2x_core::backend::x86_64::verify_x86_64_encoding;
+use a2x_core::backend::X86HostAbi;
 use a2x_core::cache::AotCache;
 use a2x_core::caps::TargetCaps;
 use a2x_core::ir::GuestArch;
@@ -7,6 +9,9 @@ use a2x_core::state::{
 };
 use a2x_os::darwin_macho::MappedMachO;
 use a2x_os::linux_elf::{LinuxSyscallHandler, MappedElf};
+use a2x_thunk::darwin_arm64::{
+    collect_darwin_stub_thunks, darwin_arm64_thunk_count, lookup_darwin_arm64_thunk,
+};
 use a2x_thunk::{BuiltinThunk, ThunkRegistry};
 use std::env;
 use std::fs;
@@ -37,17 +42,19 @@ fn main() {
         }
         "run" => cmd_run(&args[2..]),
         "macho-info" => cmd_macho_info(&args[2..]),
+        "macho-audit" => cmd_macho_audit(&args[2..]),
         "-h" | "--help" => print_usage(),
         _ => cmd_run(&args[1..]),
     }
 }
 
 fn print_usage() {
-    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 2.6)");
+    println!("a2x — bidirectional binary translator (x86_64/i386 <-> ARM64, Phase 4.6)");
     println!("Usage:");
     println!("  a2x info");
     println!("  a2x bench [--iters N]");
     println!("  a2x macho-info <mach-o>");
+    println!("  a2x macho-audit [--abi win64|sysv] [--avx2] <mach-o>");
     println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--no-sched] [--aot-cache <dir>] [--dump-ir] <elf>");
 }
 
@@ -56,8 +63,9 @@ fn cmd_info() {
     println!("Host CPU  : {}", TargetCaps::host_brand());
     println!("Host Arch : {}", env::consts::ARCH);
     println!("TargetCaps: {caps}");
-    println!("Backends  : arm64 (active + 16MiB JitArena + BL/RET RAS + 1-ins PUSH/POP + NEON VecSumU64/REP + leaf-inline + IBC), x86_64 (active: SysV + Win64 ABI)");
-    println!("Frontends : x86_64 + i386 (GPR + LSE + TLS + REP + SSE/SSE2) via iced-x86, arm64 (active: AArch64 + arm64e hints + TPIDRRO_EL0)");
+    println!("Backends  : arm64 (active + 16MiB JitArena + BL/RET RAS + NEON + IBC), x86_64 (SysV+Win64 + AVX2/FMA3 + hot-reg remap + inline IBC/RAS + C FFI)");
+    println!("Frontends : x86_64 + i386 (GPR + LSE + TLS + REP + SSE/SSE2) via iced-x86, arm64 (AArch64 + arm64e hints + 3-op SIMD/FMA + TPIDRRO_EL0)");
+    println!("Thunks    : {} Darwin libSystem ARM64 symbols registered", darwin_arm64_thunk_count());
 }
 
 // --- Guest x86_64 benchmarks ---
@@ -526,10 +534,118 @@ fn cmd_macho_info(args: &[String]) {
         );
     }
     println!("Symbols   : {}", m.symbols.len());
+    if let Some((ts, te)) = m.text_range {
+        println!("__text    : 0x{ts:x}..0x{te:x} ({} B)", te - ts);
+    }
+    println!("__stubs   : {}", m.stubs.len());
+    let mut stubs: Vec<_> = m.stubs.iter().collect();
+    stubs.sort_by_key(|&(_, &va)| va);
+    for (name, &va) in stubs {
+        let tag = if lookup_darwin_arm64_thunk(name).is_some() {
+            "thunk"
+        } else {
+            "unmapped"
+        };
+        println!("  0x{va:09x}  {name:<24} [{tag}]");
+    }
+    println!("__got     : {}", m.got_symbols.len());
+    let mut gots: Vec<_> = m.got_symbols.iter().collect();
+    gots.sort_by_key(|&(_, &va)| va);
+    for (name, &va) in gots {
+        println!("  0x{va:09x}  {name}");
+    }
     println!("Dylibs    : {}", m.dylibs.len());
     for d in &m.dylibs {
         println!("  - {d}");
     }
+}
+
+fn cmd_macho_audit(args: &[String]) {
+    let mut abi = X86HostAbi::Win64;
+    let mut use_avx2 = false;
+    let mut path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--abi" if i + 1 < args.len() => {
+                abi = match args[i + 1].as_str() {
+                    "win64" => X86HostAbi::Win64,
+                    "sysv" => X86HostAbi::SysV,
+                    other => {
+                        eprintln!("unknown --abi value: {other} (expected win64 or sysv)");
+                        std::process::exit(2);
+                    }
+                };
+                i += 1;
+            }
+            "--avx2" => use_avx2 = true,
+            s => path = Some(s.to_string()),
+        }
+        i += 1;
+    }
+
+    let Some(path) = path else {
+        print_usage();
+        std::process::exit(2);
+    };
+
+    let data = fs::read(&path).expect("failed to read Mach-O");
+    let mapped = MappedMachO::from_bytes(&data).expect("failed to parse/map Mach-O");
+    let mut caps = TargetCaps::detect_host();
+    if use_avx2 {
+        caps.has_avx2 = true;
+        caps.has_fma = true;
+    }
+    let eng = ExecutionEngine::new(EngineConfig {
+        caps,
+        ..EngineConfig::default()
+    });
+    let bound = collect_darwin_stub_thunks(&mapped.mapped_stubs());
+    let funcs = mapped.text_function_symbols();
+
+    println!(
+        "=== a2x macho-audit: {path} | ABI={abi:?} | AVX2/FMA={use_avx2} | bound_stubs={} ===",
+        bound.len()
+    );
+    let mut ok_count = 0usize;
+    let mut total_bytes = 0usize;
+    let mut total_remapped = 0usize;
+    let mut total_vex = 0usize;
+    for (name, va) in &funcs {
+        match eng.compile_arm64_to_x86_64(mapped.image(), mapped.guest_base, *va, abi) {
+            Ok((compiled, _)) => match verify_x86_64_encoding(&compiled.code) {
+                Ok(insns) => {
+                    ok_count += 1;
+                    total_bytes += compiled.code.len();
+                    total_remapped += compiled.x64_regs_remapped;
+                    total_vex += compiled.vex_insts_emitted;
+                    println!(
+                        "  [OK ] {:<22} 0x{:x} | {:5} B | {:4} insns | remap={} | vex={} | patches={}",
+                        name,
+                        va,
+                        compiled.code.len(),
+                        insns,
+                        compiled.x64_regs_remapped,
+                        compiled.vex_insts_emitted,
+                        compiled.patch_sites.len()
+                    );
+                }
+                Err(e) => {
+                    println!("  [BAD] {:<22} 0x{:x} | encoding error: {e}", name, va);
+                }
+            },
+            Err(e) => {
+                println!("  [ERR] {:<22} 0x{:x} | {e}", name, va);
+            }
+        }
+    }
+    println!(
+        "Summary: {ok_count}/{} functions verified | {total_bytes} B x86_64 | remapped={total_remapped} | vex={total_vex} | bound_stubs={}/{}",
+        funcs.len(),
+        bound.len(),
+        mapped.macho.stubs.len()
+    );
 }
 
 fn cmd_run(args: &[String]) {

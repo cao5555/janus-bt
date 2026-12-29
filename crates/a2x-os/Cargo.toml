@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 a2x-core = { path = "../a2x-core" }
+a2x-thunk = { path = "../a2x-thunk" }

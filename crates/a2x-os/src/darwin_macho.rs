@@ -2,6 +2,7 @@
 //! 4 KiB-aligned memory mapper (`MappedMachO`) for `arm64`/`arm64e` guests.
 
 use a2x_core::ir::GuestArch;
+use a2x_thunk::darwin_arm64::{DARWIN_FAKE_STDERR, DARWIN_FAKE_STDOUT};
 use std::collections::HashMap;
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
@@ -14,9 +15,16 @@ const CPU_SUBTYPE_ARM64E: u32 = 2;
 
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_SYMTAB: u32 = 0x02;
+const LC_DYSYMTAB: u32 = 0x0B;
 const LC_UNIXTHREAD: u32 = 0x05;
 const LC_LOAD_DYLIB: u32 = 0x0C;
 const LC_MAIN: u32 = 0x8000_0028;
+
+const S_NON_LAZY_SYMBOL_POINTERS: u32 = 0x06;
+const S_LAZY_SYMBOL_POINTERS: u32 = 0x07;
+const S_SYMBOL_STUBS: u32 = 0x08;
+const INDIRECT_SYMBOL_LOCAL: u32 = 0x8000_0000;
+const INDIRECT_SYMBOL_ABS: u32 = 0x4000_0000;
 
 pub fn detect_macho_magic(data: &[u8]) -> Option<&'static str> {
     if data.len() < 4 {
@@ -58,8 +66,11 @@ pub struct LoadedMachO {
     pub entry_va: u64,
     pub min_vmaddr: u64,
     pub max_vmaddr: u64,
+    pub text_range: Option<(u64, u64)>,
     pub segments: Vec<MachOSegment>,
     pub symbols: HashMap<String, u64>,
+    pub stubs: HashMap<String, u64>,
+    pub got_symbols: HashMap<String, u64>,
     pub dylibs: Vec<String>,
 }
 
@@ -105,8 +116,15 @@ impl MappedMachO {
         let stack_len = 1024 * 1024;
         let stack = vec![0u8; stack_len].into_boxed_slice();
         let initial_sp = (stack.as_ptr() as u64 + (stack_len as u64 - 64)) & !15u64;
-        let tsd_page = vec![0u8; 4096].into_boxed_slice();
+        let mut tsd_page = vec![0u8; 4096].into_boxed_slice();
         let tpidrro_el0 = tsd_page.as_ptr() as u64;
+        // Initialize fake Darwin runtime TLS/canary/stdio pointers:
+        //   [0..8]   : ___stack_chk_guard canary value
+        //   [8..16]  : ___stdoutp sentinel pointer
+        //   [16..24] : ___stderrp sentinel pointer
+        tsd_page[0..8].copy_from_slice(&0x5A5A_1234_ABCD_EF01u64.to_le_bytes());
+        tsd_page[8..16].copy_from_slice(&DARWIN_FAKE_STDOUT.to_le_bytes());
+        tsd_page[16..24].copy_from_slice(&DARWIN_FAKE_STDERR.to_le_bytes());
 
         let initial_pc = if macho.entry_va >= macho.min_vmaddr && macho.entry_va < macho.max_vmaddr {
             guest_base + (macho.entry_va - macho.min_vmaddr)
@@ -114,7 +132,7 @@ impl MappedMachO {
             guest_base
         };
 
-        Ok(Self {
+        let mut mapped = Self {
             macho,
             backing,
             base_offset,
@@ -125,7 +143,72 @@ impl MappedMachO {
             initial_pc,
             tsd_page,
             tpidrro_el0,
-        })
+        };
+
+        // Automatically bind well-known Darwin libSystem GOT data pointers.
+        for (sym, target_ptr) in [
+            ("___stack_chk_guard", tpidrro_el0),
+            ("___stdoutp", tpidrro_el0 + 8),
+            ("___stderrp", tpidrro_el0 + 16),
+        ] {
+            if let Some(&orig_va) = mapped.macho.got_symbols.get(sym) {
+                if let Some(mva) = mapped.map_va(orig_va) {
+                    mapped.write_u64_at_mapped_va(mva, target_ptr);
+                }
+            }
+        }
+
+        Ok(mapped)
+    }
+
+    pub fn map_va(&self, orig_va: u64) -> Option<u64> {
+        if orig_va >= self.macho.min_vmaddr && orig_va < self.macho.max_vmaddr {
+            Some(self.guest_base + (orig_va - self.macho.min_vmaddr))
+        } else {
+            None
+        }
+    }
+
+    pub fn mapped_stubs(&self) -> HashMap<String, u64> {
+        self.macho
+            .stubs
+            .iter()
+            .filter_map(|(name, &orig_va)| Some((name.clone(), self.map_va(orig_va)?)))
+            .collect()
+    }
+
+    pub fn mapped_got_symbols(&self) -> HashMap<String, u64> {
+        self.macho
+            .got_symbols
+            .iter()
+            .filter_map(|(name, &orig_va)| Some((name.clone(), self.map_va(orig_va)?)))
+            .collect()
+    }
+
+    pub fn mapped_text_range(&self) -> Option<(u64, u64)> {
+        let (s, e) = self.macho.text_range?;
+        let ms = self.map_va(s)?;
+        Some((ms, ms + (e - s)))
+    }
+
+    pub fn text_function_symbols(&self) -> Vec<(String, u64)> {
+        let Some((ts, te)) = self.macho.text_range else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, u64)> = self
+            .macho
+            .symbols
+            .iter()
+            .filter_map(|(name, &orig_va)| {
+                if orig_va >= ts && orig_va < te {
+                    Some((name.clone(), self.map_va(orig_va)?))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        out.sort_by_key(|&(_, va)| va);
+        out
     }
 
     pub fn image(&self) -> &[u8] {
@@ -194,6 +277,10 @@ pub fn parse_macho64(raw: &[u8]) -> Result<LoadedMachO, String> {
 
     let mut segments = Vec::new();
     let mut symbols = HashMap::new();
+    let mut all_sym_names: Vec<String> = Vec::new();
+    let mut indirect_syms: Vec<u32> = Vec::new();
+    let mut indirect_sections: Vec<(u32, u64, u64, u32, u32)> = Vec::new();
+    let mut text_range: Option<(u64, u64)> = None;
     let mut dylibs = Vec::new();
     let mut text_vmaddr: Option<u64> = None;
     let mut main_entryoff: Option<u64> = None;
@@ -216,6 +303,7 @@ pub fn parse_macho64(raw: &[u8]) -> Result<LoadedMachO, String> {
                 let vmsize = read_u64_le(data, off + 32)?;
                 let fileoff = read_u64_le(data, off + 40)?;
                 let filesize = read_u64_le(data, off + 48)?;
+                let nsects = read_u32_le(data, off + 64)? as usize;
                 if name != "__PAGEZERO" && vmsize > 0 {
                     if name == "__TEXT" {
                         text_vmaddr = Some(vmaddr);
@@ -236,6 +324,29 @@ pub fn parse_macho64(raw: &[u8]) -> Result<LoadedMachO, String> {
                         data: seg_data,
                     });
                 }
+                for s in 0..nsects {
+                    let so = off + 72 + s * 80;
+                    if so + 80 > off + cmdsize {
+                        break;
+                    }
+                    let sectname = parse_cstr(&data[so..so + 16]);
+                    let segname = parse_cstr(&data[so + 16..so + 32]);
+                    let s_addr = read_u64_le(data, so + 32)?;
+                    let s_size = read_u64_le(data, so + 40)?;
+                    let s_flags = read_u32_le(data, so + 64)? & 0xFF;
+                    let s_res1 = read_u32_le(data, so + 68)?;
+                    let s_res2 = read_u32_le(data, so + 72)?;
+                    if segname == "__TEXT" && sectname == "__text" && s_size > 0 {
+                        text_range = Some((s_addr, s_addr + s_size));
+                    }
+                    if matches!(
+                        s_flags,
+                        S_SYMBOL_STUBS | S_NON_LAZY_SYMBOL_POINTERS | S_LAZY_SYMBOL_POINTERS
+                    ) && s_size > 0
+                    {
+                        indirect_sections.push((s_flags, s_addr, s_size, s_res1, s_res2));
+                    }
+                }
             }
             LC_MAIN if cmdsize >= 24 => {
                 main_entryoff = Some(read_u64_le(data, off + 8)?);
@@ -251,6 +362,7 @@ pub fn parse_macho64(raw: &[u8]) -> Result<LoadedMachO, String> {
                 let strsize = read_u32_le(data, off + 20)? as usize;
                 if stroff.saturating_add(strsize) <= data.len() {
                     let strtab = &data[stroff..stroff + strsize];
+                    all_sym_names.reserve(nsyms);
                     for i in 0..nsyms {
                         let so = symoff + i * 16; // sizeof(nlist_64) == 16
                         if so + 16 > data.len() {
@@ -259,13 +371,26 @@ pub fn parse_macho64(raw: &[u8]) -> Result<LoadedMachO, String> {
                         let strx = read_u32_le(data, so)? as usize;
                         let n_type = data[so + 4];
                         let n_value = read_u64_le(data, so + 8)?;
+                        let sname = if strx < strtab.len() {
+                            parse_cstr(&strtab[strx..])
+                        } else {
+                            String::new()
+                        };
+                        all_sym_names.push(sname.clone());
                         // Skip STAB debug symbols (n_type & 0xE0 != 0) and undefined (n_value == 0).
-                        if (n_type & 0xE0) == 0 && n_value != 0 && strx < strtab.len() {
-                            let sname = parse_cstr(&strtab[strx..]);
-                            if !sname.is_empty() {
-                                symbols.insert(sname, n_value);
-                            }
+                        if (n_type & 0xE0) == 0 && n_value != 0 && !sname.is_empty() {
+                            symbols.insert(sname, n_value);
                         }
+                    }
+                }
+            }
+            LC_DYSYMTAB if cmdsize >= 64 => {
+                let indirectsymoff = read_u32_le(data, off + 56)? as usize;
+                let nindirectsyms = read_u32_le(data, off + 60)? as usize;
+                if indirectsymoff.saturating_add(nindirectsyms.saturating_mul(4)) <= data.len() {
+                    indirect_syms.reserve(nindirectsyms);
+                    for i in 0..nindirectsyms {
+                        indirect_syms.push(read_u32_le(data, indirectsymoff + i * 4)?);
                     }
                 }
             }
@@ -281,6 +406,42 @@ pub fn parse_macho64(raw: &[u8]) -> Result<LoadedMachO, String> {
             _ => {}
         }
         off += cmdsize;
+    }
+
+    let mut stubs = HashMap::new();
+    let mut got_symbols = HashMap::new();
+    for (s_flags, s_addr, s_size, s_res1, s_res2) in indirect_sections {
+        let start = s_res1 as usize;
+        if s_flags == S_SYMBOL_STUBS {
+            let stride = if s_res2 > 0 { s_res2 as u64 } else { 12 };
+            let count = (s_size / stride) as usize;
+            for k in 0..count {
+                if let Some(&sym_idx) = indirect_syms.get(start + k) {
+                    if (sym_idx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) != 0 {
+                        continue;
+                    }
+                    if let Some(name) = all_sym_names.get(sym_idx as usize) {
+                        if !name.is_empty() {
+                            stubs.insert(name.clone(), s_addr + (k as u64) * stride);
+                        }
+                    }
+                }
+            }
+        } else {
+            let count = (s_size / 8) as usize;
+            for k in 0..count {
+                if let Some(&sym_idx) = indirect_syms.get(start + k) {
+                    if (sym_idx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) != 0 {
+                        continue;
+                    }
+                    if let Some(name) = all_sym_names.get(sym_idx as usize) {
+                        if !name.is_empty() {
+                            got_symbols.insert(name.clone(), s_addr + (k as u64) * 8);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if segments.is_empty() {
@@ -300,8 +461,11 @@ pub fn parse_macho64(raw: &[u8]) -> Result<LoadedMachO, String> {
         entry_va,
         min_vmaddr,
         max_vmaddr,
+        text_range,
         segments,
         symbols,
+        stubs,
+        got_symbols,
         dylibs,
     })
 }
@@ -417,16 +581,12 @@ mod tests {
             assert!(mapped.lookup_symbol("_crc_buf").is_some());
             assert!(mapped.lookup_symbol("_sort_buf").is_some());
             assert!(!mapped.macho.dylibs.is_empty());
-        }
-    }
-
-    fn thunk_arm64_bzero(st: &mut CpuState) {
-        let ptr = st.arm64_reg(0) as *mut u8;
-        let len = st.arm64_reg(1) as usize;
-        if len > 0 {
-            unsafe {
-                std::ptr::write_bytes(ptr, 0, len);
-            }
+            assert!(mapped.macho.text_range.is_some());
+            assert!(mapped.macho.stubs.contains_key("_bzero"));
+            assert!(mapped.macho.stubs.contains_key("_strlen"));
+            assert!(mapped.macho.stubs.contains_key("_fwrite"));
+            assert!(mapped.macho.got_symbols.contains_key("___stack_chk_guard"));
+            assert!(mapped.macho.got_symbols.contains_key("___stdoutp"));
         }
     }
 
@@ -493,42 +653,6 @@ mod tests {
         panic!("exceeded max ARM64->x86_64 round-trip transitions");
     }
 
-    fn find_first_bl_target(mapped: &MappedMachO, fn_va: u64, max_words: usize) -> Option<u64> {
-        let base_off = mapped.va_to_offset(fn_va)?;
-        for i in 0..max_words {
-            let off = base_off + i * 4;
-            let w = u32::from_le_bytes(mapped.image()[off..off + 4].try_into().ok()?);
-            if (w & 0xFC00_0000) == 0x9400_0000 {
-                let imm26 = (((w & 0x03FF_FFFF) as i32) << 6) >> 6;
-                let va = fn_va + (i as u64) * 4;
-                return Some((va as i64 + (imm26 as i64) * 4) as u64);
-            }
-        }
-        None
-    }
-
-    fn find_stack_chk_got_slot(mapped: &MappedMachO, fn_va: u64) -> Option<u64> {
-        let base_off = mapped.va_to_offset(fn_va)?;
-        for i in 0..16 {
-            let off = base_off + i * 4;
-            let w = u32::from_le_bytes(mapped.image()[off..off + 4].try_into().ok()?);
-            if (w & 0x9F00_0000) == 0x9000_0000 {
-                // ADRP + LDR [Xn, #imm12*8]
-                let va = fn_va + (i as u64) * 4;
-                let immlo = (w >> 29) & 3;
-                let immhi = (w >> 5) & 0x7_FFFF;
-                let imm21 = (((immhi << 2) | immlo) as i32) << 11 >> 11;
-                let page = ((va & !0xFFF) as i64 + (imm21 as i64) * 4096) as u64;
-                let w2 = u32::from_le_bytes(mapped.image()[off + 4..off + 8].try_into().ok()?);
-                if (w2 & 0xFFC0_0000) == 0xF940_0000 {
-                    let disp = (((w2 >> 10) & 0xFFF) as u64) * 8;
-                    return Some(page + disp);
-                }
-            }
-        }
-        None
-    }
-
     #[test]
     fn test_real_macho_arm64_to_x86_64_roundtrip_all_5_kernels() {
         let real_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/real_c_native");
@@ -550,12 +674,13 @@ mod tests {
         let qsort_fn = mapped.lookup_symbol("_qsort_u64").unwrap();
         let sort_buf_va = mapped.lookup_symbol("_sort_buf").unwrap();
 
-        // Populate ___stack_chk_guard GOT slot for _sha256_block with a valid canary pointer.
-        let canary_ptr = mapped.tpidrro_el0;
-        mapped.tsd_page[0..8].copy_from_slice(&0x5A5A_1234_ABCD_EF01u64.to_le_bytes());
-        if let Some(got_va) = find_stack_chk_got_slot(&mapped, sha_fn) {
-            assert!(mapped.write_u64_at_mapped_va(got_va, canary_ptr));
-        }
+        // ___stack_chk_guard & ___stdoutp GOT slots are automatically populated by MappedMachO::from_bytes.
+        let stub_thunks = a2x_thunk::darwin_arm64::collect_darwin_stub_thunks(&mapped.mapped_stubs());
+        assert!(
+            stub_thunks.len() >= 3,
+            "expected auto-bound Darwin stubs (_bzero, _strlen, _fwrite), got {}",
+            stub_thunks.len()
+        );
 
         // Audit Win64 ABI x86_64 encoding (both SSE2 and AVX2+FMA3) for ALL 5 real Apple clang -O3 kernels!
         let eng_audit = ExecutionEngine::new(EngineConfig::default());
@@ -651,14 +776,11 @@ mod tests {
         }
         assert_eq!(mat_ck, 0x8fc40000, "_matmul_f32 mismatch");
 
-        // 4. Sieve of Eratosthenes (N = 1,000,000) with native _bzero thunk
-        let mut sieve_thunks: HashMap<u64, fn(&mut CpuState)> = HashMap::new();
-        let bzero_va = find_first_bl_target(&mapped, sieve_fn, 24).expect("_bzero stub BL not found");
-        sieve_thunks.insert(bzero_va, thunk_arm64_bzero);
+        // 4. Sieve of Eratosthenes (N = 1,000,000) with auto-bound _bzero thunk from __stubs
         let mut st_sv = CpuState::new(sieve_fn, false);
         st_sv.set_arm64_reg(30, 0xDEAD_BEEF_0300);
         st_sv.set_arm64_reg(31, mapped.initial_sp);
-        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, sieve_fn, &mut st_sv, &sieve_thunks, &mut cache);
+        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, sieve_fn, &mut st_sv, &stub_thunks, &mut cache);
         assert_eq!(st_sv.arm64_reg(0), 78498, "_sieve mismatch");
 
         // 5. Recursive _qsort_u64(0, 255)

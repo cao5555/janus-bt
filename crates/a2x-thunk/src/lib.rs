@@ -1,7 +1,9 @@
 //! Pluggable native host library thunk registry (`a2x-thunk`).
 //!
 //! Hot guest library functions (`memcpy`, `memset`, `memcmp`, and later `libm`,
-//! crypto, and GPU APIs) bypass translation and run directly as native ARM64 code.
+//! crypto, and GPU APIs) bypass translation and run directly as native host code.
+
+pub mod darwin_arm64;
 
 use std::collections::HashMap;
 use std::ptr;
