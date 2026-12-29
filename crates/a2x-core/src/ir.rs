@@ -87,11 +87,19 @@ pub enum SegBase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndexExt {
+    None,
+    Uxtw,
+    Sxtw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MemAddr {
     pub seg: SegBase,
     pub abs_base: Option<u64>,
     pub base: Option<u8>,
     pub index: Option<u8>,
+    pub index_ext: IndexExt,
     pub scale: u8,
     pub disp: i32,
 }
@@ -138,6 +146,20 @@ pub enum SimdBitOp {
     Xor,
     /// `dst = (!dst) & src` (x86_64 `PANDN dst, src`, ARM64 `BIC Vd, Vsrc, Vd`).
     AndNot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VecPermOp {
+    Zip1,
+    Zip2,
+    Uzp1,
+    Uzp2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VecReduceOp {
+    Add,
+    Umax,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -191,6 +213,36 @@ pub enum IrInst {
         rhs: Operand,
         width: Width,
         set_flags: bool,
+    },
+    /// 3-operand ALU with extended RHS (`dst = lhs op (ext(rhs) << shift_amt)`).
+    Alu3Ext {
+        op: AluBinOp,
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        ext_width: Width,
+        signed_ext: bool,
+        shift_amt: u8,
+        width: Width,
+        set_flags: bool,
+    },
+    /// ARM64 widening 32×32->64 multiply-add/sub (`SMADDL`/`SMSUBL`/`UMADDL`/`UMSUBL`/`SMULL`/`UMULL`).
+    MulWidenAdd {
+        dst: u8,
+        mul_lhs: u8,
+        mul_rhs: u8,
+        addend: Option<u8>,
+        signed: bool,
+        negate_prod: bool,
+    },
+    /// ARM64 scalar FP fixed-point / unsigned `SCVTF`/`UCVTF` (divides by `2^fbits`).
+    CvtIntToFpFixed {
+        dst_xmm: u8,
+        src_gpr: u8,
+        int_width: Width,
+        fp_elem: SimdElem,
+        signed: bool,
+        fbits: u8,
     },
     /// 3-operand ALU with shifted/optionally-inverted RHS (`dst = lhs op (shift(rhs))`).
     Alu3Shifted {
@@ -289,6 +341,98 @@ pub enum IrInst {
         dst: u8,
         lhs: u8,
         rhs: u8,
+        q: bool,
+    },
+    /// Vector bitwise NOT (`MVN`/`NOT`).
+    XmmNot {
+        dst: u8,
+        src: u8,
+        q: bool,
+    },
+    /// 3-operand vector equality compare (`CMEQ Vd.T, Vn.T, Vm.T`).
+    XmmCmpEq3 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        elem_size: Width,
+        q: bool,
+    },
+    /// Vector permute (`ZIP1`/`ZIP2`/`UZP1`/`UZP2`).
+    XmmPermute {
+        op: VecPermOp,
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        elem_size: Width,
+        q: bool,
+    },
+    /// Horizontal vector reduction (`ADDV`/`UMAXV`) into lane 0 with upper bits zeroed.
+    XmmReduce {
+        op: VecReduceOp,
+        dst: u8,
+        src: u8,
+        elem_size: Width,
+        q: bool,
+    },
+    /// 3-operand vector integer multiply (`MUL Vd.T, Vn.T, Vm.T`).
+    XmmIntMul3 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        elem: Width,
+        q: bool,
+    },
+    /// ARM64 `UMULL.2D`/`UMULL2.2D`: widening unsigned 32×32 -> 64 multiply.
+    XmmMulWidenU32 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        high: bool,
+    },
+    /// ARM64 `SHRN`/`SHRN2`: logical shift right and narrow into lower/upper 64 bits.
+    XmmShiftRightNarrow {
+        dst: u8,
+        src: u8,
+        src_elem: Width,
+        shift: u8,
+        high: bool,
+    },
+    /// Vector integer-to-FP conversion (`SCVTF`/`UCVTF` `.2D`/`.2S`/`.4S`).
+    XmmCvtIntVecToFp {
+        dst: u8,
+        src: u8,
+        is_f64: bool,
+        unsigned: bool,
+        q: bool,
+    },
+    /// Packed vector FP square root (`FSQRT` `.2D`/`.2S`/`.4S`).
+    XmmSqrtPacked {
+        dst: u8,
+        src: u8,
+        elem: SimdElem,
+        q: bool,
+    },
+    /// ARM64 `LD1R`: load single element from memory and replicate into all lanes.
+    XmmLoadDup {
+        dst: u8,
+        addr: MemAddr,
+        elem: Width,
+        q: bool,
+    },
+    /// ARM64 `ST1.D`/`ST1.S`: store single vector lane to memory.
+    XmmStoreLaneMem {
+        addr: MemAddr,
+        src: u8,
+        lane: u8,
+        elem: SimdElem,
+    },
+    /// ARM64 `INS Vd.T[dst_lane], Vn.T[src_lane]`.
+    XmmInsLane {
+        dst: u8,
+        src: u8,
+        dst_lane: u8,
+        src_lane: u8,
+        elem: Width,
     },
     /// Fused multiply-add/sub (`dst = acc + lhs * rhs`, or `acc - lhs * rhs` if `negate_prod`).
     XmmFma {
@@ -313,13 +457,14 @@ pub enum IrInst {
         elem: Width,
         q: bool,
     },
-    /// Vector integer multiply-accumulate/subtract (`MLA`/`MLS` `.4H`/`.8H`/`.4S`).
+    /// Vector integer multiply-accumulate/subtract (`MLA`/`MLS` `.4H`/`.8H`/`.2S`/`.4S`).
     XmmIntMla {
         dst: u8,
         lhs: u8,
         rhs: u8,
         elem: Width,
         is_sub: bool,
+        q: bool,
     },
     /// ARM64 `UMULL.4S`: widening unsigned 16-bit × 16-bit -> 32-bit multiply.
     XmmMulWidenU16 {
@@ -551,6 +696,27 @@ pub enum IrInst {
         shift: u8,
         left: bool,
         arithmetic: bool,
+    },
+    /// Byte shift right of 128-bit XMM register (x86_64 `PSRLDQ`).
+    XmmShiftBytesRight {
+        dst: u8,
+        bytes: u8,
+    },
+    /// Packed 16× unsigned byte maximum (x86_64 `PMAXUB`, ARM64 `UMAX.16B`).
+    XmmUmaxB {
+        dst: u8,
+        src: XmmSrc,
+    },
+    /// Widening multiply of two even u32 lanes into two u64 lanes (x86_64 `PMULUDQ`).
+    XmmMulUdq {
+        dst: u8,
+        src: XmmSrc,
+    },
+    /// Packed FP square root supporting memory src (x86_64 `SQRTPD`/`SQRTPS`).
+    XmmSqrtP {
+        dst: u8,
+        src: XmmSrc,
+        elem: SimdElem,
     },
     XmmPackUsWb {
         dst: u8,

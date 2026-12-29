@@ -257,7 +257,7 @@ fn unroll_counted_ne_loops(region: &mut IrRegion) -> usize {
             }
             real_indices.push(k);
         }
-        if disallowed || real_indices.len() < 4 || real_indices.len() > 24 {
+        if disallowed || real_indices.len() < 4 || real_indices.len() > 32 {
             continue;
         }
 
@@ -543,7 +543,10 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::XmmMulW { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
-        | IrInst::XmmCvtI32ToF64 { src, .. } => Some(xmm_safe(src)),
+        | IrInst::XmmCvtI32ToF64 { src, .. }
+        | IrInst::XmmUmaxB { src, .. }
+        | IrInst::XmmMulUdq { src, .. }
+        | IrInst::XmmSqrtP { src, .. } => Some(xmm_safe(src)),
         IrInst::XmmCmp { rhs, .. } => Some(xmm_safe(rhs)),
         IrInst::XmmInsertLaneMem { addr, .. } => Some(addr.base == Some(r) || addr.index == Some(r)),
         IrInst::XmmDupGpr { src, .. }
@@ -564,6 +567,16 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::XmmFpBin3 { .. }
         | IrInst::XmmIntBin3 { .. }
         | IrInst::XmmBit3 { .. }
+        | IrInst::XmmNot { .. }
+        | IrInst::XmmCmpEq3 { .. }
+        | IrInst::XmmPermute { .. }
+        | IrInst::XmmReduce { .. }
+        | IrInst::XmmIntMul3 { .. }
+        | IrInst::XmmMulWidenU32 { .. }
+        | IrInst::XmmShiftRightNarrow { .. }
+        | IrInst::XmmCvtIntVecToFp { .. }
+        | IrInst::XmmSqrtPacked { .. }
+        | IrInst::XmmInsLane { .. }
         | IrInst::XmmFma { .. }
         | IrInst::XmmConst { .. }
         | IrInst::XmmIntMla { .. }
@@ -573,7 +586,8 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::XmmRev64Bytes { .. }
         | IrInst::XmmExt { .. }
         | IrInst::XmmTbl { .. }
-        | IrInst::XmmShiftImm { .. } => Some(false),
+        | IrInst::XmmShiftImm { .. }
+        | IrInst::XmmShiftBytesRight { .. } => Some(false),
         // Conservatively reject Lea (uses r as value), LoadPostIdx, Div, MulWide, Xchg, etc.
         _ => None,
     }
@@ -613,7 +627,9 @@ fn shift_inst_mem_addrs(inst: &IrInst, ivs: &[(u8, u64)]) -> Option<IrInst> {
         | IrInst::Cmp { rhs: src, .. }
         | IrInst::Test { rhs: src, .. }
         | IrInst::CondCmp { rhs: src, .. } => shift_op(src),
-        IrInst::Load { addr, .. } | IrInst::XmmInsertLaneMem { addr, .. } => match addr_shift_iv(addr, ivs) {
+        IrInst::Load { addr, .. }
+        | IrInst::XmmInsertLaneMem { addr, .. }
+        | IrInst::XmmLoadDup { addr, .. } => match addr_shift_iv(addr, ivs) {
             Some(na) => { *addr = na; true }
             None => false,
         },
@@ -635,7 +651,10 @@ fn shift_inst_mem_addrs(inst: &IrInst, ivs: &[(u8, u64)]) -> Option<IrInst> {
         | IrInst::XmmMulW { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
-        | IrInst::XmmCvtI32ToF64 { src, .. } => shift_xmm(src),
+        | IrInst::XmmCvtI32ToF64 { src, .. }
+        | IrInst::XmmUmaxB { src, .. }
+        | IrInst::XmmMulUdq { src, .. }
+        | IrInst::XmmSqrtP { src, .. } => shift_xmm(src),
         IrInst::XmmCmp { rhs, .. } => shift_xmm(rhs),
         _ => true,
     };
@@ -1205,7 +1224,10 @@ fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
         | IrInst::XmmMulW { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
-        | IrInst::XmmCvtI32ToF64 { src, .. } => (xmm_r(src), 0),
+        | IrInst::XmmCvtI32ToF64 { src, .. }
+        | IrInst::XmmUmaxB { src, .. }
+        | IrInst::XmmMulUdq { src, .. }
+        | IrInst::XmmSqrtP { src, .. } => (xmm_r(src), 0),
         IrInst::XmmStore { addr, .. } => {
             (addr.base.map_or(0, bit) | addr.index.map_or(0, bit), 0)
         }
@@ -1215,7 +1237,8 @@ fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
         | IrInst::XmmBit3 { .. }
         | IrInst::XmmFma { .. }
         | IrInst::XmmConst { .. }
-        | IrInst::XmmShiftImm { .. } => (0, 0),
+        | IrInst::XmmShiftImm { .. }
+        | IrInst::XmmShiftBytesRight { .. } => (0, 0),
         _ => (u32::MAX, u32::MAX),
     }
 }
@@ -1385,6 +1408,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                     IrInst::Adc { .. } | IrInst::Sbb { .. } => out = true,
                     IrInst::Alu { op, .. }
                     | IrInst::Alu3 { op, .. }
+                    | IrInst::Alu3Ext { op, .. }
                     | IrInst::Alu3Shifted { op, .. }
                     | IrInst::AluMem { op, .. }
                         if op_clobbers_flags(*op) =>
@@ -1463,6 +1487,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 }
                 IrInst::Alu { op, set_flags, .. }
                 | IrInst::Alu3 { op, set_flags, .. }
+                | IrInst::Alu3Ext { op, set_flags, .. }
                 | IrInst::Alu3Shifted { op, set_flags, .. }
                 | IrInst::AluMem { op, set_flags, .. } => {
                     if *set_flags {

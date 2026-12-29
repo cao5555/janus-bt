@@ -2128,7 +2128,7 @@ fn test_mov_rotate_and_alu3_fusion_and_stp_q_pairing() {
                 insts: vec![
                     IrInst::Load {
                         dst: 0,
-                        addr: MemAddr { seg: SegBase::None, abs_base: None, base: Some(6), index: None, scale: 1, disp: 0 },
+                        addr: MemAddr { seg: SegBase::None, abs_base: None, base: Some(6), index: None, index_ext: a2x_core::ir::IndexExt::None, scale: 1, disp: 0 },
                         width: Width::B32,
                         order: MemOrder::Tso,
                     },
@@ -2547,4 +2547,256 @@ fn test_phase54_bt_cvtdq2pd_pmovmskb_and_unpckpd() {
     movq_reg.execute_once(&mut st_mq);
     assert_eq!(st_mq.xmm[1], [0x1122_3344_5566_7788, 0]);
     assert_eq!(st_mq.xmm[2], [7.5f64.to_bits(), (-21.0f64).to_bits()]);
+}
+
+#[test]
+fn test_phase55_arm64_to_x86_64_real_c_app_ops() {
+    use a2x_core::backend::x86_64::verify_x86_64_encoding;
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::caps::TargetCaps;
+    use a2x_core::runtime::EngineConfig;
+
+    // Real instruction words from target/real_c_app_native covering every new Phase 5.5 op:
+    let words: Vec<u32> = vec![
+        0x8b2d4114, // add x20, x8, w13, uxtw
+        0x0b2d018c, // add w12, w12, w13, uxtb
+        0x38234918, // strb w24, [x8, w3, uxtw]
+        0xb8635a67, // ldr w7, [x19, w3, uxtw #2]
+        0x9bb03083, // umaddl x3, w4, w16, x12
+        0x9bb37c64, // umull x4, w3, w19
+        0x9b227da2, // smull x2, w13, w2
+        0x1e43f549, // ucvtf d9, w10, #3 (save in d9 so shrn into v7 doesn't overwrite)
+        0x0e003800, // zip1.8b v0, v0, v0
+        0x4e013800, // zip1.16b v0, v0, v1
+        0x4ec33844, // zip1.2d v4, v2, v3
+        0x4ec27821, // zip2.2d v1, v1, v2
+        0x0e001800, // uzp1.8b v0, v0, v0
+        0x2e211c00, // eor.8b v0, v0, v1
+        0x0e211cc6, // and.8b v6, v6, v1
+        0x4e611c00, // bic.16b v0, v0, v1
+        0x6e205822, // mvn.16b v2, v1
+        0x6e228c21, // cmeq.16b v1, v1, v2
+        0x6e30a842, // umaxv.16b b2, v2
+        0x4e71b800, // addv.8h h0, v0
+        0x0ea09cc6, // mul.2s v6, v6, v0
+        0x2ea394e6, // mls.2s v6, v7, v3
+        0x2ea2c0c7, // umull.2d v7, v6, v2
+        0x0f2084e7, // shrn.2s v7, v7, #32
+        0x6e61d8c6, // ucvtf.2d v6, v6
+        0x6ee1fb7f, // fsqrt.2d v31, v27
+        0x4ddfce01, // ld1r.2d {v1}, [x16], #8
+        0x4d408407, // ld1.d {v7}[1], [x0]
+        0x4d008603, // st1.d {v3}[1], [x16]
+        0x6e1804c5, // mov.d v5[1], v6[0]
+        0x5e1804ff, // mov d31, v7[1]
+        0xd65f03c0, // ret
+    ];
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+
+    for abi in [X86HostAbi::SysV, X86HostAbi::Win64] {
+        for (avx2, fma) in [(false, false), (true, true)] {
+            let caps = TargetCaps {
+                has_avx2: avx2,
+                has_fma: fma,
+                ..TargetCaps::detect_host()
+            };
+            let eng = ExecutionEngine::new(EngineConfig {
+                caps,
+                ..EngineConfig::default()
+            });
+            let (compiled, _) = eng
+                .compile_arm64_to_x86_64(&bytes, 0x10000, 0x10000, abi)
+                .unwrap_or_else(|e| panic!("compile failed abi={abi:?} avx2={avx2}: {e}"));
+            let n = verify_x86_64_encoding(&compiled.code)
+                .unwrap_or_else(|e| panic!("verify_x86_64_encoding failed abi={abi:?} avx2={avx2}: {e}"));
+            assert!(n >= 40, "expected rich x86_64 output, got {n} insns");
+        }
+    }
+}
+
+#[test]
+fn test_phase55_nbody64_init_and_ops_runtime() {
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::CpuState;
+
+    // 1. Test the exact _run_nbody64 init loop instruction sequence (0x100001cbc..0x100001d64)
+    //    executed via Arm64 -> X86_64 (SysV SSE2) -> Arm64!
+    let words: Vec<u32> = vec![
+        0x528019a9, // mov w9, #0xcd
+        0x0e040d46, // dup.2s v6, w10
+        0x12001d4b, // and w11, w10, #0xff
+        0x1b097d6b, // mul w11, w11, w9
+        0x530a7d6b, // lsr w11, w11, #10
+        0x0b0b096b, // add w11, w11, w11, lsl #2
+        0x4b0b014b, // sub w11, w10, w11
+        0x9100054a, // add x10, x10, #1
+        0x1e43f549, // ucvtf d9, w10, #3 (save in d9 so shrn into v7 doesn't overwrite)
+        0x0ea09cc6, // mul.2s v6, v6, v0
+        0x0e211cc6, // and.8b v6, v6, v1
+        0x2ea2c0c7, // umull.2d v7, v6, v2
+        0x0f2084e7, // shrn.2s v7, v7, #32
+        0x2ea394e6, // mls.2s v6, v7, v3
+        0x2f20a4c6, // ushll.2d v6, v6, #0
+        0x6e61d8c6, // ucvtf.2d v6, v6
+        0x6e64dcc6, // fmul.2d v6, v6, v4
+        0x4e65d4c6, // fadd.2d v6, v6, v5
+        0x1100056b, // add w11, w11, #1
+        0x12001d6b, // and w11, w11, #0xff
+        0x1e43fd68, // ucvtf d8, w11, #1  (save in d8 so we can inspect d7 too!)
+        0xd65f03c0, // ret
+    ];
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let (compiled, _) = eng
+        .compile_arm64_to_x86_64(&bytes, 0x10000, 0x10000, X86HostAbi::SysV)
+        .unwrap();
+
+    let mut arm_st = CpuState::new(0x10000, false);
+    arm_st.set_arm64_reg(10, 2); // i = 2: expect pos_x=1.5, pos_y=1.25, pos_z=0.375, mass=1.5
+    arm_st.set_arm64_v(0, [7u64 | (11u64 << 32), 0]);
+    arm_st.set_arm64_v(1, [0x0000_FFFF_0000_FFFF, 0]);
+    arm_st.set_arm64_v(2, [0x0d79_435fu64 | (0x0b21_642du64 << 32), 0]);
+    arm_st.set_arm64_v(3, [19u64 | (23u64 << 32), 0]);
+    arm_st.set_arm64_v(4, [0.25f64.to_bits(), 0.125f64.to_bits()]);
+    arm_st.set_arm64_v(5, [(-2.0f64).to_bits(), (-1.5f64).to_bits()]);
+
+    let mut host_stack = vec![0u8; 64 * 1024];
+    let sp_off = 64 * 1024 - 128;
+    host_stack[sp_off..sp_off + 8].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+    let sp = unsafe { host_stack.as_mut_ptr().add(sp_off) } as u64;
+    let mut host_st = CpuState::new(0x20000, false);
+    arm_st.set_arm64_reg(30, SENTINEL_RETURN_VA);
+    host_st.regs[a2x_core::state::REG_RDI as usize] = (&mut arm_st as *mut CpuState) as u64;
+    host_st.regs[a2x_core::state::REG_RSP as usize] = sp;
+    eng.call_guest_fn(&compiled.code, 0x20000, a2x_core::ir::GuestArch::X86_64, &mut host_st)
+        .unwrap();
+
+    assert_eq!(f64::from_bits(arm_st.arm64_v(9)[0]), 0.375, "d9 pos_z mismatch");
+    assert_eq!(f64::from_bits(arm_st.arm64_v(8)[0]), 1.5, "d8 mass mismatch");
+    assert_eq!(f64::from_bits(arm_st.arm64_v(6)[0]), 1.5, "v6[0] pos_x mismatch");
+    assert_eq!(f64::from_bits(arm_st.arm64_v(6)[1]), 1.25, "v6[1] pos_y mismatch");
+
+    // 2. Test fsqrt.2d, ld1r.2d, ld1.d[1], st1.d[1], mov.d[1], mov d, v[1], zip1.2d, zip2.2d
+    let mut mem = [1.0f64, 2.0, 3.0, 4.0, 0.0, 0.0];
+    let words2: Vec<u32> = vec![
+        0x6ee1fb7f, // fsqrt.2d v31, v27
+        0x6ee1fb7c, // fsqrt.2d v28, v27 (keep v28 to verify fsqrt)
+        0x6e7b_fd1b, // fdiv.2d v27, v8, v27 (dst == rhs!)
+        0x4ddfce01, // ld1r.2d {v1}, [x16], #8
+        0x4d408602, // ld1.d {v2}[1], [x16]
+        0x6e1804c5, // mov.d v5[1], v6[0]
+        0x5e1804ff, // mov d31, v7[1]
+        0x4ec33844, // zip1.2d v4, v2, v3
+        0x4ec27828, // zip2.2d v8, v1, v2
+        0x4d008628, // st1.d {v8}[1], [x17]
+        0xd65f03c0, // ret
+    ];
+    let mut bytes2 = Vec::with_capacity(words2.len() * 4);
+    for w in words2 {
+        bytes2.extend_from_slice(&w.to_le_bytes());
+    }
+    eng.reset_ibc();
+    let (c2, _) = eng
+        .compile_arm64_to_x86_64(&bytes2, 0x10000, 0x10000, X86HostAbi::SysV)
+        .unwrap();
+    let mut st2 = CpuState::new(0x10000, false);
+    st2.set_arm64_reg(30, SENTINEL_RETURN_VA);
+    st2.set_arm64_reg(16, mem.as_mut_ptr() as u64);
+    st2.set_arm64_reg(17, unsafe { mem.as_mut_ptr().add(4) } as u64);
+    st2.set_arm64_v(8, [18.0f64.to_bits(), 64.0f64.to_bits()]);
+    st2.set_arm64_v(27, [9.0f64.to_bits(), 16.0f64.to_bits()]);
+    st2.set_arm64_v(2, [10.0f64.to_bits(), 20.0f64.to_bits()]);
+    st2.set_arm64_v(3, [30.0f64.to_bits(), 40.0f64.to_bits()]);
+    st2.set_arm64_v(5, [50.0f64.to_bits(), 60.0f64.to_bits()]);
+    st2.set_arm64_v(6, [70.0f64.to_bits(), 80.0f64.to_bits()]);
+    st2.set_arm64_v(7, [90.0f64.to_bits(), 100.0f64.to_bits()]);
+
+    let mut host_st2 = CpuState::new(0x20000, false);
+    host_st2.regs[a2x_core::state::REG_RDI as usize] = (&mut st2 as *mut CpuState) as u64;
+    host_st2.regs[a2x_core::state::REG_RSP as usize] = sp;
+    eng.call_guest_fn(&c2.code, 0x20000, a2x_core::ir::GuestArch::X86_64, &mut host_st2)
+        .unwrap();
+
+    assert_eq!(st2.arm64_reg(16), mem.as_ptr() as u64 + 8);
+    assert_eq!(st2.arm64_v(28), [3.0f64.to_bits(), 4.0f64.to_bits()], "fsqrt.2d");
+    assert_eq!(st2.arm64_v(27), [2.0f64.to_bits(), 4.0f64.to_bits()], "fdiv.2d dst==rhs");
+    assert_eq!(st2.arm64_v(1), [1.0f64.to_bits(), 1.0f64.to_bits()], "ld1r.2d");
+    assert_eq!(st2.arm64_v(2), [10.0f64.to_bits(), 2.0f64.to_bits()], "ld1.d[1]");
+    assert_eq!(st2.arm64_v(5), [50.0f64.to_bits(), 70.0f64.to_bits()], "mov.d[1]");
+    assert_eq!(st2.arm64_v(31), [100.0f64.to_bits(), 0], "mov d31, v7[1]");
+    assert_eq!(st2.arm64_v(4), [10.0f64.to_bits(), 30.0f64.to_bits()], "zip1.2d");
+    assert_eq!(st2.arm64_v(8), [1.0f64.to_bits(), 2.0f64.to_bits()], "zip2.2d");
+    assert_eq!(mem[4], 2.0f64, "st1.d[1]");
+
+    // 3. Regression test: fsub.2d (0xBFA0_FC00 mask), cmn w22, w13 preserving SP,
+    //    and strb with IndexExt::Uxtw (RAX vs RCX scratch clobber).
+    let mut store_buf = [0xEEu8; 16];
+    let words3: Vec<u32> = vec![
+        0x4ee1d4e7, // fsub.2d v7, v7, v1 (Q=1, U=0, bit23=1, sz=1/f64)
+        0x2b0d02df, // cmn w22, w13 (ADDS WZR, W22, W13 — must NOT clobber SP!)
+        0x38234918, // strb w24, [x8, w3, uxtw]
+        0x3824491f, // strb wzr, [x8, w4, uxtw]
+        0xd65f03c0, // ret
+    ];
+    let mut bytes3 = Vec::with_capacity(words3.len() * 4);
+    for w in words3 {
+        bytes3.extend_from_slice(&w.to_le_bytes());
+    }
+    eng.reset_ibc();
+    let (c3, _) = eng
+        .compile_arm64_to_x86_64(&bytes3, 0x10000, 0x10000, X86HostAbi::SysV)
+        .unwrap();
+    let mut st3 = CpuState::new(0x10000, false);
+    st3.set_arm64_reg(30, SENTINEL_RETURN_VA);
+    st3.set_arm64_reg(31, 0x0000_7000_0000_1230); // SP sentinel
+    st3.set_arm64_reg(22, 0x1234);
+    st3.set_arm64_reg(13, 0x5678);
+    st3.set_arm64_reg(8, store_buf.as_mut_ptr() as u64);
+    st3.set_arm64_reg(3, 0xFFFF_FFFF_0000_0005); // upper 32b garbage -> uxtw MUST pick [5]
+    st3.set_arm64_reg(4, 0xFFFF_FFFF_0000_0009); // upper 32b garbage -> uxtw MUST pick [9]
+    st3.set_arm64_reg(24, 0x42);
+    st3.set_arm64_v(7, [10.0f64.to_bits(), 20.0f64.to_bits()]);
+    st3.set_arm64_v(1, [3.0f64.to_bits(), 7.5f64.to_bits()]);
+    let mut host_st3 = CpuState::new(0x20000, false);
+    host_st3.regs[a2x_core::state::REG_RDI as usize] = (&mut st3 as *mut CpuState) as u64;
+    host_st3.regs[a2x_core::state::REG_RSP as usize] = sp;
+    eng.call_guest_fn(&c3.code, 0x20000, a2x_core::ir::GuestArch::X86_64, &mut host_st3)
+        .unwrap();
+    assert_eq!(st3.arm64_v(7), [7.0f64.to_bits(), 12.5f64.to_bits()], "fsub.2d mismatch");
+    assert_eq!(st3.arm64_reg(31), 0x0000_7000_0000_1230, "cmn clobbered SP (x31)");
+    assert_eq!(store_buf[5], 0x42, "strb uxtw value clobbered");
+    assert_eq!(store_buf[9], 0x00, "strb wzr uxtw value clobbered");
+    assert_eq!(store_buf[0], 0xEE);
+
+    // 4. Test x86_64 -> ARM64 SSE2 ops added for double-translation: PSRLDQ, PMAXUB, PMULUDQ, SQRTPD.
+    let sse_code: Vec<u8> = vec![
+        0x66, 0x0F, 0x73, 0xD8, 0x04, // psrldq xmm0, 4
+        0x66, 0x0F, 0xDE, 0xCA,       // pmaxub xmm1, xmm2
+        0x66, 0x0F, 0xF4, 0xDC,       // pmuludq xmm3, xmm4
+        0x66, 0x0F, 0x51, 0xEE,       // sqrtpd xmm5, xmm6
+        0xC3,                         // ret
+    ];
+    eng.reset_ibc();
+    let sse_reg = eng
+        .compile_region(&sse_code, 0x30000, 0x30000, a2x_core::ir::GuestArch::X86_64)
+        .unwrap();
+    let mut sst = CpuState::new(0x30000, false);
+    sst.xmm[0] = [0x1111_1111_0000_0000, 0x3333_3333_2222_2222];
+    sst.xmm[1] = [0x01FF_02FE_03FD_04FC, 0x1020_3040_5060_7080];
+    sst.xmm[2] = [0x02FE_01FF_04FC_03FD, 0x8070_6050_4030_2010];
+    sst.xmm[3] = [0xFFFF_FFFF_0000_0005, 0xDEAD_BEEF_0000_0007];
+    sst.xmm[4] = [0x1111_2222_0000_0009, 0x3333_4444_0000_000B];
+    sst.xmm[6] = [25.0f64.to_bits(), 144.0f64.to_bits()];
+    sse_reg.execute_once(&mut sst);
+    assert_eq!(sst.xmm[0], [0x2222_2222_1111_1111, 0x0000_0000_3333_3333], "psrldq");
+    assert_eq!(sst.xmm[1], [0x02FF_02FF_04FD_04FD, 0x8070_6050_5060_7080], "pmaxub");
+    assert_eq!(sst.xmm[3], [45u64, 77u64], "pmuludq");
+    assert_eq!(sst.xmm[5], [5.0f64.to_bits(), 12.0f64.to_bits()], "sqrtpd");
 }

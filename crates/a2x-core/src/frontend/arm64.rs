@@ -5,8 +5,9 @@
 
 use crate::frontend::GuestFrontend;
 use crate::ir::{
-    AluBinOp, BasicBlock, CondCode, CondSelOp, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr,
-    MemOrder, Operand, SegBase, ShiftKind, SimdBitOp, SimdElem, SysReg, Terminator, Width, XmmSrc,
+    AluBinOp, BasicBlock, CondCode, CondSelOp, FpBinOp, GuestArch, IndexExt, IrInst, IrRegion,
+    MemAddr, MemOrder, Operand, SegBase, ShiftKind, SimdBitOp, SimdElem, SysReg, Terminator,
+    VecPermOp, VecReduceOp, Width, XmmSrc,
 };
 use crate::state::{ARM64_REG_SP, EXIT_HALT, EXIT_SYSCALL, EXIT_UNIMPL};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -348,6 +349,7 @@ fn mem_addr_base_disp(base: u8, disp: i32) -> MemAddr {
         abs_base: None,
         base: Some(base),
         index: None,
+        index_ext: IndexExt::None,
         scale: 1,
         disp,
     }
@@ -753,10 +755,32 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
                     abs_base: None,
                     base: Some(rn),
                     index: Some(rm),
+                    index_ext: IndexExt::None,
                     scale: 1u8 << imm3,
                     disp: 0,
                 },
                 width,
+            });
+            return Ok(());
+        }
+        if imm3 <= 4 {
+            let ext_width = match option & 3 {
+                0 => Width::B8,
+                1 => Width::B16,
+                2 => Width::B32,
+                _ => Width::B64,
+            };
+            let signed_ext = option >= 4;
+            insts.push(IrInst::Alu3Ext {
+                op,
+                dst: rd,
+                lhs: rn,
+                rhs: rm,
+                ext_width,
+                signed_ext,
+                shift_amt: imm3 as u8,
+                width,
+                set_flags,
             });
             return Ok(());
         }
@@ -784,6 +808,7 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
                     abs_base: None,
                     base: Some(rn),
                     index: Some(rm),
+                    index_ext: IndexExt::None,
                     scale: 1u8 << imm6,
                     disp: 0,
                 },
@@ -1100,6 +1125,23 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         }
         return Ok(());
     }
+    // SMADDL / SMSUBL / UMADDL / UMSUBL (SMULL/UMULL when ra == 31)
+    if (w & 0xFF60_0000) == 0x9B20_0000 {
+        if rd != 31 {
+            let signed = ((w >> 23) & 1) == 0;
+            let negate_prod = ((w >> 15) & 1) != 0;
+            let addend = if ra == 31 { None } else { Some(ra) };
+            insts.push(IrInst::MulWidenAdd {
+                dst: rd,
+                mul_lhs: rn,
+                mul_rhs: rm,
+                addend,
+                signed,
+                negate_prod,
+            });
+        }
+        return Ok(());
+    }
 
     // 14. Data-processing 2-source (UDIV/SDIV/LSLV/LSRV/ASRV/RORV)
     if (w & 0x7FE0_0000) == 0x1AC0_0000 {
@@ -1221,6 +1263,7 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             abs_base: Some(target),
             base: None,
             index: None,
+            index_ext: IndexExt::None,
             scale: 1,
             disp: 0,
         };
@@ -1250,6 +1293,7 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
                 abs_base: Some(target),
                 base: None,
                 index: None,
+                index_ext: IndexExt::None,
                 scale: 1,
                 disp: 0,
             }),
@@ -1523,6 +1567,13 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
     if (w & 0x3F20_0C00) == 0x3820_0800 {
         let size = (w >> 30) & 3;
         let opc = (w >> 22) & 3;
+        let option = (w >> 13) & 7;
+        let index_ext = match option {
+            2 => IndexExt::Uxtw,
+            6 => IndexExt::Sxtw,
+            3 | 7 => IndexExt::None,
+            _ => return Err(format!("unsupported GPR ld/st reg option={option} at 0x{va:x}")),
+        };
         let s_bit = ((w >> 12) & 1) != 0;
         let mw = size_to_width(size);
         let scale = if s_bit { mw.bytes() as u8 } else { 1 };
@@ -1531,6 +1582,7 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             abs_base: None,
             base: Some(rn),
             index: if rm == 31 { None } else { Some(rm) },
+            index_ext,
             scale,
             disp: 0,
         };
@@ -1609,6 +1661,13 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
     if (w & 0x3F20_0C00) == 0x3C20_0800 {
         let size = (w >> 30) & 3;
         let opc = (w >> 22) & 3;
+        let option = (w >> 13) & 7;
+        let index_ext = match option {
+            2 => IndexExt::Uxtw,
+            6 => IndexExt::Sxtw,
+            3 | 7 => IndexExt::None,
+            _ => return Err(format!("unsupported FP ld/st reg option={option} at 0x{va:x}")),
+        };
         let is_load = (opc & 1) != 0;
         let is_128 = (opc & 2) != 0;
         let s_bit = ((w >> 12) & 1) != 0;
@@ -1618,6 +1677,7 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             abs_base: None,
             base: Some(rn),
             index: if rm == 31 { None } else { Some(rm) },
+            index_ext,
             scale: if s_bit { bytes as u8 } else { 1 },
             disp: 0,
         };
@@ -1723,6 +1783,35 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         });
         return Ok(());
     }
+    if (w & 0x7FBF_FC00) == 0x1E23_0000 {
+        // UCVTF Vd, Rn
+        let is_f64 = ((w >> 22) & 1) != 0;
+        insts.push(IrInst::CvtIntToFpFixed {
+            dst_xmm: rd,
+            src_gpr: rn,
+            int_width: width,
+            fp_elem: if is_f64 { SimdElem::F64 } else { SimdElem::F32 },
+            signed: false,
+            fbits: 0,
+        });
+        return Ok(());
+    }
+    if (w & 0x7F3E_0000) == 0x1E02_0000 {
+        // Fixed-point SCVTF / UCVTF Vd, Rn, #fbits
+        let is_f64 = ((w >> 22) & 1) != 0;
+        let signed = ((w >> 16) & 1) == 0;
+        let scale = (w >> 10) & 0x3F;
+        let fbits = 64u32.saturating_sub(scale) as u8;
+        insts.push(IrInst::CvtIntToFpFixed {
+            dst_xmm: rd,
+            src_gpr: rn,
+            int_width: width,
+            fp_elem: if is_f64 { SimdElem::F64 } else { SimdElem::F32 },
+            signed,
+            fbits,
+        });
+        return Ok(());
+    }
     if (w & 0x7FBF_FC00) == 0x1E38_0000 {
         // FCVTZS Rd, Vn
         let is_f64 = ((w >> 22) & 1) != 0;
@@ -1776,6 +1865,107 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
     }
 
     // 27. Packed 128-bit NEON (FADD/FSUB/FMUL/FDIV, ADD/SUB, AND/BIC/ORR/EOR, CMEQ #0, DUP, EXT, MOVI #0, LD1, USHLL, ADDP)
+    // LD1R { Vt.T }, [Xn] / [Xn], #imm|Xm
+    if (w & 0xBFFF_F000) == 0x0D40_C000 {
+        let q = ((w >> 30) & 1) != 0;
+        let size = (w >> 10) & 3;
+        insts.push(IrInst::XmmLoadDup {
+            dst: rd,
+            addr: mem_addr_base_disp(rn, 0),
+            elem: size_to_width(size),
+            q,
+        });
+        return Ok(());
+    }
+    if (w & 0xBFE0_F000) == 0x0DC0_C000 {
+        let q = ((w >> 30) & 1) != 0;
+        let size = (w >> 10) & 3;
+        insts.push(IrInst::XmmLoadDup {
+            dst: rd,
+            addr: mem_addr_base_disp(rn, 0),
+            elem: size_to_width(size),
+            q,
+        });
+        let inc = if rm == 31 {
+            Operand::Imm(1u64 << size)
+        } else {
+            Operand::Reg(rm)
+        };
+        insts.push(IrInst::Alu {
+            op: AluBinOp::Add,
+            dst: rn,
+            src: inc,
+            width: Width::B64,
+            set_flags: false,
+        });
+        return Ok(());
+    }
+    // LD1 { Vt.D }[lane], [Xn] / [Xn], #8|Xm
+    if (w & 0xBFFF_FC00) == 0x0D40_8400 {
+        let lane = ((w >> 30) & 1) as u8;
+        insts.push(IrInst::XmmInsertLaneMem {
+            dst: rd,
+            addr: mem_addr_base_disp(rn, 0),
+            lane,
+            elem: SimdElem::F64,
+        });
+        return Ok(());
+    }
+    if (w & 0xBFE0_FC00) == 0x0DC0_8400 {
+        let lane = ((w >> 30) & 1) as u8;
+        insts.push(IrInst::XmmInsertLaneMem {
+            dst: rd,
+            addr: mem_addr_base_disp(rn, 0),
+            lane,
+            elem: SimdElem::F64,
+        });
+        let inc = if rm == 31 {
+            Operand::Imm(8)
+        } else {
+            Operand::Reg(rm)
+        };
+        insts.push(IrInst::Alu {
+            op: AluBinOp::Add,
+            dst: rn,
+            src: inc,
+            width: Width::B64,
+            set_flags: false,
+        });
+        return Ok(());
+    }
+    // ST1 { Vt.D }[lane], [Xn] / [Xn], #8|Xm
+    if (w & 0xBFFF_FC00) == 0x0D00_8400 {
+        let lane = ((w >> 30) & 1) as u8;
+        insts.push(IrInst::XmmStoreLaneMem {
+            addr: mem_addr_base_disp(rn, 0),
+            src: rd,
+            lane,
+            elem: SimdElem::F64,
+        });
+        return Ok(());
+    }
+    if (w & 0xBFE0_FC00) == 0x0D80_8400 {
+        let lane = ((w >> 30) & 1) as u8;
+        insts.push(IrInst::XmmStoreLaneMem {
+            addr: mem_addr_base_disp(rn, 0),
+            src: rd,
+            lane,
+            elem: SimdElem::F64,
+        });
+        let inc = if rm == 31 {
+            Operand::Imm(8)
+        } else {
+            Operand::Reg(rm)
+        };
+        insts.push(IrInst::Alu {
+            op: AluBinOp::Add,
+            dst: rn,
+            src: inc,
+            width: Width::B64,
+            set_flags: false,
+        });
+        return Ok(());
+    }
     // LD1 { Vt.S }[lane], [Xn]
     if (w & 0xBFFF_EC00) == 0x0D40_8000 {
         let lane = ((((w >> 30) & 1) << 1) | ((w >> 12) & 1)) as u8;
@@ -1787,7 +1977,7 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         });
         return Ok(());
     }
-    // Scalar DUP Sd/Dd, Vn[lane] (e.g. `mov s5, v1[1]`)
+    // Scalar DUP Sd/Dd, Vn[lane] (e.g. `mov s5, v1[1]`, `mov d31, v7[1]`)
     if (w & 0xFFE0_FC00) == 0x5E00_0400 {
         let imm5 = (w >> 16) & 0x1F;
         if (imm5 & 7) == 4 {
@@ -1800,11 +1990,24 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             return Ok(());
         } else if (imm5 & 15) == 8 {
             let lane = (imm5 >> 4) & 1;
-            insts.push(IrInst::XmmPshufd {
-                dst: rd,
-                src: XmmSrc::Reg(rn),
-                imm8: if lane == 1 { 0xEE } else { 0x44 },
-            });
+            if lane == 0 {
+                insts.push(IrInst::XmmMov {
+                    dst: rd,
+                    src: XmmSrc::Reg(rn),
+                    elem: SimdElem::I64,
+                });
+            } else {
+                insts.push(IrInst::XmmPshufd {
+                    dst: rd,
+                    src: XmmSrc::Reg(rn),
+                    imm8: 0x4E,
+                });
+                insts.push(IrInst::XmmMov {
+                    dst: rd,
+                    src: XmmSrc::Reg(rd),
+                    elem: SimdElem::I64,
+                });
+            }
             return Ok(());
         }
     }
@@ -1822,6 +2025,26 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             dst: rd,
             src: XmmSrc::Reg(rn),
             elem: SimdElem::I32,
+        });
+        return Ok(());
+    }
+    // General INS Vd.T[dst_lane], Vn.T[src_lane] (e.g. `mov.d v5[1], v6[0]`)
+    if (w & 0xFFE0_8400) == 0x6E00_0400 {
+        let imm5 = (w >> 16) & 0x1F;
+        let imm4 = (w >> 11) & 0xF;
+        let (elem, dst_lane, src_lane) = match imm5.trailing_zeros() {
+            3 => (Width::B64, (imm5 >> 4) as u8, (imm4 >> 3) as u8),
+            2 => (Width::B32, (imm5 >> 3) as u8, (imm4 >> 2) as u8),
+            1 => (Width::B16, (imm5 >> 2) as u8, (imm4 >> 1) as u8),
+            0 => (Width::B8, (imm5 >> 1) as u8, imm4 as u8),
+            _ => return Err(format!("unsupported INS imm5={imm5} at 0x{va:x}")),
+        };
+        insts.push(IrInst::XmmInsLane {
+            dst: rd,
+            src: rn,
+            dst_lane,
+            src_lane,
+            elem,
         });
         return Ok(());
     }
@@ -1857,6 +2080,26 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         let (lo, hi) = expand_advsimd_imm(q, op, cmode, imm8)
             .ok_or_else(|| format!("unsupported NEON MOVI/MVNI/FMOV 0x{w:08x} at 0x{va:x}"))?;
         insts.push(IrInst::XmmConst { dst: rd, lo, hi });
+        return Ok(());
+    }
+    // SHRN / SHRN2 (MUST precede generic USHR/SSHR/SHL mask 0x0F00_0400!)
+    if (w & 0xBF80_FC00) == 0x0F00_8400 {
+        let high = ((w >> 30) & 1) != 0;
+        let immh = (w >> 19) & 0xF;
+        let imm7 = ((immh << 3) | ((w >> 16) & 7)) as u8;
+        let (src_elem, shift) = match immh {
+            4 => (Width::B64, 64u8.saturating_sub(imm7)),
+            2 => (Width::B32, 32u8.saturating_sub(imm7)),
+            1 => (Width::B16, 16u8.saturating_sub(imm7)),
+            _ => return Err(format!("unsupported SHRN immh={immh} at 0x{va:x}")),
+        };
+        insts.push(IrInst::XmmShiftRightNarrow {
+            dst: rd,
+            src: rn,
+            src_elem,
+            shift,
+            high,
+        });
         return Ok(());
     }
     // USHR / SSHR / SHL vector shift by immediate (immh != 0)
@@ -1918,8 +2161,9 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         });
         return Ok(());
     }
-    // MLA / MLS integer (.4H/.8H/.4S)
+    // MLA / MLS integer (.4H/.8H/.2S/.4S)
     if (w & 0x9F20_FC00) == 0x0E20_9400 {
+        let q = ((w >> 30) & 1) != 0;
         let is_sub = ((w >> 29) & 1) != 0;
         let sz = (w >> 22) & 3;
         let elem = match sz {
@@ -1933,10 +2177,30 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             rhs: rm,
             elem,
             is_sub,
+            q,
         });
         return Ok(());
     }
-    // UMULL.4S (u=1, sz=1)
+    // MUL integer vector (.8B/.16B/.4H/.8H/.2S/.4S)
+    if (w & 0xBF20_FC00) == 0x0E20_9C00 {
+        let q = ((w >> 30) & 1) != 0;
+        let sz = (w >> 22) & 3;
+        let elem = match sz {
+            0 => Width::B8,
+            1 => Width::B16,
+            2 => Width::B32,
+            _ => return Err(format!("unsupported vector MUL sz={sz} at 0x{va:x}")),
+        };
+        insts.push(IrInst::XmmIntMul3 {
+            dst: rd,
+            lhs: rn,
+            rhs: rm,
+            elem,
+            q,
+        });
+        return Ok(());
+    }
+    // UMULL.4S / UMULL.2D / UMULL2.2D
     if (w & 0x9F20_FC00) == 0x0E20_C000 {
         let u = ((w >> 29) & 1) != 0;
         let sz = (w >> 22) & 3;
@@ -1945,6 +2209,14 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
                 dst: rd,
                 lhs: rn,
                 rhs: rm,
+            });
+            return Ok(());
+        } else if u && sz == 2 {
+            insts.push(IrInst::XmmMulWidenU32 {
+                dst: rd,
+                lhs: rn,
+                rhs: rm,
+                high: ((w >> 30) & 1) != 0,
             });
             return Ok(());
         }
@@ -1970,16 +2242,63 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             return Ok(());
         }
     }
-    // SCVTF.4S/.2S (sz=0)
-    if (w & 0xBFBF_FC00) == 0x0E21_D800 {
-        let sz = (w >> 22) & 1;
-        if sz == 0 {
+    // SCVTF / UCVTF vector (.2S/.4S/.2D)
+    if (w & 0x9FBF_FC00) == 0x0E21_D800 {
+        let q = ((w >> 30) & 1) != 0;
+        let unsigned = ((w >> 29) & 1) != 0;
+        let is_f64 = ((w >> 22) & 1) != 0;
+        if !unsigned && !is_f64 && q {
             insts.push(IrInst::XmmCvtIntToFpPacked {
                 dst: rd,
                 src: XmmSrc::Reg(rn),
             });
-            return Ok(());
+        } else {
+            insts.push(IrInst::XmmCvtIntVecToFp {
+                dst: rd,
+                src: rn,
+                is_f64,
+                unsigned,
+                q,
+            });
         }
+        return Ok(());
+    }
+    // FSQRT vector (.2S/.4S/.2D)
+    if (w & 0xBFBF_FC00) == 0x2EA1_F800 {
+        let q = ((w >> 30) & 1) != 0;
+        let is_f64 = ((w >> 22) & 1) != 0;
+        insts.push(IrInst::XmmSqrtPacked {
+            dst: rd,
+            src: rn,
+            elem: if is_f64 { SimdElem::F64 } else { SimdElem::F32 },
+            q,
+        });
+        return Ok(());
+    }
+    // UMAXV / ADDV across vector
+    if (w & 0xBF3F_FC00) == 0x2E30_A800 {
+        let q = ((w >> 30) & 1) != 0;
+        let elem_size = size_to_width((w >> 22) & 3);
+        insts.push(IrInst::XmmReduce {
+            op: VecReduceOp::Umax,
+            dst: rd,
+            src: rn,
+            elem_size,
+            q,
+        });
+        return Ok(());
+    }
+    if (w & 0xBF3F_FC00) == 0x0E31_B800 {
+        let q = ((w >> 30) & 1) != 0;
+        let elem_size = size_to_width((w >> 22) & 3);
+        insts.push(IrInst::XmmReduce {
+            op: VecReduceOp::Add,
+            dst: rd,
+            src: rn,
+            elem_size,
+            q,
+        });
+        return Ok(());
     }
     // REV64.16B (sz=0)
     if (w & 0xBF3F_FC00) == 0x0E20_0800 {
@@ -1997,6 +2316,53 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             base_reg: rn,
             nregs,
             idx_reg: rm,
+        });
+        return Ok(());
+    }
+    // ZIP1 / ZIP2 / UZP1 / UZP2
+    if (w & 0xBF20_8C00) == 0x0E00_0800 {
+        let opc = (w >> 12) & 7;
+        let op = match opc {
+            1 => Some(VecPermOp::Uzp1),
+            3 => Some(VecPermOp::Zip1),
+            5 => Some(VecPermOp::Uzp2),
+            7 => Some(VecPermOp::Zip2),
+            _ => None,
+        };
+        if let Some(op) = op {
+            let q = ((w >> 30) & 1) != 0;
+            let elem_size = size_to_width((w >> 22) & 3);
+            insts.push(IrInst::XmmPermute {
+                op,
+                dst: rd,
+                lhs: rn,
+                rhs: rm,
+                elem_size,
+                q,
+            });
+            return Ok(());
+        }
+    }
+    // CMEQ Vd, Vn, Vm (vector register compare)
+    if (w & 0xBF20_FC00) == 0x2E20_8C00 {
+        let q = ((w >> 30) & 1) != 0;
+        let elem_size = size_to_width((w >> 22) & 3);
+        insts.push(IrInst::XmmCmpEq3 {
+            dst: rd,
+            lhs: rn,
+            rhs: rm,
+            elem_size,
+            q,
+        });
+        return Ok(());
+    }
+    // MVN / NOT Vd.T, Vn.T
+    if (w & 0xBFFF_FC00) == 0x2E20_5800 {
+        let q = ((w >> 30) & 1) != 0;
+        insts.push(IrInst::XmmNot {
+            dst: rd,
+            src: rn,
+            q,
         });
         return Ok(());
     }
@@ -2030,11 +2396,13 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
     }
     // BIC.8B/16B Vd, Vn, Vm (Vd = Vn & ~Vm -> XmmBit3 AndNot: (!lhs) & rhs)
     if (w & 0xBFE0_FC00) == 0x0E60_1C00 {
+        let q = ((w >> 30) & 1) != 0;
         insts.push(IrInst::XmmBit3 {
             op: SimdBitOp::AndNot,
             dst: rd,
             lhs: rm,
             rhs: rn,
+            q,
         });
         return Ok(());
     }
@@ -2061,7 +2429,7 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
     {
         let is_f64 = ((w >> 22) & 1) != 0;
         let elem = if is_f64 { SimdElem::F64 } else { SimdElem::F32 };
-        let op = match w & 0xBF20_FC00 {
+        let op = match w & 0xBFA0_FC00 {
             0x0E20_D400 => FpBinOp::Add,
             0x0EA0_D400 => FpBinOp::Sub,
             0x2E20_DC00 => FpBinOp::Mul,
@@ -2099,12 +2467,13 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         return Ok(());
     }
     if (w & 0xBFE0_FC00) == 0x0EA0_1C00 {
-        // ORR.8B/16B (MOV Vd.16B, Vn.16B when rn == rm)
+        let q = ((w >> 30) & 1) != 0;
+        // ORR.8B/16B (MOV Vd.16B, Vn.16B / Vd.8B, Vn.8B when rn == rm)
         if rn == rm {
             insts.push(IrInst::XmmMov {
                 dst: rd,
                 src: XmmSrc::Reg(rn),
-                elem: SimdElem::Bits128,
+                elem: if q { SimdElem::Bits128 } else { SimdElem::I64 },
             });
         } else {
             insts.push(IrInst::XmmBit3 {
@@ -2112,25 +2481,30 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
                 dst: rd,
                 lhs: rn,
                 rhs: rm,
+                q,
             });
         }
         return Ok(());
     }
     if (w & 0xBFE0_FC00) == 0x0E20_1C00 {
+        let q = ((w >> 30) & 1) != 0;
         insts.push(IrInst::XmmBit3 {
             op: SimdBitOp::And,
             dst: rd,
             lhs: rn,
             rhs: rm,
+            q,
         });
         return Ok(());
     }
     if (w & 0xBFE0_FC00) == 0x2E20_1C00 {
+        let q = ((w >> 30) & 1) != 0;
         insts.push(IrInst::XmmBit3 {
             op: SimdBitOp::Xor,
             dst: rd,
             lhs: rn,
             rhs: rm,
+            q,
         });
         return Ok(());
     }

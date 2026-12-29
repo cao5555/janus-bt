@@ -372,6 +372,119 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             e.pipe = Pipe::Fp;
             e.latency = 1;
         }
+        IrInst::Alu3Ext {
+            dst,
+            lhs,
+            rhs,
+            set_flags,
+            ..
+        } => {
+            e.gpr_read |= gpr_bit(lhs) | gpr_bit(rhs);
+            if !(set_flags && dst == 31) {
+                e.gpr_write |= gpr_bit(dst);
+            }
+            if set_flags {
+                e.flags_write = true;
+            }
+            e.latency = 2;
+        }
+        IrInst::MulWidenAdd {
+            dst,
+            mul_lhs,
+            mul_rhs,
+            addend,
+            ..
+        } => {
+            e.gpr_read |= gpr_bit(mul_lhs) | gpr_bit(mul_rhs);
+            if let Some(a) = addend {
+                e.gpr_read |= gpr_bit(a);
+            }
+            e.gpr_write |= gpr_bit(dst);
+            e.latency = 4;
+        }
+        IrInst::CvtIntToFpFixed {
+            dst_xmm, src_gpr, ..
+        } => {
+            e.gpr_read |= gpr_bit(src_gpr);
+            e.xmm_write |= xmm_bit(dst_xmm);
+            e.pipe = Pipe::Fp;
+            e.latency = 5;
+        }
+        IrInst::XmmNot { dst, src, .. } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 1;
+        }
+        IrInst::XmmCmpEq3 { dst, lhs, rhs, .. }
+        | IrInst::XmmPermute { dst, lhs, rhs, .. } => {
+            e.xmm_read |= xmm_bit(lhs) | xmm_bit(rhs);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 2;
+        }
+        IrInst::XmmReduce { dst, src, .. } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 4;
+        }
+        IrInst::XmmIntMul3 { dst, lhs, rhs, .. }
+        | IrInst::XmmMulWidenU32 { dst, lhs, rhs, .. } => {
+            e.xmm_read |= xmm_bit(lhs) | xmm_bit(rhs);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 3;
+        }
+        IrInst::XmmShiftRightNarrow {
+            dst, src, high, ..
+        } => {
+            e.xmm_read |= xmm_bit(src);
+            if high {
+                e.xmm_read |= xmm_bit(dst);
+            }
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 2;
+        }
+        IrInst::XmmCvtIntVecToFp { dst, src, .. } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 4;
+        }
+        IrInst::XmmSqrtPacked { dst, src, .. } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 12;
+        }
+        IrInst::XmmLoadDup {
+            dst, addr, elem, ..
+        } => {
+            e.gpr_read |= addr_gpr_reads(addr);
+            e.mem_read = true;
+            e.mem_slot = simple_slot(addr, elem.bytes() as u8);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Load;
+            e.latency = 5;
+        }
+        IrInst::XmmStoreLaneMem {
+            addr, src, elem, ..
+        } => {
+            e.gpr_read |= addr_gpr_reads(addr);
+            e.xmm_read |= xmm_bit(src);
+            e.mem_write = true;
+            e.mem_slot = simple_slot(addr, elem_bytes(elem));
+            e.pipe = Pipe::Store;
+            e.latency = 1;
+        }
+        IrInst::XmmInsLane { dst, src, .. } => {
+            e.xmm_read |= xmm_bit(dst) | xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 2;
+        }
         IrInst::XmmFma {
             dst,
             acc,
@@ -644,6 +757,29 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             apply_xmm_src_read(&mut e, src, bytes, op_lat);
             e.xmm_write |= xmm_bit(dst);
         }
+        IrInst::XmmSqrtP { dst, src, elem } => {
+            apply_xmm_src_read(&mut e, src, elem_bytes(elem), 12);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::XmmShiftBytesRight { dst, .. } => {
+            e.xmm_read |= xmm_bit(dst);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 1;
+        }
+        IrInst::XmmUmaxB { dst, src } => {
+            e.xmm_read |= xmm_bit(dst);
+            apply_xmm_src_read(&mut e, src, 16, 2);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::XmmMulUdq { dst, src } => {
+            e.xmm_read |= xmm_bit(dst);
+            apply_xmm_src_read(&mut e, src, 16, 4);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+        }
         IrInst::XmmSqrt { dst, src, elem } => {
             apply_xmm_src_read(&mut e, src, elem_bytes(elem), 12);
             e.xmm_write |= xmm_bit(dst);
@@ -822,6 +958,12 @@ fn x86_lowering_clobbers_flags(inst: &IrInst) -> bool {
         | IrInst::XmmIntBin3 { .. }
         | IrInst::XmmBit { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmBit3 { .. }
+        | IrInst::XmmNot { .. }
+        | IrInst::XmmCmpEq3 { .. }
+        | IrInst::XmmPermute { .. }
+        | IrInst::XmmMulWidenU32 { .. }
+        | IrInst::XmmShiftRightNarrow { src_elem: Width::B64, .. }
+        | IrInst::XmmSqrtPacked { .. }
         | IrInst::XmmFma { .. }
         | IrInst::XmmSqrt { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmPshufd { src: XmmSrc::Reg(_), .. }
@@ -831,6 +973,10 @@ fn x86_lowering_clobbers_flags(inst: &IrInst) -> bool {
         | IrInst::XmmPairAddU64 { .. }
         | IrInst::XmmCvtIntToFpPacked { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmShiftImm { .. }
+        | IrInst::XmmShiftBytesRight { .. }
+        | IrInst::XmmUmaxB { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmMulUdq { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmSqrtP { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmNarrowU32ToU16 { .. }
         | IrInst::XmmAddWidenU16 { .. }
         | IrInst::CvtIntToFp { .. }

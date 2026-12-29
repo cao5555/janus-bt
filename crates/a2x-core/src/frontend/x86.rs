@@ -776,6 +776,34 @@ impl X86Frontend {
                         let src = extract_xmm_src(inst, 1)?;
                         insts.push(IrInst::XmmSqrt { dst, src, elem: SimdElem::F32 });
                     }
+                    Mnemonic::Sqrtpd => {
+                        let dst = xmm_index(inst.op_register(0))?;
+                        let src = extract_xmm_src(inst, 1)?;
+                        insts.push(IrInst::XmmSqrtP { dst, src, elem: SimdElem::F64 });
+                    }
+                    Mnemonic::Sqrtps => {
+                        let dst = xmm_index(inst.op_register(0))?;
+                        let src = extract_xmm_src(inst, 1)?;
+                        insts.push(IrInst::XmmSqrtP { dst, src, elem: SimdElem::F32 });
+                    }
+                    Mnemonic::Psrldq => {
+                        if inst.op_kind(1) == OpKind::Immediate8 {
+                            insts.push(IrInst::XmmShiftBytesRight {
+                                dst: xmm_index(inst.op_register(0))?,
+                                bytes: inst.immediate8(),
+                            });
+                        } else {
+                            return Err(format!("unsupported non-immediate Psrldq at 0x{va:x}"));
+                        }
+                    }
+                    Mnemonic::Pmaxub => insts.push(IrInst::XmmUmaxB {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                    }),
+                    Mnemonic::Pmuludq => insts.push(IrInst::XmmMulUdq {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                    }),
                     Mnemonic::Ucomisd | Mnemonic::Comisd => {
                         let lhs = xmm_index(inst.op_register(0))?;
                         let rhs = extract_xmm_src(inst, 1)?;
@@ -1250,6 +1278,7 @@ fn extract_mem_addr(inst: &Instruction) -> Result<MemAddr, String> {
             abs_base: Some(inst.ip_rel_memory_address()),
             base: None,
             index: None,
+            index_ext: crate::ir::IndexExt::None,
             scale: 1,
             disp: 0,
         });
@@ -1271,6 +1300,7 @@ fn extract_mem_addr(inst: &Instruction) -> Result<MemAddr, String> {
         abs_base: None,
         base,
         index,
+        index_ext: crate::ir::IndexExt::None,
         scale,
         disp,
     })

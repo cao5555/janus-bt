@@ -17,7 +17,7 @@
 use crate::backend::{CompileOpts, CompiledCode, DirectPatchSite, HostBackend};
 use crate::caps::TargetCaps;
 use crate::ir::{
-    AluBinOp, CondCode, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand,
+    AluBinOp, CondCode, FpBinOp, GuestArch, IndexExt, IrInst, IrRegion, MemAddr, MemOrder, Operand,
     SegBase, SideTableEntry, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
 };
 use crate::state::{
@@ -838,9 +838,24 @@ impl Arm64Backend {
                     IrInst::XmmPairAddU64 { dst, src } => {
                         em.emit(0x5EF1_B800 | ((src as u32) << 5) | (dst as u32));
                     }
-                    IrInst::XmmFpBin3 { .. }
+                    IrInst::Alu3Ext { .. }
+                    | IrInst::MulWidenAdd { .. }
+                    | IrInst::CvtIntToFpFixed { .. }
+                    | IrInst::XmmFpBin3 { .. }
                     | IrInst::XmmIntBin3 { .. }
                     | IrInst::XmmBit3 { .. }
+                    | IrInst::XmmNot { .. }
+                    | IrInst::XmmCmpEq3 { .. }
+                    | IrInst::XmmPermute { .. }
+                    | IrInst::XmmReduce { .. }
+                    | IrInst::XmmIntMul3 { .. }
+                    | IrInst::XmmMulWidenU32 { .. }
+                    | IrInst::XmmShiftRightNarrow { .. }
+                    | IrInst::XmmCvtIntVecToFp { .. }
+                    | IrInst::XmmSqrtPacked { .. }
+                    | IrInst::XmmLoadDup { .. }
+                    | IrInst::XmmStoreLaneMem { .. }
+                    | IrInst::XmmInsLane { .. }
                     | IrInst::XmmFma { .. }
                     | IrInst::XmmConst { .. }
                     | IrInst::XmmDupGpr { .. }
@@ -1523,6 +1538,39 @@ impl Arm64Backend {
                                 FpBinOp::Div => fp_div(is_f64, d, d, rhs),
                             };
                             em.emit(ins);
+                        }
+                    }
+                    IrInst::XmmShiftBytesRight { dst, bytes } => {
+                        let d = dst as u32;
+                        if bytes >= 16 {
+                            em.emit(0x6F00_E400 | d); // MOVI Vd.2D, #0
+                        } else if bytes > 0 {
+                            em.emit(0x6F00_E400 | 20); // MOVI V20.2D, #0
+                            em.emit(neon_ext_16b(d, d, 20, bytes as u32));
+                        }
+                    }
+                    IrInst::XmmUmaxB { dst, src } => {
+                        let d = dst as u32;
+                        let vscr = em.next_vscr();
+                        let s = em.load_xmm_src(vscr, src, SimdElem::Bits128);
+                        em.emit(0x6E20_6400 | (s << 16) | (d << 5) | d); // UMAX Vd.16B, Vd.16B, Vs.16B
+                    }
+                    IrInst::XmmMulUdq { dst, src } => {
+                        let d = dst as u32;
+                        let vscr = em.next_vscr();
+                        let s = em.load_xmm_src(vscr, src, SimdElem::Bits128);
+                        em.emit(0x4E80_1800 | (d << 16) | (d << 5) | 20); // UZP1 V20.4S, Vd.4S, Vd.4S -> [d0, d2, d0, d2]
+                        em.emit(0x4E80_1800 | (s << 16) | (s << 5) | 21); // UZP1 V21.4S, Vs.4S, Vs.4S -> [s0, s2, s0, s2]
+                        em.emit(0x2EA0_C000 | (21 << 16) | (20 << 5) | d); // UMULL Vd.2D, V20.2S, V21.2S
+                    }
+                    IrInst::XmmSqrtP { dst, src, elem } => {
+                        let d = dst as u32;
+                        let vscr = em.next_vscr();
+                        let s = em.load_xmm_src(vscr, src, SimdElem::Bits128);
+                        if matches!(elem, SimdElem::F64) {
+                            em.emit(0x6EE1_F800 | (s << 5) | d); // FSQRT Vd.2D, Vs.2D
+                        } else {
+                            em.emit(0x6EA1_F800 | (s << 5) | d); // FSQRT Vd.4S, Vs.4S
                         }
                     }
                     IrInst::XmmSqrt { dst, src, elem } => {
@@ -2447,7 +2495,20 @@ impl Emitter {
             let mut disp_applied = false;
             match (addr.base, addr.index) {
                 (Some(b), Some(idx)) => {
-                    self.emit(add_reg_lsl(true, dst, b as u32, idx as u32, sh));
+                    let idx_reg = match addr.index_ext {
+                        IndexExt::None => idx as u32,
+                        IndexExt::Uxtw => {
+                            // UBFM Xd, Xn, #0, #31 (UXTW)
+                            self.emit(0xD340_7C00 | ((idx as u32) << 5) | SCR2);
+                            SCR2
+                        }
+                        IndexExt::Sxtw => {
+                            // SBFM Xd, Xn, #0, #31 (SXTW)
+                            self.emit(0x9340_7C00 | ((idx as u32) << 5) | SCR2);
+                            SCR2
+                        }
+                    };
+                    self.emit(add_reg_lsl(true, dst, b as u32, idx_reg, sh));
                 }
                 (Some(b), None) => {
                     if addr.disp > 0 && addr.disp <= 0xFFF {
