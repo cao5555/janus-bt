@@ -783,9 +783,10 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             };
             for inst in b.insts.iter().rev() {
                 match inst {
-                    IrInst::CMov { .. } | IrInst::SetCc { .. } | IrInst::CondSelect { .. } => {
-                        out = true
-                    }
+                    IrInst::CMov { .. }
+                    | IrInst::SetCc { .. }
+                    | IrInst::CondSelect { .. }
+                    | IrInst::CondCmp { .. } => out = true,
                     IrInst::Cmp { .. }
                     | IrInst::CmpMem { .. }
                     | IrInst::Test { .. }
@@ -836,7 +837,10 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
         };
         for inst in b.insts.iter_mut().rev() {
             match inst {
-                IrInst::CMov { .. } | IrInst::SetCc { .. } | IrInst::CondSelect { .. } => {
+                IrInst::CMov { .. }
+                | IrInst::SetCc { .. }
+                | IrInst::CondSelect { .. }
+                | IrInst::CondCmp { .. } => {
                     live = true;
                 }
                 IrInst::Cmp { .. }

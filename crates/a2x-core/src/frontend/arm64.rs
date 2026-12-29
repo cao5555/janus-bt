@@ -1258,8 +1258,8 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         return Ok(());
     }
 
-    // 17. Load/Store Pair GPR (LDP / STP)
-    if (w & 0x3B00_0000) == 0x2900_0000 || (w & 0x3B00_0000) == 0x2800_0000 {
+    // 17. Load/Store Pair GPR (LDP / STP) — mask 0x3E00_0000 checks bit 26 (V=0)
+    if (w & 0x3E00_0000) == 0x2800_0000 {
         let mode = (w >> 23) & 3; // 1=post, 2=offset, 3=pre
         let is_load = ((w >> 22) & 1) != 0;
         let is_64 = ((w >> 30) & 2) != 0;
@@ -1344,6 +1344,90 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
                 set_flags: false,
             });
         }
+        return Ok(());
+    }
+
+    // 17b. Load/Store Pair FP/SIMD (LDP / STP S/D/Q)
+    if (w & 0x3E00_0000) == 0x2C00_0000 {
+        let mode = (w >> 23) & 3; // 1=post, 2=offset, 3=pre
+        let is_load = ((w >> 22) & 1) != 0;
+        let opc = (w >> 30) & 3;
+        let (elem, step) = match opc {
+            0 => (SimdElem::F32, 4i32),
+            1 => (SimdElem::F64, 8i32),
+            2 => (SimdElem::Bits128, 16i32),
+            _ => return Err(format!("unsupported FP LDP/STP opc={opc} at 0x{va:x}")),
+        };
+        let imm7 = (w >> 15) & 0x7F;
+        let off = (sign_ext_i64(imm7, 7) as i64 as i32) * step;
+        let vt1 = rd;
+        let vt2 = ra;
+        if mode == 3 {
+            let op = if off >= 0 { AluBinOp::Add } else { AluBinOp::Sub };
+            insts.push(IrInst::Alu {
+                op,
+                dst: rn,
+                src: Operand::Imm(off.unsigned_abs() as u64),
+                width: Width::B64,
+                set_flags: false,
+            });
+        }
+        let d1 = if mode == 2 { off } else { 0 };
+        let d2 = d1 + step;
+        if is_load {
+            insts.push(IrInst::XmmMov {
+                dst: vt1,
+                src: XmmSrc::Mem(mem_addr_base_disp(rn, d1)),
+                elem,
+            });
+            insts.push(IrInst::XmmMov {
+                dst: vt2,
+                src: XmmSrc::Mem(mem_addr_base_disp(rn, d2)),
+                elem,
+            });
+        } else {
+            insts.push(IrInst::XmmStore {
+                addr: mem_addr_base_disp(rn, d1),
+                src: vt1,
+                elem,
+            });
+            insts.push(IrInst::XmmStore {
+                addr: mem_addr_base_disp(rn, d2),
+                src: vt2,
+                elem,
+            });
+        }
+        if mode == 1 {
+            let op = if off >= 0 { AluBinOp::Add } else { AluBinOp::Sub };
+            insts.push(IrInst::Alu {
+                op,
+                dst: rn,
+                src: Operand::Imm(off.unsigned_abs() as u64),
+                width: Width::B64,
+                set_flags: false,
+            });
+        }
+        return Ok(());
+    }
+
+    // 17c. Conditional compare (CCMP reg / imm)
+    if (w & 0x7FE0_0C10) == 0x7A40_0000 || (w & 0x7FE0_0C10) == 0x7A40_0800 {
+        let is_imm = ((w >> 11) & 1) != 0;
+        let cond = (w >> 12) & 0xF;
+        let cc = arm64_cond_to_cc(cond)
+            .ok_or_else(|| format!("unsupported CCMP cond={cond} at 0x{va:x}"))?;
+        let rhs = if is_imm {
+            Operand::Imm(((w >> 16) & 0x1F) as u64)
+        } else {
+            read_gpr_or_zero(rm)
+        };
+        insts.push(IrInst::CondCmp {
+            lhs: rn,
+            rhs,
+            nzcv: (w & 0xF) as u8,
+            cc,
+            width,
+        });
         return Ok(());
     }
 
@@ -1693,9 +1777,81 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         return Ok(());
     }
 
-    // 27. Packed 128-bit NEON (FADD/FSUB/FMUL/FDIV, ADD/SUB, AND/BIC/ORR/EOR, CMEQ #0, DUP, EXT, MOVI #0)
-    // MOVI Vd.2D/4S, #0
-    if (w & 0xBFFF_FC00) == 0x0F00_E400 || (w & 0xBFFF_FC00) == 0x0F00_0400 {
+    // 27. Packed 128-bit NEON (FADD/FSUB/FMUL/FDIV, ADD/SUB, AND/BIC/ORR/EOR, CMEQ #0, DUP, EXT, MOVI #0, LD1, USHLL, ADDP)
+    // LD1 { Vt.S }[lane], [Xn]
+    if (w & 0xBFFF_EC00) == 0x0D40_8000 {
+        let lane = ((((w >> 30) & 1) << 1) | ((w >> 12) & 1)) as u8;
+        insts.push(IrInst::XmmInsertLaneMem {
+            dst: rd,
+            addr: mem_addr_base_disp(rn, 0),
+            lane,
+            elem: SimdElem::F32,
+        });
+        return Ok(());
+    }
+    // Scalar DUP Sd/Dd, Vn[lane] (e.g. `mov s5, v1[1]`)
+    if (w & 0xFFE0_FC00) == 0x5E00_0400 {
+        let imm5 = (w >> 16) & 0x1F;
+        if (imm5 & 7) == 4 {
+            let lane = (imm5 >> 3) & 3;
+            insts.push(IrInst::XmmPshufd {
+                dst: rd,
+                src: XmmSrc::Reg(rn),
+                imm8: (lane * 0x55) as u8,
+            });
+            return Ok(());
+        } else if (imm5 & 15) == 8 {
+            let lane = (imm5 >> 4) & 1;
+            insts.push(IrInst::XmmPshufd {
+                dst: rd,
+                src: XmmSrc::Reg(rn),
+                imm8: if lane == 1 { 0xEE } else { 0x44 },
+            });
+            return Ok(());
+        }
+    }
+    // INS Vd.D[0], Vn.D[0] / INS Vd.S[0], Vn.S[0]
+    if (w & 0xFFFF_FC00) == 0x6E08_0400 {
+        insts.push(IrInst::XmmMov {
+            dst: rd,
+            src: XmmSrc::Reg(rn),
+            elem: SimdElem::I64,
+        });
+        return Ok(());
+    }
+    if (w & 0xFFFF_FC00) == 0x6E04_0400 {
+        insts.push(IrInst::XmmMov {
+            dst: rd,
+            src: XmmSrc::Reg(rn),
+            elem: SimdElem::I32,
+        });
+        return Ok(());
+    }
+    // USHLL / USHLL2 #0
+    if (w & 0xBF87_FC00) == 0x2F00_A400 {
+        let high = ((w >> 30) & 1) != 0;
+        let immh = (w >> 19) & 0xF;
+        let from_elem = match immh {
+            1 => Width::B8,
+            2 => Width::B16,
+            4 => Width::B32,
+            _ => return Err(format!("unsupported USHLL immh={immh} at 0x{va:x}")),
+        };
+        insts.push(IrInst::XmmZeroExt {
+            dst: rd,
+            src: rn,
+            from_elem,
+            high,
+        });
+        return Ok(());
+    }
+    // ADDP Dd, Vn.2D
+    if (w & 0xFFFF_FC00) == 0x5EF1_B800 {
+        insts.push(IrInst::XmmPairAddU64 { dst: rd, src: rn });
+        return Ok(());
+    }
+    // MOVI Vd.2D/4S, #0 (0x6F00_E400 / 0x2F00_E400 / 0x4F00_0400 / 0x0F00_0400)
+    if (w & 0xBFFF_FC00) == 0x2F00_E400 || (w & 0xBFFF_FC00) == 0x0F00_0400 {
         insts.push(IrInst::XmmBit {
             op: SimdBitOp::Xor,
             dst: rd,
@@ -1738,8 +1894,8 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             _ => return Err(format!("unsupported NEON DUP imm5={imm5} at 0x{va:x}")),
         }
     }
-    // CMEQ Vd, Vn, #0
-    if (w & 0xDF3F_FC00) == 0x4E20_9800 {
+    // CMEQ Vd, Vn, #0 (Q=0 or Q=1: .8B, .16B, .4S, etc.)
+    if (w & 0xBF3F_FC00) == 0x0E20_9800 {
         let sz = (w >> 22) & 3;
         let elem_size = size_to_width(sz);
         insts.push(IrInst::XmmCmpEqZero {
@@ -1791,35 +1947,44 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         }
         return Ok(());
     }
-    if (w & 0xFFBF_FC00) == 0x4E20_D400
-        || (w & 0xFFA0_FC00) == 0x4E20_D400
-        || (w & 0xFFA0_FC00) == 0x4EA0_D400
-        || (w & 0xFFA0_FC00) == 0x6E20_DC00
-        || (w & 0xFFA0_FC00) == 0x6E20_FC00
+    if (w & 0xBFA0_FC00) == 0x0E20_D400
+        || (w & 0xBFA0_FC00) == 0x0EA0_D400
+        || (w & 0xBFA0_FC00) == 0x2E20_DC00
+        || (w & 0xBFA0_FC00) == 0x2E20_FC00
     {
         let is_f64 = ((w >> 22) & 1) != 0;
         let elem = if is_f64 { SimdElem::F64 } else { SimdElem::F32 };
-        let op = match w & 0xFF20_FC00 {
-            0x4E20_D400 => FpBinOp::Add,
-            0x4EA0_D400 => FpBinOp::Sub,
-            0x6E20_DC00 => FpBinOp::Mul,
-            0x6E20_FC00 => FpBinOp::Div,
+        let op = match w & 0xBF20_FC00 {
+            0x0E20_D400 => FpBinOp::Add,
+            0x0EA0_D400 => FpBinOp::Sub,
+            0x2E20_DC00 => FpBinOp::Mul,
+            0x2E20_FC00 => FpBinOp::Div,
             _ => return Err(format!("unsupported NEON FP 0x{w:08x} at 0x{va:x}")),
         };
-        if rd != rn {
-            insts.push(IrInst::XmmMov {
+        if rd == rm && matches!(op, FpBinOp::Add | FpBinOp::Mul) {
+            insts.push(IrInst::XmmFpBin {
+                op,
                 dst: rd,
                 src: XmmSrc::Reg(rn),
-                elem: SimdElem::Bits128,
+                elem,
+                packed: true,
+            });
+        } else {
+            if rd != rn {
+                insts.push(IrInst::XmmMov {
+                    dst: rd,
+                    src: XmmSrc::Reg(rn),
+                    elem: SimdElem::Bits128,
+                });
+            }
+            insts.push(IrInst::XmmFpBin {
+                op,
+                dst: rd,
+                src: XmmSrc::Reg(rm),
+                elem,
+                packed: true,
             });
         }
-        insts.push(IrInst::XmmFpBin {
-            op,
-            dst: rd,
-            src: XmmSrc::Reg(rm),
-            elem,
-            packed: true,
-        });
         return Ok(());
     }
     if (w & 0xDF20_FC00) == 0x4E20_8400 {
@@ -1831,19 +1996,28 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             2 => SimdElem::I32,
             _ => SimdElem::I64,
         };
-        if rd != rn {
-            insts.push(IrInst::XmmMov {
+        if rd == rm && !is_sub {
+            insts.push(IrInst::XmmIntBin {
                 dst: rd,
                 src: XmmSrc::Reg(rn),
-                elem: SimdElem::Bits128,
+                elem,
+                is_sub: false,
+            });
+        } else {
+            if rd != rn {
+                insts.push(IrInst::XmmMov {
+                    dst: rd,
+                    src: XmmSrc::Reg(rn),
+                    elem: SimdElem::Bits128,
+                });
+            }
+            insts.push(IrInst::XmmIntBin {
+                dst: rd,
+                src: XmmSrc::Reg(rm),
+                elem,
+                is_sub,
             });
         }
-        insts.push(IrInst::XmmIntBin {
-            dst: rd,
-            src: XmmSrc::Reg(rm),
-            elem,
-            is_sub,
-        });
         return Ok(());
     }
     if (w & 0xBFE0_FC00) == 0x0EA0_1C00 {
@@ -1853,6 +2027,12 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
                 dst: rd,
                 src: XmmSrc::Reg(rn),
                 elem: SimdElem::Bits128,
+            });
+        } else if rd == rm {
+            insts.push(IrInst::XmmBit {
+                op: SimdBitOp::Or,
+                dst: rd,
+                src: XmmSrc::Reg(rn),
             });
         } else {
             if rd != rn {
@@ -1871,33 +2051,49 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         return Ok(());
     }
     if (w & 0xBFE0_FC00) == 0x0E20_1C00 {
-        if rd != rn {
-            insts.push(IrInst::XmmMov {
+        if rd == rm {
+            insts.push(IrInst::XmmBit {
+                op: SimdBitOp::And,
                 dst: rd,
                 src: XmmSrc::Reg(rn),
-                elem: SimdElem::Bits128,
+            });
+        } else {
+            if rd != rn {
+                insts.push(IrInst::XmmMov {
+                    dst: rd,
+                    src: XmmSrc::Reg(rn),
+                    elem: SimdElem::Bits128,
+                });
+            }
+            insts.push(IrInst::XmmBit {
+                op: SimdBitOp::And,
+                dst: rd,
+                src: XmmSrc::Reg(rm),
             });
         }
-        insts.push(IrInst::XmmBit {
-            op: SimdBitOp::And,
-            dst: rd,
-            src: XmmSrc::Reg(rm),
-        });
         return Ok(());
     }
     if (w & 0xBFE0_FC00) == 0x2E20_1C00 {
-        if rd != rn {
-            insts.push(IrInst::XmmMov {
+        if rd == rm {
+            insts.push(IrInst::XmmBit {
+                op: SimdBitOp::Xor,
                 dst: rd,
                 src: XmmSrc::Reg(rn),
-                elem: SimdElem::Bits128,
+            });
+        } else {
+            if rd != rn {
+                insts.push(IrInst::XmmMov {
+                    dst: rd,
+                    src: XmmSrc::Reg(rn),
+                    elem: SimdElem::Bits128,
+                });
+            }
+            insts.push(IrInst::XmmBit {
+                op: SimdBitOp::Xor,
+                dst: rd,
+                src: XmmSrc::Reg(rm),
             });
         }
-        insts.push(IrInst::XmmBit {
-            op: SimdBitOp::Xor,
-            dst: rd,
-            src: XmmSrc::Reg(rm),
-        });
         return Ok(());
     }
 

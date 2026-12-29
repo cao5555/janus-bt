@@ -154,6 +154,16 @@ impl MappedMachO {
             None
         }
     }
+
+    pub fn write_u64_at_mapped_va(&mut self, va: u64, val: u64) -> bool {
+        if let Some(off) = self.va_to_offset(va) {
+            if off + 8 <= self.image_len {
+                self.image_mut()[off..off + 8].copy_from_slice(&val.to_le_bytes());
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub fn parse_macho64(raw: &[u8]) -> Result<LoadedMachO, String> {
@@ -410,16 +420,27 @@ mod tests {
         }
     }
 
+    fn thunk_arm64_bzero(st: &mut CpuState) {
+        let ptr = st.arm64_reg(0) as *mut u8;
+        let len = st.arm64_reg(1) as usize;
+        if len > 0 {
+            unsafe {
+                std::ptr::write_bytes(ptr, 0, len);
+            }
+        }
+    }
+
     fn run_arm64_macho_fn_via_x86_64_roundtrip(
         mapped: &MappedMachO,
         entry_va: u64,
         arm_st: &mut CpuState,
+        thunks: &HashMap<u64, fn(&mut CpuState)>,
+        cache: &mut HashMap<u64, a2x_core::runtime::CompiledRegion>,
     ) {
         let eng = ExecutionEngine::new(EngineConfig {
             enable_sched: false,
             ..EngineConfig::default()
         });
-        let mut cache: HashMap<u64, a2x_core::runtime::CompiledRegion> = HashMap::new();
         let mut host_eng = ExecutionEngine::new(EngineConfig {
             enable_sched: false,
             ..EngineConfig::default()
@@ -435,6 +456,11 @@ mod tests {
             let pc = arm_st.rip;
             if pc == sentinel {
                 return;
+            }
+            if let Some(&thunk) = thunks.get(&pc) {
+                thunk(arm_st);
+                arm_st.rip = arm_st.arm64_reg(30);
+                continue;
             }
             let reg = cache.entry(pc).or_insert_with(|| {
                 let (x64, _stats) = eng
@@ -467,8 +493,44 @@ mod tests {
         panic!("exceeded max ARM64->x86_64 round-trip transitions");
     }
 
+    fn find_first_bl_target(mapped: &MappedMachO, fn_va: u64, max_words: usize) -> Option<u64> {
+        let base_off = mapped.va_to_offset(fn_va)?;
+        for i in 0..max_words {
+            let off = base_off + i * 4;
+            let w = u32::from_le_bytes(mapped.image()[off..off + 4].try_into().ok()?);
+            if (w & 0xFC00_0000) == 0x9400_0000 {
+                let imm26 = (((w & 0x03FF_FFFF) as i32) << 6) >> 6;
+                let va = fn_va + (i as u64) * 4;
+                return Some((va as i64 + (imm26 as i64) * 4) as u64);
+            }
+        }
+        None
+    }
+
+    fn find_stack_chk_got_slot(mapped: &MappedMachO, fn_va: u64) -> Option<u64> {
+        let base_off = mapped.va_to_offset(fn_va)?;
+        for i in 0..16 {
+            let off = base_off + i * 4;
+            let w = u32::from_le_bytes(mapped.image()[off..off + 4].try_into().ok()?);
+            if (w & 0x9F00_0000) == 0x9000_0000 {
+                // ADRP + LDR [Xn, #imm12*8]
+                let va = fn_va + (i as u64) * 4;
+                let immlo = (w >> 29) & 3;
+                let immhi = (w >> 5) & 0x7_FFFF;
+                let imm21 = (((immhi << 2) | immlo) as i32) << 11 >> 11;
+                let page = ((va & !0xFFF) as i64 + (imm21 as i64) * 4096) as u64;
+                let w2 = u32::from_le_bytes(mapped.image()[off + 4..off + 8].try_into().ok()?);
+                if (w2 & 0xFFC0_0000) == 0xF940_0000 {
+                    let disp = (((w2 >> 10) & 0xFFF) as u64) * 8;
+                    return Some(page + disp);
+                }
+            }
+        }
+        None
+    }
+
     #[test]
-    fn test_real_macho_arm64_to_x86_64_roundtrip_crc32_and_recursive_qsort() {
+    fn test_real_macho_arm64_to_x86_64_roundtrip_all_5_kernels() {
         let real_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/real_c_native");
         if !real_path.exists() {
             return;
@@ -478,12 +540,32 @@ mod tests {
 
         let crc_fn = mapped.lookup_symbol("_crc32_calc").unwrap();
         let crc_buf_va = mapped.lookup_symbol("_crc_buf").unwrap();
+        let sha_fn = mapped.lookup_symbol("_sha256_block").unwrap();
+        let sha_buf_va = mapped.lookup_symbol("_sha_buf").unwrap();
+        let matmul_fn = mapped.lookup_symbol("_matmul_f32").unwrap();
+        let mat_a_va = mapped.lookup_symbol("_mat_a").unwrap();
+        let mat_b_va = mapped.lookup_symbol("_mat_b").unwrap();
+        let mat_c_va = mapped.lookup_symbol("_mat_c").unwrap();
+        let sieve_fn = mapped.lookup_symbol("_sieve").unwrap();
         let qsort_fn = mapped.lookup_symbol("_qsort_u64").unwrap();
         let sort_buf_va = mapped.lookup_symbol("_sort_buf").unwrap();
 
-        // Also audit Win64 ABI encoding for both real Apple clang -O3 functions!
+        // Populate ___stack_chk_guard GOT slot for _sha256_block with a valid canary pointer.
+        let canary_ptr = mapped.tpidrro_el0;
+        mapped.tsd_page[0..8].copy_from_slice(&0x5A5A_1234_ABCD_EF01u64.to_le_bytes());
+        if let Some(got_va) = find_stack_chk_got_slot(&mapped, sha_fn) {
+            assert!(mapped.write_u64_at_mapped_va(got_va, canary_ptr));
+        }
+
+        // Audit Win64 ABI x86_64 encoding for ALL 5 real Apple clang -O3 kernels!
         let eng_audit = ExecutionEngine::new(EngineConfig::default());
-        for (name, va) in [("_crc32_calc", crc_fn), ("_qsort_u64", qsort_fn)] {
+        for (name, va) in [
+            ("_crc32_calc", crc_fn),
+            ("_sha256_block", sha_fn),
+            ("_matmul_f32", matmul_fn),
+            ("_sieve", sieve_fn),
+            ("_qsort_u64", qsort_fn),
+        ] {
             let (win_x64, _) = eng_audit
                 .compile_arm64_to_x86_64(mapped.image(), mapped.guest_base, va, X86HostAbi::Win64)
                 .unwrap_or_else(|e| panic!("Win64 compile {name} failed: {e}"));
@@ -492,23 +574,77 @@ mod tests {
             assert!(n > 10, "{name} Win64 code suspiciously short");
         }
 
-        // 1. Initialize _crc_buf (256 KiB) identically to benchmarks/real_c_kernels.c
+        let empty_thunks = HashMap::new();
+        let mut cache = HashMap::new();
+
+        // 1. CRC32 (256 KiB)
         let crc_off = mapped.va_to_offset(crc_buf_va).unwrap();
+        let sha_off = mapped.va_to_offset(sha_buf_va).unwrap();
         for i in 0..0x40000usize {
-            mapped.image_mut()[crc_off + i] =
-                (i.wrapping_mul(31).wrapping_add(17) ^ (i >> 5)) as u8;
+            let b = (i.wrapping_mul(31).wrapping_add(17) ^ (i >> 5)) as u8;
+            mapped.image_mut()[crc_off + i] = b;
+            mapped.image_mut()[sha_off + i] = b;
         }
         let mut st_crc = CpuState::new(crc_fn, false);
         st_crc.set_arm64_reg(30, 0xDEAD_BEEF_0000);
         st_crc.set_arm64_reg(31, mapped.initial_sp);
-        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, crc_fn, &mut st_crc);
-        assert_eq!(
-            st_crc.arm64_reg(0) as u32,
-            0x1d2ccc02,
-            "real Apple clang -O3 _crc32_calc ARM64->x86_64 mismatch!"
-        );
+        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, crc_fn, &mut st_crc, &empty_thunks, &mut cache);
+        assert_eq!(st_crc.arm64_reg(0) as u32, 0x1d2ccc02, "_crc32_calc mismatch");
 
-        // 2. Recursive _qsort_u64(0, 255) on 256 pseudo-random u64 elements
+        // 2. SHA-256 (all 4096 blocks = 256 KiB)
+        let mut sha_st_mem: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        for blk in 0..4096usize {
+            let mut st_sha = CpuState::new(sha_fn, false);
+            st_sha.set_arm64_reg(0, sha_st_mem.as_mut_ptr() as u64);
+            st_sha.set_arm64_reg(1, sha_buf_va + (blk * 64) as u64);
+            st_sha.set_arm64_reg(30, 0xDEAD_BEEF_0100);
+            st_sha.set_arm64_reg(31, mapped.initial_sp);
+            run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, sha_fn, &mut st_sha, &empty_thunks, &mut cache);
+        }
+        let sha_ck = sha_st_mem[0] ^ sha_st_mem[3] ^ sha_st_mem[7];
+        assert_eq!(sha_ck, 0xe41926e3, "_sha256_block mismatch");
+
+        // 3. SGEMM 128x128 f32
+        let mat_a_off = mapped.va_to_offset(mat_a_va).unwrap();
+        let mat_b_off = mapped.va_to_offset(mat_b_va).unwrap();
+        let mat_c_off = mapped.va_to_offset(mat_c_va).unwrap();
+        for i in 0..128 * 128usize {
+            let a = (((i % 17) as i32) - 8) as f32 * 0.125;
+            let b = (((i % 13) as i32) - 6) as f32 * 0.25;
+            mapped.image_mut()[mat_a_off + i * 4..mat_a_off + i * 4 + 4]
+                .copy_from_slice(&a.to_bits().to_le_bytes());
+            mapped.image_mut()[mat_b_off + i * 4..mat_b_off + i * 4 + 4]
+                .copy_from_slice(&b.to_bits().to_le_bytes());
+        }
+        let mut st_mat = CpuState::new(matmul_fn, false);
+        st_mat.set_arm64_reg(30, 0xDEAD_BEEF_0200);
+        st_mat.set_arm64_reg(31, mapped.initial_sp);
+        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, matmul_fn, &mut st_mat, &empty_thunks, &mut cache);
+        let mut mat_ck = 0u32;
+        for i in 0..128 * 128usize {
+            let u = u32::from_le_bytes(
+                mapped.image()[mat_c_off + i * 4..mat_c_off + i * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            mat_ck = mat_ck.wrapping_mul(31).wrapping_add(u);
+        }
+        assert_eq!(mat_ck, 0x8fc40000, "_matmul_f32 mismatch");
+
+        // 4. Sieve of Eratosthenes (N = 1,000,000) with native _bzero thunk
+        let mut sieve_thunks: HashMap<u64, fn(&mut CpuState)> = HashMap::new();
+        let bzero_va = find_first_bl_target(&mapped, sieve_fn, 24).expect("_bzero stub BL not found");
+        sieve_thunks.insert(bzero_va, thunk_arm64_bzero);
+        let mut st_sv = CpuState::new(sieve_fn, false);
+        st_sv.set_arm64_reg(30, 0xDEAD_BEEF_0300);
+        st_sv.set_arm64_reg(31, mapped.initial_sp);
+        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, sieve_fn, &mut st_sv, &sieve_thunks, &mut cache);
+        assert_eq!(st_sv.arm64_reg(0), 78498, "_sieve mismatch");
+
+        // 5. Recursive _qsort_u64(0, 255)
         let n_elems = 256usize;
         let sort_off = mapped.va_to_offset(sort_buf_va).unwrap();
         let mut expected = Vec::with_capacity(n_elems);
@@ -527,7 +663,7 @@ mod tests {
         st_qs.set_arm64_reg(1, (n_elems - 1) as u64);
         st_qs.set_arm64_reg(30, 0xDEAD_BEEF_1000);
         st_qs.set_arm64_reg(31, mapped.initial_sp);
-        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, qsort_fn, &mut st_qs);
+        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, qsort_fn, &mut st_qs, &empty_thunks, &mut cache);
 
         let mut got = Vec::with_capacity(n_elems);
         for i in 0..n_elems {
@@ -538,6 +674,6 @@ mod tests {
             );
             got.push(v);
         }
-        assert_eq!(got, expected, "recursive _qsort_u64 ARM64->x86_64 mismatch!");
+        assert_eq!(got, expected, "recursive _qsort_u64 mismatch!");
     }
 }

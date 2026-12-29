@@ -579,6 +579,62 @@ impl Arm64Backend {
                                 | (dst as u32),
                         );
                     }
+                    IrInst::CondCmp {
+                        lhs,
+                        rhs,
+                        nzcv,
+                        cc,
+                        width,
+                    } => {
+                        let is64 = width.is_64();
+                        let l = if lhs == 31 { XZR } else { lhs as u32 };
+                        let r = em.load_operand(SCR0, rhs, width, MemOrder::Tso, caps);
+                        em.emit(
+                            sf(is64)
+                                | 0x7A40_0000
+                                | (r << 16)
+                                | (cc_to_arm64(cc) << 12)
+                                | (l << 5)
+                                | (nzcv as u32 & 0xF),
+                        );
+                        cf_inverted = true;
+                    }
+                    IrInst::XmmInsertLaneMem {
+                        dst, addr, lane, ..
+                    } => {
+                        em.emit_addr(SCR0, addr);
+                        let q = ((lane >> 1) & 1) as u32;
+                        let s_bit = (lane & 1) as u32;
+                        em.emit(
+                            0x0D40_8000
+                                | (q << 30)
+                                | (s_bit << 12)
+                                | (SCR0 << 5)
+                                | (dst as u32),
+                        );
+                    }
+                    IrInst::XmmZeroExt {
+                        dst,
+                        src,
+                        from_elem,
+                        high,
+                    } => {
+                        let immh = match from_elem {
+                            Width::B8 => 1u32,
+                            Width::B16 => 2u32,
+                            _ => 4u32,
+                        };
+                        em.emit(
+                            ((high as u32) << 30)
+                                | 0x2F00_A400
+                                | (immh << 19)
+                                | ((src as u32) << 5)
+                                | (dst as u32),
+                        );
+                    }
+                    IrInst::XmmPairAddU64 { dst, src } => {
+                        em.emit(0x5EF1_B800 | ((src as u32) << 5) | (dst as u32));
+                    }
                     IrInst::ReadSysReg { dst, sys } => {
                         let off = match sys {
                             crate::ir::SysReg::TpidrEl0 => crate::state::OFF_TPIDR_EL0,

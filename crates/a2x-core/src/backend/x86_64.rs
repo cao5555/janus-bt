@@ -1210,8 +1210,9 @@ impl X64Emitter {
                 elem,
                 packed,
             } => {
-                let d_hx = self.load_xmm(XSCR0, dst, elem);
-                let s_hx = self.load_xmm_src(XSCR1, src, elem);
+                let load_elem = if packed { SimdElem::Bits128 } else { elem };
+                let d_hx = self.load_xmm(XSCR0, dst, load_elem);
+                let s_hx = self.load_xmm_src(XSCR1, src, load_elem);
                 let is_f64 = matches!(elem, SimdElem::F64);
                 let prefix = match (packed, is_f64) {
                     (false, false) => Some(0xF3), // ss
@@ -1334,6 +1335,132 @@ impl X64Emitter {
                     _ => 0x76,
                 };
                 self.sse_rr(Some(0x66), opc, d_hx, XSCR1);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::CondCmp {
+                lhs,
+                rhs,
+                nzcv,
+                cc,
+                width,
+            } => {
+                // If !cc, jump to set_nzcv; else compare lhs and rhs and jump past set_nzcv.
+                let is64 = width.is_64();
+                let jfalse_off = self.jcc_rel32_placeholder(cc_to_x86(cc) ^ 1);
+                let l_hr = self.load_guest_gpr(RAX, lhs, width);
+                let r_hr = self.load_operand(RCX, rhs, width);
+                self.cmp_rr(is64, l_hr, r_hr);
+                let jmp_done_off = self.jmp_rel32_placeholder();
+                let set_nzcv_off = self.code.len();
+                // ARM64 C is inverted relative to x86_64 CF; use mov+cmp to set exact flags.
+                match nzcv & 0xF {
+                    0x2 => {
+                        // N=0, Z=0, C=1(x86 CF=0), V=0
+                        self.mov_r_imm32(RAX, 1);
+                        self.mov_r_imm32(RCX, 0);
+                        self.cmp_rr(false, RAX, RCX);
+                    }
+                    0x6 => {
+                        // N=0, Z=1, C=1(x86 CF=0), V=0
+                        self.mov_r_imm32(RAX, 0);
+                        self.cmp_rr(false, RAX, RAX);
+                    }
+                    0x0 => {
+                        // N=0, Z=0, C=0(x86 CF=1), V=0: 0 - (-1) = +1, CF=1
+                        self.mov_r_imm32(RAX, 0);
+                        self.mov_r_imm32(RCX, u32::MAX);
+                        self.cmp_rr(false, RAX, RCX);
+                    }
+                    0x8 => {
+                        // N=1, Z=0, C=0(x86 CF=1), V=0: 0 - 1 = -1
+                        self.mov_r_imm32(RAX, 0);
+                        self.mov_r_imm32(RCX, 1);
+                        self.cmp_rr(false, RAX, RCX);
+                    }
+                    0xA => {
+                        // N=1, Z=0, C=1(x86 CF=0), V=0: 0x80000000 - 0
+                        self.mov_r_imm32(RAX, 0x8000_0000);
+                        self.mov_r_imm32(RCX, 0);
+                        self.cmp_rr(false, RAX, RCX);
+                    }
+                    _ => {
+                        self.mov_r_imm32(RAX, 1);
+                        self.mov_r_imm32(RCX, 0);
+                        self.cmp_rr(false, RAX, RCX);
+                    }
+                }
+                let done_off = self.code.len();
+                let rel_false = (set_nzcv_off as isize - (jfalse_off as isize + 4)) as i32;
+                self.code[jfalse_off..jfalse_off + 4].copy_from_slice(&rel_false.to_le_bytes());
+                let rel_done = (done_off as isize - (jmp_done_off as isize + 4)) as i32;
+                self.code[jmp_done_off..jmp_done_off + 4].copy_from_slice(&rel_done.to_le_bytes());
+            }
+            IrInst::XmmInsertLaneMem {
+                dst,
+                addr,
+                lane,
+                elem,
+            } => {
+                let d_hx = self.load_xmm(XSCR0, dst, SimdElem::Bits128);
+                self.emit_addr(RDX, addr);
+                self.tso_plain_loads += 1;
+                match (elem, lane) {
+                    (SimdElem::F32 | SimdElem::I32, 0) => {
+                        self.movss_load_mem(XSCR1, RDX, 0);
+                        self.movss_rr(d_hx, XSCR1);
+                    }
+                    (SimdElem::F32 | SimdElem::I32, 1) => {
+                        self.movss_load_mem(XSCR1, RDX, 0);
+                        self.sse_rr(Some(0x66), 0x62, d_hx, XSCR1); // PUNPCKLDQ
+                    }
+                    (SimdElem::F32 | SimdElem::I32, _) => {
+                        return Err(format!("X86_64Backend: XmmInsertLaneMem lane={lane} unsupported"));
+                    }
+                    _ => {
+                        self.movsd_load_mem(XSCR1, RDX, 0);
+                        self.movsd_rr(d_hx, XSCR1);
+                    }
+                }
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::XmmZeroExt {
+                dst,
+                src,
+                from_elem,
+                high,
+            } => {
+                let s_hx = self.load_xmm(XSCR0, src, SimdElem::Bits128);
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                if d_hx != s_hx {
+                    self.movups_rr(d_hx, s_hx);
+                }
+                self.sse_rr(Some(0x66), 0xEF, XSCR1, XSCR1); // PXOR XSCR1, XSCR1
+                let opc = match (high, from_elem) {
+                    (false, Width::B8) => 0x60,  // PUNPCKLBW
+                    (false, Width::B16) => 0x61, // PUNPCKLWD
+                    (false, _) => 0x62,          // PUNPCKLDQ
+                    (true, Width::B8) => 0x68,   // PUNPCKHBW
+                    (true, Width::B16) => 0x69,  // PUNPCKHWD
+                    (true, _) => 0x6A,           // PUNPCKHDQ
+                };
+                self.sse_rr(Some(0x66), opc, d_hx, XSCR1);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::XmmPairAddU64 { dst, src } => {
+                let s_hx = self.load_xmm(XSCR0, src, SimdElem::Bits128);
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                self.sse_rr(Some(0x66), 0x70, XSCR1, s_hx); // PSHUFD XSCR1, src, 0x4E
+                self.emit_u8(0x4E);
+                if d_hx != s_hx {
+                    self.movups_rr(d_hx, s_hx);
+                }
+                self.sse_rr(Some(0x66), 0xD4, d_hx, XSCR1); // PADDQ
                 if self.pinned_xmm(dst).is_none() {
                     self.store_xmm(dst, d_hx, SimdElem::Bits128);
                 }

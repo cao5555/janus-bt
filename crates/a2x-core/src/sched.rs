@@ -320,6 +320,37 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             e.latency = 2;
             e.pipe = Pipe::Fp;
         }
+        IrInst::CondCmp {
+            lhs, rhs, width, ..
+        } => {
+            e.gpr_read |= gpr_bit(lhs);
+            apply_op_read(&mut e, rhs, width);
+            e.flags_read = true;
+            e.flags_write = true;
+        }
+        IrInst::XmmInsertLaneMem {
+            dst, addr, elem, ..
+        } => {
+            e.gpr_read |= addr_gpr_reads(addr);
+            e.xmm_read |= xmm_bit(dst);
+            e.mem_read = true;
+            e.mem_slot = simple_slot(addr, elem_bytes(elem));
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Load;
+            e.latency = 5;
+        }
+        IrInst::XmmZeroExt { dst, src, .. } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 2;
+        }
+        IrInst::XmmPairAddU64 { dst, src } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 3;
+        }
         IrInst::ReadSysReg { dst, .. } => {
             e.gpr_write |= gpr_bit(dst);
         }

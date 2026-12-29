@@ -238,6 +238,33 @@ pub enum IrInst {
         src: u8,
         elem_size: Width,
     },
+    /// ARM64 `CCMP`: if `cc` holds, compare `lhs` and `rhs`; else set NZCV to `nzcv`.
+    CondCmp {
+        lhs: u8,
+        rhs: Operand,
+        nzcv: u8,
+        cc: CondCode,
+        width: Width,
+    },
+    /// ARM64 `LD1 { Vt.S }[lane], [Xn]`: insert scalar loaded from memory into vector lane.
+    XmmInsertLaneMem {
+        dst: u8,
+        addr: MemAddr,
+        lane: u8,
+        elem: SimdElem,
+    },
+    /// ARM64 `USHLL`/`USHLL2 #0`: zero-extend low/high half elements to 2× width.
+    XmmZeroExt {
+        dst: u8,
+        src: u8,
+        from_elem: Width,
+        high: bool,
+    },
+    /// ARM64 `ADDP Dd, Vn.2D`: horizontal pair-add of two 64-bit lanes into lane 0.
+    XmmPairAddU64 {
+        dst: u8,
+        src: u8,
+    },
     ReadSysReg {
         dst: u8,
         sys: SysReg,
