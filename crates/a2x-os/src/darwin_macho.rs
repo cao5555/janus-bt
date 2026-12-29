@@ -676,4 +676,90 @@ mod tests {
         }
         assert_eq!(got, expected, "recursive _qsort_u64 mismatch!");
     }
+
+    #[test]
+    fn test_real_macho_qsort_linked_x86_64_arena_roundtrip() {
+        use a2x_core::runtime::X86_64Runtime;
+
+        let real_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/real_c_native");
+        if !real_path.exists() {
+            return;
+        }
+        let bytes = fs::read(&real_path).unwrap();
+        let mut mapped = MappedMachO::from_bytes(&bytes).unwrap();
+        let qsort_fn = mapped.lookup_symbol("_qsort_u64").unwrap();
+        let sort_buf_va = mapped.lookup_symbol("_sort_buf").unwrap();
+
+        let n_elems = 256usize;
+        let sort_off = mapped.va_to_offset(sort_buf_va).unwrap();
+        let mut expected = Vec::with_capacity(n_elems);
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        for i in 0..n_elems {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = seed ^ (seed >> 19);
+            mapped.image_mut()[sort_off + i * 8..sort_off + i * 8 + 8]
+                .copy_from_slice(&v.to_le_bytes());
+            expected.push(v);
+        }
+        expected.sort_unstable();
+
+        // Audit Win64 patched self-recursive _qsort_u64 encoding
+        let mut win_rt = X86_64Runtime::new(EngineConfig::default(), X86HostAbi::Win64).unwrap();
+        win_rt
+            .compile_and_link(mapped.image(), mapped.guest_base, qsort_fn)
+            .unwrap();
+        assert!(win_rt.direct_patches_applied >= 1);
+        verify_x86_64_encoding(win_rt.region_code_slice(qsort_fn).unwrap()).unwrap();
+
+        // SysV linked arena execution in ONE host call!
+        let mut rt = X86_64Runtime::new(EngineConfig::default(), X86HostAbi::SysV).unwrap();
+        let entry_ptr = rt
+            .compile_and_link(mapped.image(), mapped.guest_base, qsort_fn)
+            .unwrap();
+        assert!(
+            rt.direct_patches_applied >= 1,
+            "self-recursive _qsort_u64 BL must be patched to CALL rel32"
+        );
+        verify_x86_64_encoding(rt.region_code_slice(qsort_fn).unwrap()).unwrap();
+
+        let (arena_base, arena_used) = rt.arena_base_and_used();
+        let arena_slice = unsafe { std::slice::from_raw_parts(arena_base, arena_used) };
+
+        let mut host_stack = vec![0u8; 32768];
+        host_stack[32000..32008].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+        let host_sp = unsafe { host_stack.as_mut_ptr().add(32000) } as u64;
+
+        let mut arm_st = CpuState::new(qsort_fn, false);
+        arm_st.set_arm64_reg(0, 0);
+        arm_st.set_arm64_reg(1, (n_elems - 1) as u64);
+        arm_st.set_arm64_reg(30, SENTINEL_RETURN_VA);
+        arm_st.set_arm64_reg(31, mapped.initial_sp);
+        arm_st.ibc_ptr = rt.ibc_mut_ptr();
+
+        let mut host_st = CpuState::new(entry_ptr as u64, false);
+        host_st.regs[REG_RDI as usize] = (&mut arm_st as *mut CpuState) as u64;
+        host_st.regs[REG_RSP as usize] = host_sp;
+
+        let mut host_eng = ExecutionEngine::new(EngineConfig {
+            enable_sched: false,
+            ..EngineConfig::default()
+        });
+        host_eng
+            .call_guest_fn(arena_slice, arena_base as u64, GuestArch::X86_64, &mut host_st)
+            .expect("linked x86_64 _qsort_u64 round-trip failed");
+        assert_eq!(host_st.rip, SENTINEL_RETURN_VA);
+        assert_eq!(host_st.regs[REG_RSP as usize], host_sp + 8);
+        assert_eq!(arm_st.rip, SENTINEL_RETURN_VA);
+
+        let mut got = Vec::with_capacity(n_elems);
+        for i in 0..n_elems {
+            let v = u64::from_le_bytes(
+                mapped.image()[sort_off + i * 8..sort_off + i * 8 + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            got.push(v);
+        }
+        assert_eq!(got, expected, "linked-arena _qsort_u64 mismatch!");
+    }
 }

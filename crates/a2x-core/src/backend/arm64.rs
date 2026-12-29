@@ -1934,6 +1934,7 @@ impl Arm64Backend {
 
         Ok(CompiledCode {
             code,
+            body_entry_offset: BODY_ENTRY_OFFSET,
             side_table: em.side_table,
             patch_sites: em.patch_sites,
             tso_plain_loads: em.tso_plain_loads,

@@ -9,13 +9,15 @@ use crate::ir::{IrRegion, SideTableEntry};
 pub struct DirectPatchSite {
     pub host_offset: u32,
     pub target_va: u64,
-    /// `false` = patch with `B #imm26`; `true` = patch with `BL #imm26`.
+    /// `false` = patch with ARM64 `B #imm26` or x86_64 `JMP rel32`;
+    /// `true` = patch with ARM64 `BL #imm26` or x86_64 `CALL rel32`.
     pub is_call: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct CompiledCode {
     pub code: Vec<u8>,
+    pub body_entry_offset: usize,
     pub side_table: Vec<SideTableEntry>,
     pub patch_sites: Vec<DirectPatchSite>,
     pub tso_plain_loads: usize,

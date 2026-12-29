@@ -3,6 +3,7 @@
 pub mod backend;
 pub mod cache;
 pub mod caps;
+pub mod ffi;
 pub mod frontend;
 pub mod ir;
 pub mod jit_mem;

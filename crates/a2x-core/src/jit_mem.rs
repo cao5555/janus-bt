@@ -257,6 +257,24 @@ impl JitArena {
         }
     }
 
+    /// In-place arbitrary byte patch inside the executable arena + icache invalidation
+    /// (for atomic 5-byte x86_64 `E8/E9 rel32` patching).
+    pub fn patch_bytes(&self, addr: *const u8, bytes: &[u8]) {
+        let base_addr = self.base as usize;
+        let target = addr as usize;
+        debug_assert!(target >= base_addr && target + bytes.len() <= base_addr + self.len);
+        unsafe {
+            jit_write_begin();
+            ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+            jit_write_end();
+            jit_flush_icache(addr as *mut u8, bytes.len());
+        }
+    }
+
+    pub fn base_ptr(&self) -> *const u8 {
+        self.base as *const u8
+    }
+
     pub fn contains(&self, addr: *const u8) -> bool {
         let base_addr = self.base as usize;
         let target = addr as usize;

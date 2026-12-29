@@ -15,7 +15,7 @@
 //! - Other guest GPRs: spilled cleanly to `[RBP + arm64_reg_offset(r)]`
 //! - Guest `V0..=V13`: pinned to `XMM0..=XMM13` (`XMM14/XMM15` scratch; `V14..=V31` in `[RBP + ...]`)
 
-use crate::backend::{CompiledCode, DirectPatchSite, HostBackend, X86HostAbi};
+use crate::backend::{CompileOpts, CompiledCode, DirectPatchSite, HostBackend, X86HostAbi};
 use crate::caps::TargetCaps;
 use crate::ir::{
     AluBinOp, CondCode, CondSelOp, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, MemOrder,
@@ -23,8 +23,9 @@ use crate::ir::{
     XmmSrc,
 };
 use crate::state::{
-    arm64_reg_offset, arm64_xmm_offset, EXIT_BRANCH, EXIT_RETURN, OFF_EXIT_IMM, OFF_EXIT_REASON,
-    OFF_FS_BASE, OFF_GS_BASE, OFF_RIP, OFF_TPIDRRO_EL0, OFF_TPIDR_EL0, REG_RAX, REG_RDX,
+    arm64_reg_offset, arm64_xmm_offset, EXIT_BRANCH, EXIT_RETURN, IBC_MASK, OFF_EXIT_IMM,
+    OFF_EXIT_REASON, OFF_FS_BASE, OFF_GS_BASE, OFF_IBC_HITS, OFF_IBC_PTR, OFF_RIP,
+    OFF_TPIDRRO_EL0, OFF_TPIDR_EL0, OFF_X64_HOST_SP, REG_RAX, REG_RDX,
 };
 
 // Hardware x86_64 register indices
@@ -96,11 +97,34 @@ struct LabelFixup {
     disp_off: usize,
 }
 
+struct X64CallSlowStub {
+    target_va: u64,
+    unpatched_disp: usize,
+    depth_exceeded_disp: usize,
+}
+
 impl X86_64Backend {
     pub fn compile_with_abi(
         &self,
         region: &IrRegion,
-        _caps: TargetCaps,
+        caps: TargetCaps,
+        abi: X86HostAbi,
+    ) -> Result<CompiledCode, String> {
+        self.compile_with_opts(
+            region,
+            CompileOpts {
+                caps,
+                count_ibc_hits: true,
+                enable_sched: true,
+            },
+            abi,
+        )
+    }
+
+    pub fn compile_with_opts(
+        &self,
+        region: &IrRegion,
+        opts: CompileOpts,
         abi: X86HostAbi,
     ) -> Result<CompiledCode, String> {
         let is_arm64 = region.arch == GuestArch::Arm64;
@@ -146,6 +170,9 @@ impl X86_64Backend {
             }
         }
 
+        // Save host RSP anchor for nested x86_64 CALL/RET shadow-RAS unwind & exit.
+        em.mov_store_mr(Width::B64, RBP, OFF_X64_HOST_SP as i32, RSP);
+
         // Load pinned GPRs & XMM0..13 from CpuState.
         for &(g, h) in &PINNED_GPRS {
             em.mov_load_rm(Width::B64, h, RBP, arm64_reg_offset(g));
@@ -156,9 +183,13 @@ impl X86_64Backend {
             em.movups_load_mem(v, RBP, arm64_xmm_offset(v));
         }
 
+        let body_entry_offset = em.code.len();
         let mut bb_offsets = vec![0usize; region.blocks.len()];
         let mut fixups: Vec<Rel32Fixup> = Vec::new();
         let mut epi_fixups: Vec<LabelFixup> = Vec::new();
+        let mut ibc_fixups: Vec<LabelFixup> = Vec::new();
+        let mut ras_miss_fixups: Vec<LabelFixup> = Vec::new();
+        let mut call_slow_stubs: Vec<X64CallSlowStub> = Vec::new();
 
         for (idx, bb) in region.blocks.iter().enumerate() {
             bb_offsets[idx] = em.code.len();
@@ -236,58 +267,60 @@ impl X86_64Backend {
                 }
                 Terminator::DirectBranchExt { target_va } => {
                     let patch_off = em.code.len() as u32;
-                    em.mov_r_imm64(RAX, target_va);
-                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
-                    em.mov_r_imm64(RCX, EXIT_BRANCH as u64);
-                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
-                    em.mov_r_imm64(RDX, 0);
-                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+                    em.nop5(); // 5-byte patch slot -> E9 rel32 target_body
                     em.patch_sites.push(DirectPatchSite {
                         host_offset: patch_off,
                         target_va,
                         is_call: false,
                     });
-                    epi_fixups.push(LabelFixup {
+                    em.mov_r_imm64(RAX, target_va);
+                    ibc_fixups.push(LabelFixup {
                         disp_off: em.jmp_rel32_placeholder(),
                     });
                 }
-                Terminator::DirectCallExt { target_va, .. } => {
+                Terminator::DirectCallExt {
+                    target_va,
+                    ret_va,
+                    fallthrough,
+                } => {
+                    // Shadow-RAS depth guard (64 KiB = 4096 nested 16B CALL/ret_va frames).
+                    em.mov_load_rm(Width::B64, RCX, RBP, OFF_X64_HOST_SP as i32);
+                    em.alu_rr(true, AluBinOp::Sub, RCX, RSP);
+                    em.cmp_r64_imm32(RCX, 65536);
+                    let depth_exceeded_disp = em.jcc_rel32_placeholder(3 /* AE */);
+                    em.mov_r_imm64(RAX, ret_va);
+                    em.push_r64(RAX);
                     let patch_off = em.code.len() as u32;
-                    em.mov_r_imm64(RAX, target_va);
-                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
-                    em.mov_r_imm64(RCX, EXIT_BRANCH as u64);
-                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
-                    em.mov_r_imm64(RDX, 0);
-                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+                    let unpatched_disp = em.jmp_rel32_placeholder(); // patched to E8 rel32 callee_body
                     em.patch_sites.push(DirectPatchSite {
                         host_offset: patch_off,
                         target_va,
                         is_call: true,
                     });
-                    epi_fixups.push(LabelFixup {
-                        disp_off: em.jmp_rel32_placeholder(),
+                    em.add_r64_imm32(RSP, 8);
+                    if fallthrough != idx + 1 {
+                        let foff = em.jmp_rel32_placeholder();
+                        fixups.push(Rel32Fixup {
+                            disp_off: foff,
+                            target_bb: fallthrough,
+                        });
+                    }
+                    call_slow_stubs.push(X64CallSlowStub {
+                        target_va,
+                        unpatched_disp,
+                        depth_exceeded_disp,
                     });
                 }
                 Terminator::IndirectBranch { reg } => {
-                    let hr = em.load_guest_gpr(RAX, reg, Width::B64);
-                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, hr);
-                    em.mov_r_imm64(RCX, EXIT_BRANCH as u64);
-                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
-                    em.mov_r_imm64(RDX, 0);
-                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
-                    epi_fixups.push(LabelFixup {
+                    em.load_guest_gpr_into(RAX, reg, Width::B64);
+                    ibc_fixups.push(LabelFixup {
                         disp_off: em.jmp_rel32_placeholder(),
                     });
                 }
                 Terminator::IndirectMemBranch { addr } => {
                     em.emit_addr(RDX, addr);
                     em.mov_load_rm(Width::B64, RAX, RDX, 0);
-                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
-                    em.mov_r_imm64(RCX, EXIT_BRANCH as u64);
-                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
-                    em.mov_r_imm64(RDX, 0);
-                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
-                    epi_fixups.push(LabelFixup {
+                    ibc_fixups.push(LabelFixup {
                         disp_off: em.jmp_rel32_placeholder(),
                     });
                 }
@@ -303,15 +336,16 @@ impl X86_64Backend {
                     });
                 }
                 Terminator::Arm64Return { reg } => {
-                    let hr = em.load_guest_gpr(RAX, reg, Width::B64);
-                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, hr);
-                    em.mov_r_imm64(RCX, EXIT_RETURN as u64);
-                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
-                    em.mov_r_imm64(RDX, 0);
-                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
-                    epi_fixups.push(LabelFixup {
-                        disp_off: em.jmp_rel32_placeholder(),
+                    em.load_guest_gpr_into(RAX, reg, Width::B64);
+                    em.cmp_r64_rm64(RSP, RBP, OFF_X64_HOST_SP as i32);
+                    ras_miss_fixups.push(LabelFixup {
+                        disp_off: em.jcc_rel32_placeholder(4 /* E */),
                     });
+                    em.cmp_r64_rm64(RAX, RSP, 8);
+                    ras_miss_fixups.push(LabelFixup {
+                        disp_off: em.jcc_rel32_placeholder(5 /* NE */),
+                    });
+                    em.emit_u8(0xC3); // hardware x86_64 RET (RSB predicted)
                 }
                 Terminator::Exit { next_rip, reason } => {
                     em.mov_r_imm64(RAX, next_rip);
@@ -327,8 +361,61 @@ impl X86_64Backend {
             }
         }
 
+        // --- Out-of-line call slow stubs ---
+        for stub in call_slow_stubs {
+            let slow_pop_off = em.code.len();
+            em.add_r64_imm32(RSP, 8);
+            let slow_nopop_off = em.code.len();
+            em.mov_r_imm64(RAX, stub.target_va);
+            ibc_fixups.push(LabelFixup {
+                disp_off: em.jmp_rel32_placeholder(),
+            });
+            let rel_pop = (slow_pop_off as isize - (stub.unpatched_disp as isize + 4)) as i32;
+            em.code[stub.unpatched_disp..stub.unpatched_disp + 4]
+                .copy_from_slice(&rel_pop.to_le_bytes());
+            let rel_nopop =
+                (slow_nopop_off as isize - (stub.depth_exceeded_disp as isize + 4)) as i32;
+            em.code[stub.depth_exceeded_disp..stub.depth_exceeded_disp + 4]
+                .copy_from_slice(&rel_nopop.to_le_bytes());
+        }
+
+        // --- Shared shadow-RAS miss unwind + inline 16K IBC lookup ---
+        let ras_miss_off = em.code.len();
+        em.mov_load_rm(Width::B64, RSP, RBP, OFF_X64_HOST_SP as i32);
+
+        let ibc_stub_off = em.code.len();
+        // Input: RAX = target_va
+        em.mov_load_rm(Width::B64, RCX, RBP, OFF_IBC_PTR as i32);
+        em.test_rr(true, RCX, RCX);
+        let jz_miss = em.jcc_rel32_placeholder(4 /* E */);
+        em.mov_rr(true, RDX, RAX);
+        em.shift_ri(true, AluBinOp::Shr, RDX, 2);
+        em.and_r32_imm32(RDX, IBC_MASK as u32);
+        em.shift_ri(true, AluBinOp::Shl, RDX, 4);
+        em.alu_rr(true, AluBinOp::Add, RCX, RDX);
+        em.cmp_rm64_r64(RCX, 0, RAX);
+        let jne_miss = em.jcc_rel32_placeholder(5 /* NE */);
+        if opts.count_ibc_hits {
+            em.mov_load_rm(Width::B64, RDX, RBP, OFF_IBC_HITS as i32);
+            em.lea_disp(RDX, RDX, 1);
+            em.mov_store_mr(Width::B64, RBP, OFF_IBC_HITS as i32, RDX);
+        }
+        em.jmp_mem64(RCX, 8);
+
+        let ibc_miss_off = em.code.len();
+        let rel_jz = (ibc_miss_off as isize - (jz_miss as isize + 4)) as i32;
+        em.code[jz_miss..jz_miss + 4].copy_from_slice(&rel_jz.to_le_bytes());
+        let rel_jne = (ibc_miss_off as isize - (jne_miss as isize + 4)) as i32;
+        em.code[jne_miss..jne_miss + 4].copy_from_slice(&rel_jne.to_le_bytes());
+        em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
+        em.mov_r_imm32(RCX, EXIT_BRANCH);
+        em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
+        em.mov_r_imm32(RDX, 0);
+        em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+
         // --- Epilogue ---
         let epi_off = em.code.len();
+        em.mov_load_rm(Width::B64, RSP, RBP, OFF_X64_HOST_SP as i32);
         for &(g, h) in &PINNED_GPRS {
             em.mov_store_mr(Width::B64, RBP, arm64_reg_offset(g), h);
         }
@@ -373,9 +460,18 @@ impl X86_64Backend {
             let rel = (epi_off as isize - (fx.disp_off as isize + 4)) as i32;
             em.code[fx.disp_off..fx.disp_off + 4].copy_from_slice(&rel.to_le_bytes());
         }
+        for fx in ras_miss_fixups {
+            let rel = (ras_miss_off as isize - (fx.disp_off as isize + 4)) as i32;
+            em.code[fx.disp_off..fx.disp_off + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        for fx in ibc_fixups {
+            let rel = (ibc_stub_off as isize - (fx.disp_off as isize + 4)) as i32;
+            em.code[fx.disp_off..fx.disp_off + 4].copy_from_slice(&rel.to_le_bytes());
+        }
 
         Ok(CompiledCode {
             code: em.code,
+            body_entry_offset,
             side_table: em.side_table,
             patch_sites: em.patch_sites,
             tso_plain_loads: em.tso_plain_loads,
@@ -1836,6 +1932,40 @@ impl X64Emitter {
     fn cmp_rr(&mut self, is64: bool, lhs: u8, rhs: u8) {
         self.rex(is64, rhs, lhs, false);
         self.emit_bytes(&[0x39, modrm(3, rhs, lhs)]);
+    }
+
+    fn cmp_rm64_r64(&mut self, base: u8, disp: i32, reg: u8) {
+        self.rex(true, reg, base, false);
+        self.emit_u8(0x39);
+        self.emit_mem(reg, base, disp);
+    }
+
+    fn cmp_r64_rm64(&mut self, reg: u8, base: u8, disp: i32) {
+        self.rex(true, reg, base, false);
+        self.emit_u8(0x3B);
+        self.emit_mem(reg, base, disp);
+    }
+
+    fn cmp_r64_imm32(&mut self, dst: u8, imm: u32) {
+        self.rex(true, 7, dst, false);
+        self.emit_bytes(&[0x81, modrm(3, 7, dst)]);
+        self.emit_bytes(&imm.to_le_bytes());
+    }
+
+    fn and_r32_imm32(&mut self, dst: u8, imm: u32) {
+        self.rex(false, 4, dst, false);
+        self.emit_bytes(&[0x81, modrm(3, 4, dst)]);
+        self.emit_bytes(&imm.to_le_bytes());
+    }
+
+    fn nop5(&mut self) {
+        self.emit_bytes(&[0x0F, 0x1F, 0x44, 0x00, 0x00]);
+    }
+
+    fn jmp_mem64(&mut self, base: u8, disp: i32) {
+        self.rex(false, 4, base, false);
+        self.emit_u8(0xFF);
+        self.emit_mem(4, base, disp);
     }
 
     fn test_rr(&mut self, is64: bool, lhs: u8, rhs: u8) {

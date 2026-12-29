@@ -237,7 +237,15 @@ impl ExecutionEngine {
             true,
             self.config.enable_sched,
         );
-        let compiled = X86_64Backend.compile_with_abi(&region, self.config.caps, abi)?;
+        let compiled = X86_64Backend.compile_with_opts(
+            &region,
+            CompileOpts {
+                caps: self.config.caps,
+                count_ibc_hits: self.config.count_ibc_hits,
+                enable_sched: self.config.enable_sched,
+            },
+            abi,
+        )?;
         Ok((compiled, opt_stats))
     }
 
@@ -598,5 +606,281 @@ impl ExecutionEngine {
             }
         }
         Err("exceeded max runtime region transitions".to_string())
+    }
+}
+
+/// Metadata for an ARM64 region compiled and linked inside `X86_64Runtime`'s contiguous `JitArena`.
+pub struct X64CompiledRegion {
+    pub host_ptr: *const u8,
+    pub body_entry_offset: usize,
+    pub code_len: usize,
+    pub patch_sites: Vec<DirectPatchSite>,
+}
+
+unsafe impl Send for X64CompiledRegion {}
+unsafe impl Sync for X64CompiledRegion {}
+
+impl X64CompiledRegion {
+    pub fn body_ptr(&self) -> *const u8 {
+        unsafe { self.host_ptr.add(self.body_entry_offset) }
+    }
+}
+
+/// Contiguous executable arena runtime for `ARM64 -> x86_64` translation with:
+/// - In-place 5-byte `JMP/CALL rel32` (`E9/E8`) direct-branch patching
+/// - Inline 16K-entry Indirect Branch Cache (IBC)
+/// - Hardware x86_64 `CALL`/`RET` shadow RAS
+/// - Bounded eager call-graph linking (`MAX_EAGER = 16`)
+///
+/// Works portably on Windows x64 (`Win64` ABI + `VirtualAlloc`), Linux x64 (`SysV` + `mmap`),
+/// and ARM64 hosts (for encoding verification & round-trip execution tests).
+pub struct X86_64Runtime {
+    pub config: EngineConfig,
+    pub abi: X86HostAbi,
+    arena: JitArena,
+    regions: HashMap<u64, X64CompiledRegion>,
+    pending_patches: HashMap<u64, Vec<(*const u8, bool)>>,
+    native_thunks: HashMap<u64, NativeThunkFn>,
+    ibc: Box<[IbcEntry; IBC_SIZE]>,
+    pub direct_patches_applied: usize,
+    pub native_thunk_hits: usize,
+}
+
+unsafe impl Send for X86_64Runtime {}
+unsafe impl Sync for X86_64Runtime {}
+
+impl X86_64Runtime {
+    pub fn new(config: EngineConfig, abi: X86HostAbi) -> Result<Self, String> {
+        let arena = JitArena::new(JitArena::DEFAULT_CAPACITY)?;
+        let ibc = Box::new([IbcEntry::default(); IBC_SIZE]);
+        Ok(Self {
+            config,
+            abi,
+            arena,
+            regions: HashMap::new(),
+            pending_patches: HashMap::new(),
+            native_thunks: HashMap::new(),
+            ibc,
+            direct_patches_applied: 0,
+            native_thunk_hits: 0,
+        })
+    }
+
+    pub fn register_native_thunk(&mut self, guest_va: u64, handler: NativeThunkFn) {
+        self.native_thunks.insert(guest_va, handler);
+    }
+
+    pub fn patch_x64_branch_if_in_range(
+        arena: &JitArena,
+        site_ptr: *const u8,
+        target_body: *const u8,
+        is_call: bool,
+    ) -> bool {
+        let rel = (target_body as isize) - ((site_ptr as isize) + 5);
+        if rel < (i32::MIN as isize) || rel > (i32::MAX as isize) {
+            return false;
+        }
+        let disp = (rel as i32).to_le_bytes();
+        let bytes = [
+            if is_call { 0xE8 } else { 0xE9 },
+            disp[0],
+            disp[1],
+            disp[2],
+            disp[3],
+        ];
+        arena.patch_bytes(site_ptr, &bytes);
+        true
+    }
+
+    fn compile_into_arena(
+        &mut self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+    ) -> Result<Vec<u64>, String> {
+        let mut ir = Arm64Frontend.lift_region(code, base_va, entry_va, GuestArch::Arm64)?;
+        let _opt_stats = optimize_region_full(
+            &mut ir,
+            self.config.enable_dfe,
+            true,
+            self.config.enable_sched,
+        );
+        let compiled = X86_64Backend.compile_with_opts(
+            &ir,
+            CompileOpts {
+                caps: self.config.caps,
+                count_ibc_hits: self.config.count_ibc_hits,
+                enable_sched: self.config.enable_sched,
+            },
+            self.abi,
+        )?;
+        let host_ptr = self.arena.alloc_code(&compiled.code)?;
+        let new_body = unsafe { host_ptr.add(compiled.body_entry_offset) };
+        let end_va = base_va + code.len() as u64;
+        let mut unresolved_calls = Vec::new();
+
+        if self.config.enable_ibc {
+            let slot = ((entry_va >> 2) as usize) & IBC_MASK;
+            self.ibc[slot] = IbcEntry {
+                guest_rip: entry_va,
+                host_ptr: new_body,
+            };
+
+            if let Some(sites) = self.pending_patches.remove(&entry_va) {
+                for (site_ptr, is_call) in sites {
+                    if Self::patch_x64_branch_if_in_range(&self.arena, site_ptr, new_body, is_call)
+                    {
+                        self.direct_patches_applied += 1;
+                    }
+                }
+            }
+
+            for ps in &compiled.patch_sites {
+                let site_ptr = unsafe { host_ptr.add(ps.host_offset as usize) };
+                if ps.target_va == entry_va {
+                    if Self::patch_x64_branch_if_in_range(
+                        &self.arena,
+                        site_ptr,
+                        new_body,
+                        ps.is_call,
+                    ) {
+                        self.direct_patches_applied += 1;
+                    }
+                } else if let Some(target_reg) = self.regions.get(&ps.target_va) {
+                    if Self::patch_x64_branch_if_in_range(
+                        &self.arena,
+                        site_ptr,
+                        target_reg.body_ptr(),
+                        ps.is_call,
+                    ) {
+                        self.direct_patches_applied += 1;
+                    }
+                } else {
+                    self.pending_patches
+                        .entry(ps.target_va)
+                        .or_default()
+                        .push((site_ptr, ps.is_call));
+                    if ps.is_call
+                        && ps.target_va >= base_va
+                        && ps.target_va < end_va
+                        && !self.native_thunks.contains_key(&ps.target_va)
+                    {
+                        unresolved_calls.push(ps.target_va);
+                    }
+                }
+            }
+        }
+
+        self.regions.insert(
+            entry_va,
+            X64CompiledRegion {
+                host_ptr,
+                body_entry_offset: compiled.body_entry_offset,
+                code_len: compiled.code.len(),
+                patch_sites: compiled.patch_sites,
+            },
+        );
+        Ok(unresolved_calls)
+    }
+
+    pub fn compile_and_link(
+        &mut self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+    ) -> Result<*const u8, String> {
+        if !self.regions.contains_key(&entry_va) {
+            let mut work = self.compile_into_arena(code, base_va, entry_va)?;
+            if self.config.enable_ibc {
+                let mut eager_count = 0usize;
+                const MAX_EAGER: usize = 16;
+                while let Some(callee_va) = work.pop() {
+                    if eager_count >= MAX_EAGER {
+                        break;
+                    }
+                    if self.regions.contains_key(&callee_va)
+                        || self.native_thunks.contains_key(&callee_va)
+                    {
+                        continue;
+                    }
+                    eager_count += 1;
+                    if let Ok(more) = self.compile_into_arena(code, base_va, callee_va) {
+                        for next in more {
+                            if !self.regions.contains_key(&next) {
+                                work.push(next);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(self.regions.get(&entry_va).unwrap().host_ptr)
+    }
+
+    pub fn region_code_slice(&self, entry_va: u64) -> Option<&[u8]> {
+        let reg = self.regions.get(&entry_va)?;
+        Some(unsafe { std::slice::from_raw_parts(reg.host_ptr, reg.code_len) })
+    }
+
+    pub fn region(&self, entry_va: u64) -> Option<&X64CompiledRegion> {
+        self.regions.get(&entry_va)
+    }
+
+    pub fn arena_base_and_used(&self) -> (*const u8, usize) {
+        (self.arena.base_ptr(), self.arena.used())
+    }
+
+    pub fn ibc_mut_ptr(&mut self) -> *mut IbcEntry {
+        self.ibc.as_mut_ptr()
+    }
+
+    /// Execute translated ARM64 code directly on a native x86_64 host (Windows x64 / Linux x64).
+    #[cfg(target_arch = "x86_64")]
+    pub fn run_arm64_native(
+        &mut self,
+        code: &[u8],
+        base_va: u64,
+        state: &mut CpuState,
+    ) -> Result<(), String> {
+        state.ibc_ptr = if self.config.enable_ibc {
+            self.ibc.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        };
+        let max_steps = if self.config.enable_ibc {
+            100_000usize
+        } else {
+            20_000_000usize
+        };
+        for _ in 0..max_steps {
+            let cur_pc = state.rip;
+            if cur_pc == SENTINEL_RETURN_VA {
+                return Ok(());
+            }
+            if let Some(&thunk) = self.native_thunks.get(&cur_pc) {
+                thunk(state);
+                state.rip = state.arm64_reg(crate::state::ARM64_REG_LR);
+                self.native_thunk_hits += 1;
+                continue;
+            }
+            let host_ptr = self.compile_and_link(code, base_va, cur_pc)?;
+            let f: extern "C" fn(*mut CpuState) = unsafe { std::mem::transmute(host_ptr) };
+            f(state as *mut CpuState);
+            match state.exit_reason {
+                EXIT_RETURN => return Ok(()),
+                EXIT_BRANCH => {
+                    if state.rip == SENTINEL_RETURN_VA {
+                        return Ok(());
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "ARM64 guest exited with reason={other} imm={} pc=0x{:x}",
+                        state.exit_imm, state.rip
+                    ));
+                }
+            }
+        }
+        Err("exceeded max ARM64->x86_64 runtime transitions".to_string())
     }
 }

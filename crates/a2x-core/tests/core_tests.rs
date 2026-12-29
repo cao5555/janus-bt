@@ -1500,3 +1500,216 @@ fn test_arm64_to_x86_64_roundtrip_csinc_csneg_msub_umulh_udiv_shifted() {
     assert_eq!(st.arm64_reg(8), 5u64 ^ (23u64 >> 3));
     assert_eq!(st.arm64_reg(9) as u32, u32::MAX); // bit 0 of 5 is 1 -> sign-extended -1
 }
+
+fn run_x86_64_arena_roundtrip(
+    arena_base: *const u8,
+    arena_used: usize,
+    entry_host_ptr: *const u8,
+    arm_state: &mut CpuState,
+) {
+    let arena_slice = unsafe { std::slice::from_raw_parts(arena_base, arena_used) };
+    let base_va = arena_base as u64;
+    let entry_va = entry_host_ptr as u64;
+
+    let mut stack = vec![0u8; 16384];
+    stack[16000..16008].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+    let sp = unsafe { stack.as_mut_ptr().add(16000) } as u64;
+
+    let mut host_state = CpuState::new(entry_va, false);
+    host_state.regs[REG_RDI as usize] = (arm_state as *mut CpuState) as u64;
+    host_state.regs[REG_RSP as usize] = sp;
+
+    let mut eng = ExecutionEngine::new(EngineConfig {
+        enable_sched: false,
+        ..EngineConfig::default()
+    });
+    eng.call_guest_fn(arena_slice, base_va, GuestArch::X86_64, &mut host_state)
+        .expect("linked x86_64 arena round-trip failed");
+    assert_eq!(
+        host_state.rip, SENTINEL_RETURN_VA,
+        "linked x86_64 arena did not return cleanly to sentinel"
+    );
+    assert_eq!(
+        host_state.regs[REG_RSP as usize],
+        sp + 8,
+        "host RSP unbalanced after linked x86_64 arena return"
+    );
+}
+
+#[test]
+fn test_x86_64_runtime_patched_call_ret_shadow_ras_and_ibc_roundtrip() {
+    use a2x_core::backend::x86_64::verify_x86_64_encoding;
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::runtime::X86_64Runtime;
+
+    let mut words = vec![0xD503_201Fu32; 96]; // NOP padding
+    // 0x1000: main_fn — sums 1..=8 via patched BL 0x1080, then tail-calls 0x1100 via BR X9 (IBC)
+    words[0] = 0xA9BF_7BFD; // stp x29, x30, [sp, #-16]!
+    words[1] = 0xD280_0000; // mov x0, #0
+    words[2] = 0xD280_0102; // mov x2, #8
+    words[3] = 0xD282_2009; // mov x9, #0x1100
+    words[4] = 0xAA02_03E1; // mov x1, x2
+    words[5] = 0x9400_001B; // bl 0x1080
+    words[6] = 0xD100_0442; // sub x2, x2, #1
+    words[7] = 0xB5FF_FFA2; // cbnz x2, 0x1010
+    words[8] = 0xA8C1_7BFD; // ldp x29, x30, [sp], #16
+    words[9] = 0xD61F_0120; // br x9 (exercises inline 16K IBC)
+    // 0x1080 (index 32): helper_fn
+    words[32] = 0x8B01_0000; // add x0, x0, x1
+    words[33] = 0xD65F_03C0; // ret
+    // 0x1100 (index 64): tail_fn
+    words[64] = 0x8B00_0000; // add x0, x0, x0
+    words[65] = 0x9100_1400; // add x0, x0, #5
+    words[66] = 0xD65F_03C0; // ret
+    let image = arm64_words_to_bytes(&words);
+
+    // Win64 ABI patched encoding audit
+    let mut win_rt = X86_64Runtime::new(EngineConfig::default(), X86HostAbi::Win64).unwrap();
+    win_rt.compile_and_link(&image, 0x1000, 0x1000).unwrap();
+    win_rt.compile_and_link(&image, 0x1000, 0x1100).unwrap();
+    assert!(win_rt.direct_patches_applied >= 1);
+    for va in [0x1000u64, 0x1080, 0x1100] {
+        let s = win_rt.region_code_slice(va).expect("missing Win64 region");
+        verify_x86_64_encoding(s).expect("invalid patched Win64 x86_64 encoding");
+    }
+
+    // SysV ABI linked arena + live round-trip execution on Apple M6
+    let mut rt = X86_64Runtime::new(EngineConfig::default(), X86HostAbi::SysV).unwrap();
+    let entry_ptr = rt.compile_and_link(&image, 0x1000, 0x1000).unwrap();
+    rt.compile_and_link(&image, 0x1000, 0x1100).unwrap();
+    assert!(rt.direct_patches_applied >= 1, "BL 0x1080 must be patched to CALL rel32");
+
+    let mut saw_call_rel32 = false;
+    for va in [0x1000u64, 0x1080, 0x1100] {
+        let s = rt.region_code_slice(va).expect("missing SysV region");
+        verify_x86_64_encoding(s).expect("invalid patched SysV x86_64 encoding");
+        if va == 0x1000 {
+            let mut dec = iced_x86::Decoder::with_ip(64, s, 0, iced_x86::DecoderOptions::NONE);
+            while dec.can_decode() {
+                if dec.decode().mnemonic() == iced_x86::Mnemonic::Call {
+                    saw_call_rel32 = true;
+                }
+            }
+        }
+    }
+    assert!(saw_call_rel32, "patched main_fn must contain CALL rel32 (0xE8)");
+
+    let mut gstack = vec![0u8; 4096];
+    let gsp = unsafe { gstack.as_mut_ptr().add(3840) } as u64;
+    let mut arm_st = CpuState::new(0x1000, false);
+    arm_st.set_arm64_reg(30, SENTINEL_RETURN_VA);
+    arm_st.set_arm64_reg(31, gsp);
+    arm_st.ibc_ptr = rt.ibc_mut_ptr();
+
+    let (base, used) = rt.arena_base_and_used();
+    run_x86_64_arena_roundtrip(base, used, entry_ptr, &mut arm_st);
+
+    assert_eq!(arm_st.arm64_reg(0), 77, "sum(1..=8)*2+5 mismatch");
+    assert_eq!(arm_st.rip, SENTINEL_RETURN_VA);
+    assert!(arm_st.ibc_hits >= 1, "inline 16K x86_64 IBC must fire on BR X9");
+    assert_eq!(arm_st.arm64_reg(31), gsp, "guest SP unbalanced");
+}
+
+#[test]
+fn test_x86_64_shadow_ras_mismatch_unwinds_cleanly() {
+    use a2x_core::backend::x86_64::verify_x86_64_encoding;
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::runtime::X86_64Runtime;
+
+    let mut words = vec![0xD503_201Fu32; 32];
+    // 0x2000: caller
+    words[0] = 0x9400_0010; // bl 0x2040
+    words[1] = 0xD280_7CE0; // mov x0, #999 (must NOT execute)
+    words[2] = 0xD65F_03C0; // ret
+    // 0x2040 (index 16): callee overwrites X30 and returns
+    words[16] = 0xD280_0540; // mov x0, #42
+    words[17] = 0xD29B_D5BE; // mov x30, #0xDEAD
+    words[18] = 0xF2A2_469E; // movk x30, #0x1234, lsl #16
+    words[19] = 0xD65F_03C0; // ret
+    let image = arm64_words_to_bytes(&words);
+
+    let mut rt = X86_64Runtime::new(EngineConfig::default(), X86HostAbi::SysV).unwrap();
+    let entry_ptr = rt.compile_and_link(&image, 0x2000, 0x2000).unwrap();
+    assert!(rt.direct_patches_applied >= 1);
+    for va in [0x2000u64, 0x2040] {
+        verify_x86_64_encoding(rt.region_code_slice(va).unwrap()).unwrap();
+    }
+
+    let mut arm_st = CpuState::new(0x2000, false);
+    arm_st.set_arm64_reg(30, SENTINEL_RETURN_VA);
+    arm_st.ibc_ptr = rt.ibc_mut_ptr();
+
+    let (base, used) = rt.arena_base_and_used();
+    run_x86_64_arena_roundtrip(base, used, entry_ptr, &mut arm_st);
+
+    assert_eq!(arm_st.arm64_reg(0), 42);
+    assert_eq!(arm_st.rip, 0x1234_DEAD);
+}
+
+#[test]
+fn test_c_ffi_arm64_to_x86_64_win64_and_sysv() {
+    use a2x_core::backend::x86_64::verify_x86_64_encoding;
+    use a2x_core::ffi::*;
+
+    assert_eq!(a2x_abi_version(), A2X_ABI_VERSION);
+    let _caps = a2x_host_caps_mask();
+
+    let code = arm64_words_to_bytes(&[
+        0xD503_237F, // pacibsp
+        0xD53B_D060, // mrs x0, tpidrro_el0
+        0x8B01_0000, // add x0, x0, x1
+        0xD65F_03C0, // ret
+    ]);
+
+    unsafe {
+        let eng = a2x_engine_new(1, 1, 1);
+        assert!(!eng.is_null());
+
+        let st = a2x_state_new(0x1000);
+        assert!(!st.is_null());
+        a2x_state_set_arm64_reg(st, 1, 0x55AA);
+        assert_eq!(a2x_state_get_arm64_reg(st, 1), 0x55AA);
+        a2x_state_set_tpidrro_el0(st, 0x7FFF_0000);
+        assert_eq!(a2x_state_get_rip(st), 0x1000);
+        assert_eq!(a2x_state_get_exit_reason(st), 0);
+
+        for abi in [A2X_HOST_ABI_WIN64, A2X_HOST_ABI_SYSV] {
+            let mut out = A2xCompiledSlice {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+                body_entry_offset: 0,
+                patch_site_count: 0,
+            };
+            let rc = a2x_compile_arm64_to_x86_64(
+                eng,
+                code.as_ptr(),
+                code.len(),
+                0x1000,
+                0x1000,
+                abi,
+                &mut out,
+            );
+            assert_eq!(rc, 0, "FFI compile failed for abi={abi}");
+            assert!(!out.ptr.is_null());
+            assert!(out.body_entry_offset > 0 && out.body_entry_offset < out.len);
+            let slice = std::slice::from_raw_parts(out.ptr, out.len);
+            verify_x86_64_encoding(slice).expect("FFI emitted invalid x86_64");
+            a2x_code_free(out.ptr, out.len);
+        }
+
+        // Invalid ABI rejected cleanly
+        let mut out = A2xCompiledSlice {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+            body_entry_offset: 0,
+            patch_site_count: 0,
+        };
+        assert_eq!(
+            a2x_compile_arm64_to_x86_64(eng, code.as_ptr(), code.len(), 0x1000, 0x1000, 99, &mut out),
+            -1
+        );
+
+        a2x_state_free(st);
+        a2x_engine_free(eng);
+    }
+}

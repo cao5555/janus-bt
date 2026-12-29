@@ -76,6 +76,7 @@ impl Default for IbcEntry {
 /// - `576..832` : `xmm_ext[0..16]` (16-byte aligned, ARM64 `V16..V31`)
 /// - `832..840` : `tpidr_el0`
 /// - `840..848` : `tpidrro_el0` (Apple macOS `arm64`/`arm64e` TLS/pthread pointer)
+/// - `848..856` : `x64_host_sp` (host RSP anchor for x86_64 shadow-RAS unwind)
 #[repr(C, align(16))]
 #[derive(Debug, Clone)]
 pub struct CpuState {
@@ -95,6 +96,7 @@ pub struct CpuState {
     pub xmm_ext: [[u64; 2]; 16],
     pub tpidr_el0: u64,
     pub tpidrro_el0: u64,
+    pub x64_host_sp: u64,
 }
 
 impl Default for CpuState {
@@ -116,6 +118,7 @@ impl Default for CpuState {
             xmm_ext: [[0; 2]; 16],
             tpidr_el0: 0,
             tpidrro_el0: 0,
+            x64_host_sp: 0,
         }
     }
 }
@@ -196,3 +199,4 @@ pub const OFF_REGS_EXT: u32 = 448;
 pub const OFF_XMM_EXT: u32 = 576;
 pub const OFF_TPIDR_EL0: u32 = 832;
 pub const OFF_TPIDRRO_EL0: u32 = 840;
+pub const OFF_X64_HOST_SP: u32 = 848;
