@@ -397,33 +397,33 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
         }
     }
 
-    let free_gprs: Vec<(u8, u8)> = PINNED_GPRS
-        .iter()
-        .copied()
-        .filter(|&(u, _)| gpr_uses[u as usize] == 0)
-        .collect();
+    let mut cold_gprs: Vec<(u8, u8)> = PINNED_GPRS.to_vec();
+    cold_gprs.sort_by(|a, b| gpr_score[a.0 as usize].cmp(&gpr_score[b.0 as usize]).then_with(|| a.0.cmp(&b.0)));
     let mut hot_gprs: Vec<(u32, u8)> = (10u8..=29)
         .filter(|&h| gpr_score[h as usize] >= 4)
         .map(|h| (gpr_score[h as usize], h))
         .collect();
     hot_gprs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let gpr_remaps: Vec<(u8, u8, u8)> = free_gprs
-        .into_iter()
-        .zip(hot_gprs)
-        .map(|((u, hr), (_, h))| (u, h, hr))
-        .collect();
+    let mut gpr_remaps: Vec<(u8, u8, u8)> = Vec::new();
+    for ((u, hr), (h_score, h)) in cold_gprs.into_iter().zip(hot_gprs) {
+        if gpr_uses[u as usize] == 0 || h_score >= gpr_score[u as usize].saturating_add(16) {
+            gpr_remaps.push((u, h, hr));
+        }
+    }
 
-    let free_xmms: Vec<u8> = (0u8..14).filter(|&u| xmm_uses[u as usize] == 0).collect();
+    let mut cold_xmms: Vec<u8> = (0u8..14).collect();
+    cold_xmms.sort_by(|&a, &b| xmm_score[a as usize].cmp(&xmm_score[b as usize]).then_with(|| a.cmp(&b)));
     let mut hot_xmms: Vec<(u32, u8)> = (14u8..32)
         .filter(|&h| xmm_score[h as usize] >= 4)
         .map(|h| (xmm_score[h as usize], h))
         .collect();
     hot_xmms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let xmm_remaps: Vec<(u8, u8, u8)> = free_xmms
-        .into_iter()
-        .zip(hot_xmms)
-        .map(|(u, (_, h))| (u, h, u))
-        .collect();
+    let mut xmm_remaps: Vec<(u8, u8, u8)> = Vec::new();
+    for (u, (h_score, h)) in cold_xmms.into_iter().zip(hot_xmms) {
+        if xmm_uses[u as usize] == 0 || h_score >= xmm_score[u as usize].saturating_add(16) {
+            xmm_remaps.push((u, h, u));
+        }
+    }
 
     RegRemapPlan {
         gpr_remaps,
@@ -854,6 +854,12 @@ impl X86_64Backend {
     }
 }
 
+enum DirectMem {
+    BaseDisp(u8, i32),
+    Sib(u8, u8, u8, i32),
+    Indirect,
+}
+
 struct X64Emitter {
     code: Vec<u8>,
     side_table: Vec<SideTableEntry>,
@@ -963,9 +969,7 @@ impl X64Emitter {
                 scratch
             }
             Operand::Mem(addr) => {
-                self.emit_addr(RDX, addr);
-                self.tso_plain_loads += 1;
-                self.mov_load_rm(w, scratch, RDX, 0);
+                self.emit_load_addr(w, scratch, addr);
                 scratch
             }
         }
@@ -989,13 +993,7 @@ impl X64Emitter {
         match src {
             XmmSrc::Reg(v) => self.load_xmm(scratch, v, elem),
             XmmSrc::Mem(addr) => {
-                self.emit_addr(RDX, addr);
-                self.tso_plain_loads += 1;
-                match elem {
-                    SimdElem::F32 | SimdElem::I32 => self.movss_load_mem(scratch, RDX, 0),
-                    SimdElem::F64 | SimdElem::I64 => self.movsd_load_mem(scratch, RDX, 0),
-                    _ => self.movups_load_mem(scratch, RDX, 0),
-                }
+                self.emit_xmm_load_addr(elem, scratch, addr);
                 scratch
             }
         }
@@ -1136,9 +1134,7 @@ impl X64Emitter {
                         }
                     }
                     Operand::Mem(addr) => {
-                        self.emit_addr(RDX, addr);
-                        self.tso_plain_loads += 1;
-                        self.mov_load_rm(width, d_hr, RDX, 0);
+                        self.emit_load_addr(width, d_hr, addr);
                     }
                 }
                 if self.pinned_gpr(dst).is_none() {
@@ -1153,13 +1149,18 @@ impl X64Emitter {
                 let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
                 match src {
                     Operand::Mem(addr) => {
-                        self.emit_addr(RDX, addr);
                         self.tso_plain_loads += 1;
                         match src_width {
-                            Width::B8 => self.movzx_rm(true, false, d_hr, RDX, 0),
-                            Width::B16 => self.movzx_rm(true, true, d_hr, RDX, 0),
-                            Width::B32 => self.mov_load_rm(Width::B32, d_hr, RDX, 0),
-                            Width::B64 => self.mov_load_rm(Width::B64, d_hr, RDX, 0),
+                            Width::B8 => self.emit_movzx_addr(true, false, d_hr, addr),
+                            Width::B16 => self.emit_movzx_addr(true, true, d_hr, addr),
+                            Width::B32 => {
+                                self.tso_plain_loads -= 1;
+                                self.emit_load_addr(Width::B32, d_hr, addr);
+                            }
+                            Width::B64 => {
+                                self.tso_plain_loads -= 1;
+                                self.emit_load_addr(Width::B64, d_hr, addr);
+                            }
                         }
                     }
                     Operand::Reg(s) => {
@@ -1201,7 +1202,11 @@ impl X64Emitter {
             }
             IrInst::Lea { dst, addr, width } => {
                 let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
-                self.emit_addr(d_hr, addr);
+                match self.resolve_direct_mem(addr) {
+                    DirectMem::BaseDisp(hb, disp) => self.lea_disp(d_hr, hb, disp),
+                    DirectMem::Sib(hb, hi, scale, disp) => self.lea_sib(d_hr, hb, hi, scale, disp),
+                    DirectMem::Indirect => self.emit_addr(d_hr, addr),
+                }
                 self.addr_modes_fused += 1;
                 if !width.is_64() {
                     self.mov_rr(false, d_hr, d_hr);
@@ -1230,15 +1235,21 @@ impl X64Emitter {
                 set_flags,
             } => {
                 let is64 = width.is_64();
-                // 1-ins x86_64 LEA fast path for non-flag ADD Rd, Rn, imm32!
-                if !set_flags && op == AluBinOp::Add && is64 {
+                // 1-ins x86_64 LEA fast path for non-flag ADD/SUB Rd, Rn, imm32!
+                if !set_flags && matches!(op, AluBinOp::Add | AluBinOp::Sub) && is64 {
                     if let Operand::Imm(imm) = rhs {
-                        let simm = imm as i64;
-                        if (i32::MIN as i64..=i32::MAX as i64).contains(&simm) {
+                        let simm_opt = if op == AluBinOp::Add {
+                            let s = imm as i64;
+                            (i32::MIN as i64..=i32::MAX as i64).contains(&s).then_some(s as i32)
+                        } else {
+                            let s = (imm as i64).checked_neg();
+                            s.filter(|&v| (i32::MIN as i64..=i32::MAX as i64).contains(&v)).map(|v| v as i32)
+                        };
+                        if let Some(simm) = simm_opt {
                             let l_hr = self.load_guest_gpr(RCX, lhs, Width::B64);
                             let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
                             // Always use LEA so non-flag ADD/SUB never clobbers EFLAGS across sched reordering.
-                            self.lea_disp(d_hr, l_hr, simm as i32);
+                            self.lea_disp(d_hr, l_hr, simm);
                             if self.pinned_gpr(dst).is_none() {
                                 self.store_guest_gpr(dst, d_hr, Width::B64);
                             }
@@ -1289,13 +1300,52 @@ impl X64Emitter {
             } => {
                 let is64 = width.is_64();
                 let bits = if is64 { 64u8 } else { 32u8 };
-                // Stage rhs into RCX (0 if ARM64 XZR).
+                let amt = shift_amt & (bits - 1);
+                if !(self.is_arm64 && (dst == 31 || lhs == 31 || rhs == 31)) {
+                    let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                    let l_hr = self.load_guest_gpr(RDX, lhs, width);
+                    if amt == 0 && !invert_rhs {
+                        let r_hr = self.load_guest_gpr(RCX, rhs, width);
+                        let work = if d_hr == r_hr { RAX } else { d_hr };
+                        if work != l_hr {
+                            self.mov_rr(is64, work, l_hr);
+                        }
+                        self.alu_rr(is64, op, work, r_hr);
+                        if work != d_hr {
+                            self.mov_rr(is64, d_hr, work);
+                        }
+                    } else {
+                        self.load_guest_gpr_into(RCX, rhs, width);
+                        if amt != 0 {
+                            match shift {
+                                ShiftKind::Lsl => self.shift_ri(is64, AluBinOp::Shl, RCX, amt),
+                                ShiftKind::Lsr => self.shift_ri(is64, AluBinOp::Shr, RCX, amt),
+                                ShiftKind::Asr => self.shift_ri(is64, AluBinOp::Sar, RCX, amt),
+                                ShiftKind::Ror => {
+                                    self.rex(is64, 1, RCX, false);
+                                    self.emit_bytes(&[0xC1, modrm(3, 1, RCX), amt]);
+                                }
+                            }
+                        }
+                        if invert_rhs {
+                            self.not_r(is64, RCX);
+                        }
+                        if d_hr != l_hr {
+                            self.mov_rr(is64, d_hr, l_hr);
+                        }
+                        self.alu_rr(is64, op, d_hr, RCX);
+                    }
+                    if self.pinned_gpr(dst).is_none() {
+                        self.store_guest_gpr(dst, d_hr, width);
+                    }
+                    return Ok(());
+                }
+                // Fallback handling ARM64 XZR (reg 31).
                 if self.is_arm64 && rhs == 31 {
                     self.mov_r_imm32(RCX, 0);
                 } else {
                     self.load_guest_gpr_into(RCX, rhs, width);
                 }
-                let amt = shift_amt & (bits - 1);
                 if amt != 0 {
                     match shift {
                         ShiftKind::Lsl => self.shift_ri(is64, AluBinOp::Shl, RCX, amt),
@@ -1522,9 +1572,7 @@ impl X64Emitter {
                 order,
             } => {
                 let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
-                self.emit_addr(RDX, addr);
-                self.tso_plain_loads += 1;
-                self.mov_load_rm(width, d_hr, RDX, 0);
+                self.emit_load_addr(width, d_hr, addr);
                 if order == MemOrder::SeqCst {
                     self.emit_bytes(&[0x0F, 0xAE, 0xF0]);
                 }
@@ -1539,8 +1587,7 @@ impl X64Emitter {
                 order,
             } => {
                 let s_hr = self.load_operand(RCX, src, width);
-                self.emit_addr(RDX, addr);
-                self.mov_store_mr(width, RDX, 0, s_hr);
+                self.emit_store_addr(width, addr, s_hr);
                 if order == MemOrder::SeqCst {
                     self.emit_bytes(&[0x0F, 0xAE, 0xF0]);
                 }
@@ -1613,12 +1660,18 @@ impl X64Emitter {
                 left,
             } => {
                 let is64 = width.is_64();
+                let bits = if is64 { 64u8 } else { 32u8 };
                 let d_hr = self.load_guest_gpr(RAX, dst, width);
                 match count {
                     Operand::Imm(imm) => {
-                        let sub = if left { 0 } else { 1 };
-                        self.rex(is64, sub, d_hr, false);
-                        self.emit_bytes(&[0xC1, modrm(3, sub, d_hr), imm as u8]);
+                        let m = (imm as u8) & (bits - 1);
+                        if m != 0 {
+                            let sub = if left { 0 } else { 1 };
+                            self.rex(is64, sub, d_hr, false);
+                            self.emit_bytes(&[0xC1, modrm(3, sub, d_hr), m]);
+                        } else if width == Width::B32 && self.pinned_gpr(dst).is_some() {
+                            self.mov_rr(false, d_hr, d_hr);
+                        }
                     }
                     other => {
                         let c_hr = self.load_operand(RCX, other, width);
@@ -1630,7 +1683,9 @@ impl X64Emitter {
                         self.emit_bytes(&[0xD3, modrm(3, sub, d_hr)]);
                     }
                 }
-                self.store_guest_gpr(dst, d_hr, width);
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, width);
+                }
             }
             IrInst::Rotate3 {
                 dst,
@@ -1640,15 +1695,20 @@ impl X64Emitter {
                 left,
             } => {
                 let is64 = width.is_64();
-                self.load_guest_gpr_into(RAX, src, width);
+                let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                self.load_guest_gpr_into(d_hr, src, width);
                 let bits = if is64 { 64u8 } else { 32u8 };
                 let m = count & (bits - 1);
                 if m != 0 {
                     let sub = if left { 0 } else { 1 };
-                    self.rex(is64, sub, RAX, false);
-                    self.emit_bytes(&[0xC1, modrm(3, sub, RAX), m]);
+                    self.rex(is64, sub, d_hr, false);
+                    self.emit_bytes(&[0xC1, modrm(3, sub, d_hr), m]);
+                } else if width == Width::B32 && self.pinned_gpr(dst).is_some() {
+                    self.mov_rr(false, d_hr, d_hr);
                 }
-                self.store_guest_gpr(dst, RAX, width);
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, width);
+                }
             }
             IrInst::Xchg { a, b, width } => {
                 self.load_guest_gpr_into(RAX, a, width);
@@ -1695,12 +1755,7 @@ impl X64Emitter {
             }
             IrInst::XmmStore { addr, src, elem } => {
                 let s_hx = self.load_xmm(XSCR0, src, elem);
-                self.emit_addr(RDX, addr);
-                match elem {
-                    SimdElem::F32 | SimdElem::I32 => self.movss_store_mem(RDX, 0, s_hx),
-                    SimdElem::F64 | SimdElem::I64 => self.movsd_store_mem(RDX, 0, s_hx),
-                    _ => self.movups_store_mem(RDX, 0, s_hx),
-                }
+                self.emit_xmm_store_addr(elem, addr, s_hx);
             }
             IrInst::XmmFpBin {
                 op,
@@ -2642,6 +2697,248 @@ impl X64Emitter {
             }
             self.emit_bytes(&disp.to_le_bytes());
         }
+    }
+
+    fn rex_sib(&mut self, w: bool, reg: u8, idx: u8, base: u8, force: bool) {
+        let r = (reg >> 3) & 1;
+        let x = (idx >> 3) & 1;
+        let b = (base >> 3) & 1;
+        let byte = 0x40 | ((w as u8) << 3) | (r << 2) | (x << 1) | b;
+        if force || byte != 0x40 {
+            self.emit_u8(byte);
+        }
+    }
+
+    fn emit_mem_sib(&mut self, reg: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        debug_assert_ne!(idx, RSP, "RSP cannot be used as an x86_64 SIB index");
+        let ss = match scale {
+            1 => 0u8,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            _ => unreachable!("invalid SIB scale {scale}"),
+        };
+        let sib = (ss << 6) | ((idx & 7) << 3) | (base & 7);
+        if disp == 0 && (base & 7) != 5 {
+            self.emit_u8(modrm(0, reg, 4));
+            self.emit_u8(sib);
+        } else if (-128..=127).contains(&disp) {
+            self.emit_u8(modrm(1, reg, 4));
+            self.emit_u8(sib);
+            self.emit_u8(disp as i8 as u8);
+        } else {
+            self.emit_u8(modrm(2, reg, 4));
+            self.emit_u8(sib);
+            self.emit_bytes(&disp.to_le_bytes());
+        }
+    }
+
+    fn resolve_direct_mem(&self, addr: MemAddr) -> DirectMem {
+        if addr.seg != SegBase::None || addr.abs_base.is_some() {
+            return DirectMem::Indirect;
+        }
+        match (addr.base, addr.index) {
+            (Some(b), None) => match self.pinned_gpr(b) {
+                Some(hb) => DirectMem::BaseDisp(hb, addr.disp),
+                None => DirectMem::Indirect,
+            },
+            (Some(b), Some(i)) if matches!(addr.scale, 1 | 2 | 4 | 8) => {
+                match (self.pinned_gpr(b), self.pinned_gpr(i)) {
+                    (Some(hb), Some(hi)) if hi != RSP => DirectMem::Sib(hb, hi, addr.scale, addr.disp),
+                    _ => DirectMem::Indirect,
+                }
+            }
+            _ => DirectMem::Indirect,
+        }
+    }
+
+    fn emit_load_addr(&mut self, w: Width, dst: u8, addr: MemAddr) {
+        self.tso_plain_loads += 1;
+        match self.resolve_direct_mem(addr) {
+            DirectMem::BaseDisp(hb, disp) => {
+                self.addr_modes_fused += 1;
+                self.mov_load_rm(w, dst, hb, disp);
+            }
+            DirectMem::Sib(hb, hi, scale, disp) => {
+                self.addr_modes_fused += 1;
+                self.mov_load_rm_sib(w, dst, hb, hi, scale, disp);
+            }
+            DirectMem::Indirect => {
+                self.emit_addr(RDX, addr);
+                self.mov_load_rm(w, dst, RDX, 0);
+            }
+        }
+    }
+
+    fn emit_store_addr(&mut self, w: Width, addr: MemAddr, src: u8) {
+        match self.resolve_direct_mem(addr) {
+            DirectMem::BaseDisp(hb, disp) => {
+                self.addr_modes_fused += 1;
+                self.mov_store_mr(w, hb, disp, src);
+            }
+            DirectMem::Sib(hb, hi, scale, disp) => {
+                self.addr_modes_fused += 1;
+                self.mov_store_mr_sib(w, hb, hi, scale, disp, src);
+            }
+            DirectMem::Indirect => {
+                self.emit_addr(RDX, addr);
+                self.mov_store_mr(w, RDX, 0, src);
+            }
+        }
+    }
+
+    fn emit_movzx_addr(&mut self, is64: bool, is16: bool, dst: u8, addr: MemAddr) {
+        match self.resolve_direct_mem(addr) {
+            DirectMem::BaseDisp(hb, disp) => {
+                self.addr_modes_fused += 1;
+                self.movzx_rm(is64, is16, dst, hb, disp);
+            }
+            DirectMem::Sib(hb, hi, scale, disp) => {
+                self.addr_modes_fused += 1;
+                self.movzx_rm_sib(is64, is16, dst, hb, hi, scale, disp);
+            }
+            DirectMem::Indirect => {
+                self.emit_addr(RDX, addr);
+                self.movzx_rm(is64, is16, dst, RDX, 0);
+            }
+        }
+    }
+
+    fn emit_xmm_load_addr(&mut self, elem: SimdElem, dst_hx: u8, addr: MemAddr) {
+        self.tso_plain_loads += 1;
+        match self.resolve_direct_mem(addr) {
+            DirectMem::BaseDisp(hb, disp) => {
+                self.addr_modes_fused += 1;
+                match elem {
+                    SimdElem::F32 | SimdElem::I32 => self.movss_load_mem(dst_hx, hb, disp),
+                    SimdElem::F64 | SimdElem::I64 => self.movsd_load_mem(dst_hx, hb, disp),
+                    _ => self.movups_load_mem(dst_hx, hb, disp),
+                }
+            }
+            DirectMem::Sib(hb, hi, scale, disp) => {
+                self.addr_modes_fused += 1;
+                self.sse_load_sib(elem, dst_hx, hb, hi, scale, disp);
+            }
+            DirectMem::Indirect => {
+                self.emit_addr(RDX, addr);
+                match elem {
+                    SimdElem::F32 | SimdElem::I32 => self.movss_load_mem(dst_hx, RDX, 0),
+                    SimdElem::F64 | SimdElem::I64 => self.movsd_load_mem(dst_hx, RDX, 0),
+                    _ => self.movups_load_mem(dst_hx, RDX, 0),
+                }
+            }
+        }
+    }
+
+    fn emit_xmm_store_addr(&mut self, elem: SimdElem, addr: MemAddr, src_hx: u8) {
+        match self.resolve_direct_mem(addr) {
+            DirectMem::BaseDisp(hb, disp) => {
+                self.addr_modes_fused += 1;
+                match elem {
+                    SimdElem::F32 | SimdElem::I32 => self.movss_store_mem(hb, disp, src_hx),
+                    SimdElem::F64 | SimdElem::I64 => self.movsd_store_mem(hb, disp, src_hx),
+                    _ => self.movups_store_mem(hb, disp, src_hx),
+                }
+            }
+            DirectMem::Sib(hb, hi, scale, disp) => {
+                self.addr_modes_fused += 1;
+                self.sse_store_sib(elem, hb, hi, scale, disp, src_hx);
+            }
+            DirectMem::Indirect => {
+                self.emit_addr(RDX, addr);
+                match elem {
+                    SimdElem::F32 | SimdElem::I32 => self.movss_store_mem(RDX, 0, src_hx),
+                    SimdElem::F64 | SimdElem::I64 => self.movsd_store_mem(RDX, 0, src_hx),
+                    _ => self.movups_store_mem(RDX, 0, src_hx),
+                }
+            }
+        }
+    }
+
+    fn mov_load_rm_sib(&mut self, w: Width, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        match w {
+            Width::B8 => {
+                self.rex_sib(false, dst, idx, base, false);
+                self.emit_bytes(&[0x0F, 0xB6]);
+                self.emit_mem_sib(dst, base, idx, scale, disp);
+            }
+            Width::B16 => {
+                self.rex_sib(false, dst, idx, base, false);
+                self.emit_bytes(&[0x0F, 0xB7]);
+                self.emit_mem_sib(dst, base, idx, scale, disp);
+            }
+            Width::B32 => {
+                self.rex_sib(false, dst, idx, base, false);
+                self.emit_u8(0x8B);
+                self.emit_mem_sib(dst, base, idx, scale, disp);
+            }
+            Width::B64 => {
+                self.rex_sib(true, dst, idx, base, false);
+                self.emit_u8(0x8B);
+                self.emit_mem_sib(dst, base, idx, scale, disp);
+            }
+        }
+    }
+
+    fn mov_store_mr_sib(&mut self, w: Width, base: u8, idx: u8, scale: u8, disp: i32, src: u8) {
+        match w {
+            Width::B8 => {
+                let force = (4..=7).contains(&src);
+                self.rex_sib(false, src, idx, base, force);
+                self.emit_u8(0x88);
+                self.emit_mem_sib(src, base, idx, scale, disp);
+            }
+            Width::B16 => {
+                self.emit_u8(0x66);
+                self.rex_sib(false, src, idx, base, false);
+                self.emit_u8(0x89);
+                self.emit_mem_sib(src, base, idx, scale, disp);
+            }
+            Width::B32 => {
+                self.rex_sib(false, src, idx, base, false);
+                self.emit_u8(0x89);
+                self.emit_mem_sib(src, base, idx, scale, disp);
+            }
+            Width::B64 => {
+                self.rex_sib(true, src, idx, base, false);
+                self.emit_u8(0x89);
+                self.emit_mem_sib(src, base, idx, scale, disp);
+            }
+        }
+    }
+
+    fn movzx_rm_sib(&mut self, is64: bool, is16: bool, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.rex_sib(is64, dst, idx, base, false);
+        self.emit_bytes(&[0x0F, if is16 { 0xB7 } else { 0xB6 }]);
+        self.emit_mem_sib(dst, base, idx, scale, disp);
+    }
+
+    fn lea_sib(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.rex_sib(true, dst, idx, base, false);
+        self.emit_u8(0x8D);
+        self.emit_mem_sib(dst, base, idx, scale, disp);
+    }
+
+    fn sse_load_sib(&mut self, elem: SimdElem, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        match elem {
+            SimdElem::F32 | SimdElem::I32 => self.emit_u8(0xF3),
+            SimdElem::F64 | SimdElem::I64 => self.emit_u8(0xF2),
+            _ => {}
+        }
+        self.rex_sib(false, dst, idx, base, false);
+        self.emit_bytes(&[0x0F, 0x10]);
+        self.emit_mem_sib(dst, base, idx, scale, disp);
+    }
+
+    fn sse_store_sib(&mut self, elem: SimdElem, base: u8, idx: u8, scale: u8, disp: i32, src: u8) {
+        match elem {
+            SimdElem::F32 | SimdElem::I32 => self.emit_u8(0xF3),
+            SimdElem::F64 | SimdElem::I64 => self.emit_u8(0xF2),
+            _ => {}
+        }
+        self.rex_sib(false, src, idx, base, false);
+        self.emit_bytes(&[0x0F, 0x11]);
+        self.emit_mem_sib(src, base, idx, scale, disp);
     }
 
     fn push_r64(&mut self, r: u8) {

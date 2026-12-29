@@ -2315,3 +2315,92 @@ fn test_phase51_zero_idioms_shifted_alu_fusion_licm_base_disp_and_push_pop_pair(
     assert_eq!(st_q.regs[8], 5);
     assert_eq!(st_q.regs[REG_RSI as usize], 3);
 }
+
+#[test]
+fn test_phase52_x86_64_cold_eviction_sib_addressing_and_lean_shifted_alu() {
+    use a2x_core::backend::x86_64::verify_x86_64_encoding;
+    use a2x_core::backend::X86HostAbi;
+
+    // Synthetic ARM64 function that touches ALL X0..X9 once outside the loop (so none are completely free),
+    // then runs a hot loop over X19 (base), X20 (count/idx), X21 (tmp), X22 (acc) using:
+    //   LDR W21, [X19, X20, LSL #2]
+    //   STR W21, [X19, #16]
+    //   EOR W22, W22, W21, ROR #11
+    //   SUB X20, X20, #1
+    //   CBNZ X20, loop
+    // Expect score-based cold-slot eviction to remap X19..X22, SIB/BaseDisp addressing to fuse >= 2 ops,
+    // both SysV and Win64 encodings to verify cleanly, AND cold X0..X9 values to remain preserved!
+    let mut words: Vec<u32> = Vec::new();
+    // Touch X0..X9 once outside loop (add x_i, x_i, #0)
+    for r in 0u32..10 {
+        words.push(0x9100_0000 | (r << 5) | r); // add xr, xr, #0
+    }
+    let loop_idx = words.len();
+    words.push(0xB874_7A75); // ldr w21, [x19, x20, lsl #2]
+    words.push(0xB900_1275); // str w21, [x19, #16]
+    words.push(0x4AD5_2ED6); // eor w22, w22, w21, ror #11
+    words.push(0xD100_0694); // sub x20, x20, #1
+    let rel = (loop_idx as i32) - (words.len() as i32);
+    words.push(0xB500_0014 | (((rel & 0x7_FFFF) as u32) << 5)); // cbnz x20, loop
+    words.push(0xD65F_03C0); // ret
+
+    let image = arm64_words_to_bytes(&words);
+    let eng = ExecutionEngine::new(EngineConfig::default());
+
+    let (sysv_c, _) = eng
+        .compile_arm64_to_x86_64(&image, 0x1000, 0x1000, X86HostAbi::SysV)
+        .expect("SysV compile failed");
+    verify_x86_64_encoding(&sysv_c.code).unwrap();
+    assert!(
+        sysv_c.x64_regs_remapped >= 4,
+        "expected >=4 hot regs evicted into cold X0..X9 slots, got {}",
+        sysv_c.x64_regs_remapped
+    );
+    assert!(
+        sysv_c.addr_modes_fused >= 2,
+        "expected >=2 fused SIB/BaseDisp addr modes, got {}",
+        sysv_c.addr_modes_fused
+    );
+
+    let (win64_c, _) = eng
+        .compile_arm64_to_x86_64(&image, 0x1000, 0x1000, X86HostAbi::Win64)
+        .expect("Win64 compile failed");
+    verify_x86_64_encoding(&win64_c.code).unwrap();
+
+    // Round-trip execution check (preserve cold X0..X9 and compute exact checksum).
+    let mut arr = [0u32; 8];
+    for i in 0..8 {
+        arr[i] = 0x1000_0000u32 + (i as u32) * 0x0101_0001u32;
+    }
+    let mut st = CpuState::new(0x1000, false);
+    for r in 0u8..10 {
+        st.set_arm64_reg(r, 0xCAFE_0000_0000_0000u64 | (r as u64) * 0x111);
+    }
+    st.set_arm64_reg(19, arr.as_mut_ptr() as u64);
+    st.set_arm64_reg(20, 4); // loads indices 4, 3, 2, 1
+    st.set_arm64_reg(21, 0);
+    st.set_arm64_reg(22, 0xA5A5_5A5A);
+
+    run_x86_64_sysv_roundtrip(&sysv_c.code, &mut st);
+
+    let mut exp_acc = 0xA5A5_5A5Au32;
+    let mut exp_arr = [0u32; 8];
+    for i in 0..8 {
+        exp_arr[i] = 0x1000_0000u32 + (i as u32) * 0x0101_0001u32;
+    }
+    for idx in (1usize..=4).rev() {
+        let v = exp_arr[idx];
+        exp_arr[4] = v;
+        exp_acc ^= v.rotate_right(11);
+    }
+    assert_eq!(st.arm64_reg(22) as u32, exp_acc);
+    assert_eq!(st.arm64_reg(20), 0);
+    assert_eq!(arr[4], exp_arr[4]);
+    for r in 0u8..10 {
+        assert_eq!(
+            st.arm64_reg(r),
+            0xCAFE_0000_0000_0000u64 | (r as u64) * 0x111,
+            "cold register X{r} corrupted across eviction"
+        );
+    }
+}
