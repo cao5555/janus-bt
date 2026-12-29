@@ -2404,3 +2404,51 @@ fn test_phase52_x86_64_cold_eviction_sib_addressing_and_lean_shifted_alu() {
         );
     }
 }
+
+#[test]
+fn test_phase53_x86_64_imm_alu_cmp_lea_and_commutative_dst_eq_rhs() {
+    use a2x_core::backend::x86_64::verify_x86_64_encoding;
+    use a2x_core::backend::X86HostAbi;
+
+    // Hot loop over X19, X20, X21 exercising:
+    //   ADD W20, W21, W20         (commutative dst == rhs)
+    //   ADD W22, W21, W19         (3-op 32-bit LEA)
+    //   ADD X23, X19, X21, LSL #2 (scaled 64-bit LEA)
+    //   SUBS X20, X20, #8         (immediate sub + flags)
+    //   CMP X20, #0x100           (immediate cmp)
+    //   REV W21, W21              (bswap without redundant store)
+    let words: Vec<u32> = vec![
+        0x0B14_02B4, // add w20, w21, w20
+        0x0B13_02B6, // add w22, w21, w19
+        0x8B15_0A77, // add x23, x19, x21, lsl #2
+        0xF100_2294, // subs x20, x20, #8
+        0xF104_029F, // cmp x20, #0x100
+        0x5AC0_0AB5, // rev w21, w21
+        0xD65F_03C0, // ret
+    ];
+    let image = arm64_words_to_bytes(&words);
+    let eng = ExecutionEngine::new(EngineConfig::default());
+
+    let (sysv_c, _) = eng
+        .compile_arm64_to_x86_64(&image, 0x1000, 0x1000, X86HostAbi::SysV)
+        .expect("SysV compile failed");
+    verify_x86_64_encoding(&sysv_c.code).unwrap();
+
+    let (win64_c, _) = eng
+        .compile_arm64_to_x86_64(&image, 0x1000, 0x1000, X86HostAbi::Win64)
+        .expect("Win64 compile failed");
+    verify_x86_64_encoding(&win64_c.code).unwrap();
+
+    let mut st = CpuState::new(0x1000, false);
+    st.set_arm64_reg(19, 0x1000_0000);
+    st.set_arm64_reg(20, 0x200);
+    st.set_arm64_reg(21, 0x1234_5678);
+    st.set_arm64_reg(22, 0);
+    st.set_arm64_reg(23, 0);
+    run_x86_64_sysv_roundtrip(&sysv_c.code, &mut st);
+
+    assert_eq!(st.arm64_reg(20), (0x1234_5678u32.wrapping_add(0x200) as u64).wrapping_sub(8));
+    assert_eq!(st.arm64_reg(22), 0x1234_5678u32.wrapping_add(0x1000_0000) as u64);
+    assert_eq!(st.arm64_reg(23), 0x1000_0000u64 + (0x1234_5678u64 << 2));
+    assert_eq!(st.arm64_reg(21), 0x1234_5678u32.swap_bytes() as u64);
+}
