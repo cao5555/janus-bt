@@ -317,6 +317,7 @@ fn unroll_counted_ne_loops(region: &mut IrRegion) -> usize {
                 | IrInst::Rotate3 { dst, .. }
                 | IrInst::CvtFpToInt { dst_gpr: dst, .. }
                 | IrInst::XmmToGpr { dst_gpr: dst, .. }
+                | IrInst::XmmMovMaskB { dst_gpr: dst, .. }
                     if dst == iv =>
                 {
                     ok = false;
@@ -541,7 +542,8 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::XmmPackUsWb { src, .. }
         | IrInst::XmmMulW { src, .. }
         | IrInst::XmmPshufw { src, .. }
-        | IrInst::XmmCvtIntToFpPacked { src, .. } => Some(xmm_safe(src)),
+        | IrInst::XmmCvtIntToFpPacked { src, .. }
+        | IrInst::XmmCvtI32ToF64 { src, .. } => Some(xmm_safe(src)),
         IrInst::XmmCmp { rhs, .. } => Some(xmm_safe(rhs)),
         IrInst::XmmInsertLaneMem { addr, .. } => Some(addr.base == Some(r) || addr.index == Some(r)),
         IrInst::XmmDupGpr { src, .. }
@@ -549,7 +551,10 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::CvtIntToFp { src_gpr: src, .. } => {
             if *src == r { None } else { Some(false) }
         }
-        IrInst::XmmToGpr { dst_gpr, .. } | IrInst::CvtFpToInt { dst_gpr, .. } | IrInst::ReadSysReg { dst: dst_gpr, .. } => {
+        IrInst::XmmToGpr { dst_gpr, .. }
+        | IrInst::XmmMovMaskB { dst_gpr, .. }
+        | IrInst::CvtFpToInt { dst_gpr, .. }
+        | IrInst::ReadSysReg { dst: dst_gpr, .. } => {
             if *dst_gpr == r { None } else { Some(false) }
         }
         IrInst::CvtFpToFp { .. }
@@ -629,7 +634,8 @@ fn shift_inst_mem_addrs(inst: &IrInst, ivs: &[(u8, u64)]) -> Option<IrInst> {
         | IrInst::XmmPackUsWb { src, .. }
         | IrInst::XmmMulW { src, .. }
         | IrInst::XmmPshufw { src, .. }
-        | IrInst::XmmCvtIntToFpPacked { src, .. } => shift_xmm(src),
+        | IrInst::XmmCvtIntToFpPacked { src, .. }
+        | IrInst::XmmCvtI32ToF64 { src, .. } => shift_xmm(src),
         IrInst::XmmCmp { rhs, .. } => shift_xmm(rhs),
         _ => true,
     };
@@ -1198,7 +1204,8 @@ fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
         | IrInst::XmmPackUsWb { src, .. }
         | IrInst::XmmMulW { src, .. }
         | IrInst::XmmPshufw { src, .. }
-        | IrInst::XmmCvtIntToFpPacked { src, .. } => (xmm_r(src), 0),
+        | IrInst::XmmCvtIntToFpPacked { src, .. }
+        | IrInst::XmmCvtI32ToF64 { src, .. } => (xmm_r(src), 0),
         IrInst::XmmStore { addr, .. } => {
             (addr.base.map_or(0, bit) | addr.index.map_or(0, bit), 0)
         }
@@ -1369,6 +1376,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                     | IrInst::CmpMem { .. }
                     | IrInst::Test { .. }
                     | IrInst::TestMem { .. }
+                    | IrInst::BitTest { .. }
                     | IrInst::XmmCmp { .. }
                     | IrInst::AtomicCmpXchg { .. }
                     | IrInst::AtomicXadd { .. }
@@ -1425,6 +1433,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 | IrInst::CmpMem { .. }
                 | IrInst::Test { .. }
                 | IrInst::TestMem { .. }
+                | IrInst::BitTest { .. }
                 | IrInst::XmmCmp { .. }
                 | IrInst::AtomicCmpXchg { .. }
                 | IrInst::AtomicXadd { .. }

@@ -1813,7 +1813,7 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         insts.push(IrInst::XmmMov {
             dst: rd,
             src: XmmSrc::Reg(rn),
-            elem: SimdElem::I64,
+            elem: SimdElem::F64,
         });
         return Ok(());
     }

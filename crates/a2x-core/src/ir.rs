@@ -529,6 +529,22 @@ pub enum IrInst {
         dst: u8,
         src: XmmSrc,
     },
+    /// Convert 2× packed signed i32 to 2× packed f64 (x86_64 `CVTDQ2PD`, ARM64 `SSHLL.2D` + `SCVTF.2D`).
+    XmmCvtI32ToF64 {
+        dst: u8,
+        src: XmmSrc,
+    },
+    /// Extract sign bit of each byte in XMM/V register to 16-bit mask in GPR (`PMOVMSKB`).
+    XmmMovMaskB {
+        dst_gpr: u8,
+        src_xmm: u8,
+    },
+    /// Bit test: sets CF to bit `(bit & (width_bits - 1))` of `src` (x86_64 `BT`).
+    BitTest {
+        src: Operand,
+        bit: Operand,
+        width: Width,
+    },
     XmmShiftImm {
         dst: u8,
         elem_size: Width,

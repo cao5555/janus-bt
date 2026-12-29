@@ -1012,6 +1012,27 @@ impl Arm64Backend {
                         em.emit_test_width(SCR3, r, width);
                         cf_inverted = false;
                     }
+                    IrInst::BitTest { src, bit, width } => {
+                        let is64 = width.is_64();
+                        let bits = if is64 { 64u32 } else { 32u32 };
+                        let s = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
+                        if let Operand::Imm(k) = bit {
+                            let m = (k as u32) & (bits - 1);
+                            em.emit(ubfm(is64, SCR0, s, m, m));
+                        } else {
+                            let b = em.load_operand(SCR1, bit, width, MemOrder::Tso, caps);
+                            em.emit(sf(is64) | 0x1AC0_2400 | (b << 16) | (s << 5) | SCR0); // LSRV
+                            em.emit(
+                                sf(is64)
+                                    | ((is64 as u32) << 22)
+                                    | 0x1200_0000
+                                    | (SCR0 << 5)
+                                    | SCR0,
+                            ); // AND SCR0, SCR0, #1
+                        }
+                        em.emit(sub_reg(is64, true, XZR, XZR, SCR0));
+                        cf_inverted = true;
+                    }
                     IrInst::Adc {
                         dst,
                         src,
@@ -1397,7 +1418,8 @@ impl Arm64Backend {
                             XmmSrc::Reg(s) => {
                                 let s = s as u32;
                                 match elem {
-                                    SimdElem::F64 | SimdElem::I64 => em.emit(ins_d0(d, s)),
+                                    SimdElem::F64 => em.emit(ins_d0(d, s)),
+                                    SimdElem::I64 => em.emit(0x1E60_4000 | (s << 5) | d), // FMOV Dd, Dn (zeroes hi64)
                                     SimdElem::F32 | SimdElem::I32 => em.emit(ins_s0(d, s)),
                                     SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => {
                                         em.emit(neon_orr_16b(d, s, s))
@@ -1482,7 +1504,8 @@ impl Arm64Backend {
                     } => {
                         let d = dst as u32;
                         let vscr = em.next_vscr();
-                        let rhs = em.load_xmm_src(vscr, src, elem);
+                        let load_elem = if packed { SimdElem::Bits128 } else { elem };
+                        let rhs = em.load_xmm_src(vscr, src, load_elem);
                         let is_f64 = matches!(elem, SimdElem::F64);
                         if packed {
                             let ins = match op {
@@ -1630,6 +1653,25 @@ impl Arm64Backend {
                         let vscr = em.next_vscr();
                         let s = em.load_xmm_src(vscr, src, SimdElem::Bits128);
                         em.emit(0x4E21_D800 | (s << 5) | (dst as u32)); // SCVTF Vd.4S, Vs.4S
+                    }
+                    IrInst::XmmCvtI32ToF64 { dst, src } => {
+                        let d = dst as u32;
+                        let vscr = em.next_vscr();
+                        let s = em.load_xmm_src(vscr, src, SimdElem::I64);
+                        em.emit(0x0F20_A400 | (s << 5) | d); // SSHLL Vd.2D, Vs.2S, #0
+                        em.emit(0x4E61_D800 | (d << 5) | d); // SCVTF Vd.2D, Vd.2D
+                    }
+                    IrInst::XmmMovMaskB { dst_gpr, src_xmm } => {
+                        let d = dst_gpr as u32;
+                        let s = src_xmm as u32;
+                        em.emit_mov_imm64(SCR0, 0x8040_2010_0804_0201u64);
+                        em.emit(0x4E08_0C00 | (SCR0 << 5) | 17); // DUP V17.2D, X16
+                        em.emit(0x4F09_0400 | (s << 5) | 16); // SSHR V16.16B, Vs.16B, #7
+                        em.emit(neon_and_16b(16, 16, 17));
+                        for _ in 0..3 {
+                            em.emit(0x4E20_BC00 | (16 << 16) | (16 << 5) | 16); // ADDP V16.16B
+                        }
+                        em.emit(0x0E02_3C00 | (16 << 5) | d); // UMOV Wd, V16.H[0]
                     }
                     IrInst::XmmShiftImm {
                         dst,
@@ -3289,6 +3331,7 @@ fn inst_written_gpr_mask(inst: &IrInst) -> u16 {
         | IrInst::Bswap { dst, .. }
         | IrInst::CvtFpToInt { dst_gpr: dst, .. }
         | IrInst::XmmToGpr { dst_gpr: dst, .. }
+        | IrInst::XmmMovMaskB { dst_gpr: dst, .. }
         | IrInst::BitScan { dst, .. }
         | IrInst::Rotate { dst, .. }
         | IrInst::Rotate3 { dst, .. }

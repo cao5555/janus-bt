@@ -628,7 +628,11 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             e.pipe = Pipe::Store;
         }
         IrInst::XmmFpBin {
-            op, dst, src, elem, ..
+            op,
+            dst,
+            src,
+            elem,
+            packed,
         } => {
             let op_lat = match op {
                 FpBinOp::Div => 10,
@@ -636,7 +640,8 @@ fn effects_of(inst: &IrInst) -> InstEffects {
                 FpBinOp::Add | FpBinOp::Sub => 3,
             };
             e.xmm_read |= xmm_bit(dst);
-            apply_xmm_src_read(&mut e, src, elem_bytes(elem), op_lat);
+            let bytes = if packed { 16 } else { elem_bytes(elem) };
+            apply_xmm_src_read(&mut e, src, bytes, op_lat);
             e.xmm_write |= xmm_bit(dst);
         }
         IrInst::XmmSqrt { dst, src, elem } => {
@@ -663,6 +668,21 @@ fn effects_of(inst: &IrInst) -> InstEffects {
         IrInst::XmmCvtIntToFpPacked { dst, src } => {
             apply_xmm_src_read(&mut e, src, 16, 3);
             e.xmm_write |= xmm_bit(dst);
+        }
+        IrInst::XmmCvtI32ToF64 { dst, src } => {
+            apply_xmm_src_read(&mut e, src, 8, 2);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::XmmMovMaskB { dst_gpr, src_xmm } => {
+            e.xmm_read |= xmm_bit(src_xmm);
+            e.gpr_write |= gpr_bit(dst_gpr);
+            e.latency = 3;
+        }
+        IrInst::BitTest { src, bit, width } => {
+            apply_op_read(&mut e, src, width);
+            apply_op_read(&mut e, bit, width);
+            e.flags_write = true;
         }
         IrInst::XmmShiftImm { dst, .. } => {
             e.xmm_read |= xmm_bit(dst);

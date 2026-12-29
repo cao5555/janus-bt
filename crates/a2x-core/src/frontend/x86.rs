@@ -10,7 +10,10 @@ use crate::ir::{
     AluBinOp, BasicBlock, CondCode, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, MemOrder,
     Operand, SegBase, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
 };
-use crate::state::{EXIT_HALT, EXIT_INT, EXIT_SYSCALL, EXIT_UNIMPL, REG_RAX, REG_RBP, REG_RSP};
+use crate::state::{
+    EXIT_HALT, EXIT_INT, EXIT_SYSCALL, EXIT_UNIMPL, REG_RAX, REG_RBP, REG_RBX, REG_RCX, REG_RDX,
+    REG_RSP,
+};
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -222,6 +225,29 @@ impl X86Frontend {
                     Mnemonic::Mov => lift_mov(inst, &mut insts)?,
                     Mnemonic::Movzx => {
                         let dst = reg_index(inst.op_register(0))?;
+                        if inst.op_kind(1) == OpKind::Register {
+                            if let Some(base) = high_byte_base_reg(inst.op_register(1)) {
+                                insts.push(IrInst::Alu3 {
+                                    op: AluBinOp::Shr,
+                                    dst,
+                                    lhs: base,
+                                    rhs: Operand::Imm(8),
+                                    width: Width::B32,
+                                    set_flags: false,
+                                });
+                                insts.push(IrInst::MovZx {
+                                    dst,
+                                    src: Operand::Reg(dst),
+                                    src_width: Width::B8,
+                                });
+                                va = next_va;
+                                if let Some(&next_bb) = va_to_id.get(&va) {
+                                    term = Terminator::Branch { target: next_bb };
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
                         let src_width = if inst.op_kind(1) == OpKind::Memory {
                             mem_width(inst)
                         } else {
@@ -237,6 +263,30 @@ impl X86Frontend {
                     Mnemonic::Movsx | Mnemonic::Movsxd => {
                         let dst = reg_index(inst.op_register(0))?;
                         let dst_width = reg_width(inst.op_register(0));
+                        if inst.op_kind(1) == OpKind::Register {
+                            if let Some(base) = high_byte_base_reg(inst.op_register(1)) {
+                                insts.push(IrInst::Alu3 {
+                                    op: AluBinOp::Shr,
+                                    dst,
+                                    lhs: base,
+                                    rhs: Operand::Imm(8),
+                                    width: Width::B32,
+                                    set_flags: false,
+                                });
+                                insts.push(IrInst::MovSx {
+                                    dst,
+                                    src: Operand::Reg(dst),
+                                    src_width: Width::B8,
+                                    dst_width,
+                                });
+                                va = next_va;
+                                if let Some(&next_bb) = va_to_id.get(&va) {
+                                    term = Terminator::Branch { target: next_bb };
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
                         let src_width = if inst.op_kind(1) == OpKind::Memory {
                             mem_width(inst)
                         } else {
@@ -634,6 +684,8 @@ impl X86Frontend {
                     Mnemonic::Movss => lift_xmm_mov(inst, SimdElem::F32, &mut insts)?,
                     Mnemonic::Movaps
                     | Mnemonic::Movups
+                    | Mnemonic::Movapd
+                    | Mnemonic::Movupd
                     | Mnemonic::Movdqa
                     | Mnemonic::Movdqu => lift_xmm_mov(inst, SimdElem::Bits128, &mut insts)?,
                     Mnemonic::Movq => {
@@ -842,7 +894,7 @@ impl X86Frontend {
                         elem_size: Width::B32,
                         high: false,
                     }),
-                    Mnemonic::Punpcklqdq => insts.push(IrInst::XmmUnpack {
+                    Mnemonic::Punpcklqdq | Mnemonic::Unpcklpd => insts.push(IrInst::XmmUnpack {
                         dst: xmm_index(inst.op_register(0))?,
                         src: extract_xmm_src(inst, 1)?,
                         elem_size: Width::B64,
@@ -866,12 +918,34 @@ impl X86Frontend {
                         elem_size: Width::B32,
                         high: true,
                     }),
-                    Mnemonic::Punpckhqdq => insts.push(IrInst::XmmUnpack {
+                    Mnemonic::Punpckhqdq | Mnemonic::Unpckhpd => insts.push(IrInst::XmmUnpack {
                         dst: xmm_index(inst.op_register(0))?,
                         src: extract_xmm_src(inst, 1)?,
                         elem_size: Width::B64,
                         high: true,
                     }),
+                    Mnemonic::Bt => {
+                        let width = if inst.op_kind(0) == OpKind::Register {
+                            reg_width(inst.op_register(0))
+                        } else {
+                            mem_width(inst)
+                        };
+                        let src = extract_operand_or_mem(inst, 0, width)?;
+                        let bit = extract_operand(inst, 1, width)?;
+                        insts.push(IrInst::BitTest { src, bit, width });
+                    }
+                    Mnemonic::Cvtdq2pd => {
+                        insts.push(IrInst::XmmCvtI32ToF64 {
+                            dst: xmm_index(inst.op_register(0))?,
+                            src: extract_xmm_src(inst, 1)?,
+                        });
+                    }
+                    Mnemonic::Pmovmskb => {
+                        insts.push(IrInst::XmmMovMaskB {
+                            dst_gpr: reg_index(inst.op_register(0))?,
+                            src_xmm: xmm_index(inst.op_register(1))?,
+                        });
+                    }
                     Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd => {
                         lift_xmm_bit(inst, SimdBitOp::Xor, &mut insts)?
                     }
@@ -1289,7 +1363,17 @@ fn setcc_to_cc(m: Mnemonic) -> Option<CondCode> {
     }
 }
 
-pub fn reg_index(r: Register) -> Result<u8, String> {
+pub fn high_byte_base_reg(r: Register) -> Option<u8> {
+    match r {
+        Register::AH => Some(REG_RAX),
+        Register::CH => Some(REG_RCX),
+        Register::DH => Some(REG_RDX),
+        Register::BH => Some(REG_RBX),
+        _ => None,
+    }
+}
+
+fn reg_index(r: Register) -> Result<u8, String> {
     use Register::*;
     let idx = match r {
         AL | AX | EAX | RAX => 0,

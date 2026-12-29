@@ -279,6 +279,10 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
                     tally_addr(lhs_mem, &mut gpr_uses, &mut gpr_score, w);
                     tally_op(rhs, &mut gpr_uses, &mut gpr_score, w);
                 }
+                IrInst::BitTest { src, bit, .. } => {
+                    tally_op(src, &mut gpr_uses, &mut gpr_score, w);
+                    tally_op(bit, &mut gpr_uses, &mut gpr_score, w);
+                }
                 IrInst::BitScan { dst, src, .. } => {
                     ug(dst, &mut gpr_uses, &mut gpr_score, w);
                     tally_op(src, &mut gpr_uses, &mut gpr_score, w);
@@ -340,9 +344,14 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
                     ug(dst, &mut xmm_uses, &mut xmm_score, w);
                     ug(src, &mut gpr_uses, &mut gpr_score, w);
                 }
-                IrInst::XmmCvtIntToFpPacked { dst, src } => {
+                IrInst::XmmCvtIntToFpPacked { dst, src }
+                | IrInst::XmmCvtI32ToF64 { dst, src } => {
                     ug(dst, &mut xmm_uses, &mut xmm_score, w);
                     tally_xsrc(src, &mut gpr_uses, &mut gpr_score, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmMovMaskB { dst_gpr, src_xmm } => {
+                    ug(dst_gpr, &mut gpr_uses, &mut gpr_score, w);
+                    ug(src_xmm, &mut xmm_uses, &mut xmm_score, w);
                 }
                 IrInst::XmmIntMla { dst, lhs, rhs, .. } => {
                     ug(dst, &mut xmm_uses, &mut xmm_score, w);
@@ -1690,6 +1699,18 @@ impl X64Emitter {
                 let r_hr = self.load_operand(RCX, rhs, width);
                 self.test_rr(width.is_64(), RAX, r_hr);
             }
+            IrInst::BitTest { src, bit, width } => {
+                let is64 = width.is_64();
+                let s_hr = self.load_operand(RAX, src, width);
+                if let Operand::Imm(imm) = bit {
+                    self.rex(is64, 4, s_hr, false);
+                    self.emit_bytes(&[0x0F, 0xBA, modrm(3, 4, s_hr), imm as u8]);
+                } else {
+                    let b_hr = self.load_operand(RCX, bit, width);
+                    self.rex(is64, b_hr, s_hr, false);
+                    self.emit_bytes(&[0x0F, 0xA3, modrm(3, b_hr, s_hr)]);
+                }
+            }
             IrInst::Bswap { dst, width } => {
                 let d_hr = self.load_guest_gpr(RAX, dst, width);
                 self.bswap_r(width.is_64(), d_hr);
@@ -1878,10 +1899,12 @@ impl X64Emitter {
                 match src {
                     XmmSrc::Reg(s) => {
                         let s_hx = self.load_xmm(XSCR1, s, elem);
-                        if d_hx != s_hx {
+                        if elem == SimdElem::I64 {
+                            self.sse_rr(Some(0xF3), 0x7E, d_hx, s_hx); // MOVQ d, s (zeroes hi64)
+                        } else if d_hx != s_hx {
                             match elem {
                                 SimdElem::F32 | SimdElem::I32 => self.movss_rr(d_hx, s_hx),
-                                SimdElem::F64 | SimdElem::I64 => self.movsd_rr(d_hx, s_hx),
+                                SimdElem::F64 => self.movsd_rr(d_hx, s_hx),
                                 _ => self.movups_rr(d_hx, s_hx),
                             }
                         }
@@ -2466,6 +2489,24 @@ impl X64Emitter {
                 }
                 if self.pinned_xmm(dst).is_none() {
                     self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::XmmCvtI32ToF64 { dst, src } => {
+                let s_hx = self.load_xmm_src(XSCR1, src, SimdElem::I64);
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                self.sse_rr(Some(0xF3), 0xE6, d_hx, s_hx); // CVTDQ2PD
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::XmmMovMaskB { dst_gpr, src_xmm } => {
+                let s_hx = self.load_xmm(XSCR0, src_xmm, SimdElem::Bits128);
+                let d_hr = self.pinned_gpr(dst_gpr).unwrap_or(RAX);
+                self.emit_u8(0x66);
+                self.rex(false, d_hr, s_hx, false);
+                self.emit_bytes(&[0x0F, 0xD7, modrm(3, d_hr, s_hx)]); // PMOVMSKB
+                if self.pinned_gpr(dst_gpr).is_none() {
+                    self.store_guest_gpr(dst_gpr, d_hr, Width::B64);
                 }
             }
             IrInst::XmmIntMla {

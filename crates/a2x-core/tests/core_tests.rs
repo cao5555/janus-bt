@@ -2452,3 +2452,99 @@ fn test_phase53_x86_64_imm_alu_cmp_lea_and_commutative_dst_eq_rhs() {
     assert_eq!(st.arm64_reg(23), 0x1000_0000u64 + (0x1234_5678u64 << 2));
     assert_eq!(st.arm64_reg(21), 0x1234_5678u32.swap_bytes() as u64);
 }
+
+#[test]
+fn test_phase54_bt_cvtdq2pd_pmovmskb_and_unpckpd() {
+    let code: Vec<u8> = vec![
+        // mov eax, 0x0000_0000
+        0xB8, 0x00, 0x00, 0x00, 0x00,
+        // btl ecx, edi   (test bit ecx of edi)
+        0x0F, 0xA3, 0xCF,
+        // jae +3 (skip add eax, 1)
+        0x73, 0x03,
+        // add eax, 1
+        0x83, 0xC0, 0x01,
+        // bt rsi, 40     (test bit 40 of rsi)
+        0x48, 0x0F, 0xBA, 0xE6, 0x28,
+        // jae +3 (skip add eax, 2)
+        0x73, 0x03,
+        // add eax, 2
+        0x83, 0xC0, 0x02,
+        // cvtdq2pd xmm1, xmm0
+        0xF3, 0x0F, 0xE6, 0xC8,
+        // movapd xmm2, xmm1
+        0x66, 0x0F, 0x28, 0xD1,
+        // unpcklpd xmm2, xmm3
+        0x66, 0x0F, 0x14, 0xD3,
+        // unpckhpd xmm1, xmm3
+        0x66, 0x0F, 0x15, 0xCB,
+        // pmovmskb edx, xmm4
+        0x66, 0x0F, 0xD7, 0xD4,
+        // ret
+        0xC3,
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0x50000, 0x50000, GuestArch::X86_64).unwrap();
+
+    let mut st = CpuState::new(0x50000, false);
+    st.regs[REG_RDI as usize] = 0b1010_0000;
+    st.regs[REG_RCX as usize] = 5; // bit 5 = 1
+    st.regs[REG_RSI as usize] = 1u64 << 40; // bit 40 = 1
+    st.xmm[0] = [((-3i32 as u32) as u64) | (7u64 << 32), 0];
+    st.xmm[3] = [100.5f64.to_bits(), 200.25f64.to_bits()];
+    // bytes with sign bit set: 0, 2, 7, 8, 15 -> mask = (1<<0)|(1<<2)|(1<<7)|(1<<8)|(1<<15)
+    let mut bytes = [0u8; 16];
+    for &idx in &[0usize, 2, 7, 8, 15] {
+        bytes[idx] = 0x80;
+    }
+    st.xmm[4] = [
+        u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+        u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+    ];
+    reg.execute_once(&mut st);
+
+    assert_eq!(st.regs[REG_RAX as usize], 3);
+    assert_eq!(st.xmm[2], [(-3.0f64).to_bits(), 100.5f64.to_bits()]);
+    assert_eq!(st.xmm[1], [(7.0f64).to_bits(), 200.25f64.to_bits()]);
+    assert_eq!(st.regs[REG_RDX as usize], (1 | 4 | 128 | 256 | 32768) as u64);
+
+    // Also test bit=0 cases.
+    let mut st2 = CpuState::new(0x50000, false);
+    st2.regs[REG_RDI as usize] = 0b1010_0000;
+    st2.regs[REG_RCX as usize] = 4; // bit 4 = 0
+    st2.regs[REG_RSI as usize] = 0; // bit 40 = 0
+    reg.execute_once(&mut st2);
+    assert_eq!(st2.regs[REG_RAX as usize], 0);
+
+    // High-byte register movzbl bh, esi & movsbl ah, eax
+    let hb_code: Vec<u8> = vec![
+        0x0F, 0xB6, 0xF7, // movzbl bh, esi
+        0x0F, 0xBE, 0xC4, // movsbl ah, eax
+        0xC3,             // ret
+    ];
+    let hb_reg = eng.compile_region(&hb_code, 0x50100, 0x50100, GuestArch::X86_64).unwrap();
+    let mut st_hb = CpuState::new(0x50100, false);
+    st_hb.regs[REG_RBX as usize] = 0x1234_AB00;
+    st_hb.regs[REG_RAX as usize] = 0x0000_F600; // ah = 0xF6 = -10
+    hb_reg.execute_once(&mut st_hb);
+    assert_eq!(st_hb.regs[REG_RSI as usize], 0xAB);
+    assert_eq!(st_hb.regs[REG_RAX as usize], (-10i32 as u32) as u64);
+
+    // movq xmm1, xmm0 MUST zero upper 64 bits of xmm1 (unlike movsd xmm1, xmm0).
+    // Also verify packed f64 memory operand `mulpd xmm2, [rdi]` loads all 16 bytes (both lanes).
+    let movq_code: Vec<u8> = vec![
+        0xF3, 0x0F, 0x7E, 0xC8, // movq xmm1, xmm0
+        0x66, 0x0F, 0x59, 0x17, // mulpd xmm2, [rdi]
+        0xC3,                   // ret
+    ];
+    let movq_reg = eng.compile_region(&movq_code, 0x50200, 0x50200, GuestArch::X86_64).unwrap();
+    let factors: [f64; 2] = [3.0, -4.0];
+    let mut st_mq = CpuState::new(0x50200, false);
+    st_mq.regs[REG_RDI as usize] = factors.as_ptr() as u64;
+    st_mq.xmm[0] = [0x1122_3344_5566_7788, 0xDEAD_BEEF_CAFE_BABE];
+    st_mq.xmm[1] = [0x9999_9999_9999_9999, 0xFFFF_FFFF_FFFF_FFFF];
+    st_mq.xmm[2] = [2.5f64.to_bits(), 5.25f64.to_bits()];
+    movq_reg.execute_once(&mut st_mq);
+    assert_eq!(st_mq.xmm[1], [0x1122_3344_5566_7788, 0]);
+    assert_eq!(st_mq.xmm[2], [7.5f64.to_bits(), (-21.0f64).to_bits()]);
+}

@@ -320,6 +320,238 @@ pub fn thunk_arm64_putchar(st: &mut CpuState) {
     st.set_arm64_reg(0, ch as u64);
 }
 
+pub fn thunk_arm64_strchr(st: &mut CpuState) {
+    let s = st.arm64_reg(0) as *const u8;
+    let needle = (st.arm64_reg(1) & 0xFF) as u8;
+    let mut found = 0u64;
+    if !s.is_null() {
+        let mut i = 0usize;
+        unsafe {
+            loop {
+                let b = *s.add(i);
+                if b == needle {
+                    found = s.add(i) as u64;
+                    break;
+                }
+                if b == 0 {
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    st.set_arm64_reg(0, found);
+}
+
+pub fn thunk_arm64_strrchr(st: &mut CpuState) {
+    let s = st.arm64_reg(0) as *const u8;
+    let needle = (st.arm64_reg(1) & 0xFF) as u8;
+    let mut found = 0u64;
+    if !s.is_null() {
+        let mut i = 0usize;
+        unsafe {
+            loop {
+                let b = *s.add(i);
+                if b == needle {
+                    found = s.add(i) as u64;
+                }
+                if b == 0 {
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    st.set_arm64_reg(0, found);
+}
+
+pub fn thunk_arm64_strstr(st: &mut CpuState) {
+    let hay = st.arm64_reg(0) as *const u8;
+    let needle = st.arm64_reg(1) as *const u8;
+    let mut found = 0u64;
+    if !hay.is_null() && !needle.is_null() {
+        unsafe {
+            let mut nlen = 0usize;
+            while *needle.add(nlen) != 0 {
+                nlen += 1;
+            }
+            if nlen == 0 {
+                found = hay as u64;
+            } else {
+                let mut hlen = 0usize;
+                while *hay.add(hlen) != 0 {
+                    hlen += 1;
+                }
+                if nlen <= hlen {
+                    let hs = std::slice::from_raw_parts(hay, hlen);
+                    let ns = std::slice::from_raw_parts(needle, nlen);
+                    if let Some(pos) = hs.windows(nlen).position(|w| w == ns) {
+                        found = hay.add(pos) as u64;
+                    }
+                }
+            }
+        }
+    }
+    st.set_arm64_reg(0, found);
+}
+
+pub fn thunk_arm64_strcat(st: &mut CpuState) {
+    let dst = st.arm64_reg(0) as *mut u8;
+    let src = st.arm64_reg(1) as *const u8;
+    if !dst.is_null() && !src.is_null() {
+        unsafe {
+            let mut dlen = 0usize;
+            while *dst.add(dlen) != 0 {
+                dlen += 1;
+            }
+            let mut i = 0usize;
+            loop {
+                let b = *src.add(i);
+                *dst.add(dlen + i) = b;
+                if b == 0 {
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    st.set_arm64_reg(0, dst as u64);
+}
+
+pub fn thunk_arm64_strncat(st: &mut CpuState) {
+    let dst = st.arm64_reg(0) as *mut u8;
+    let src = st.arm64_reg(1) as *const u8;
+    let n = st.arm64_reg(2) as usize;
+    if !dst.is_null() && !src.is_null() && n > 0 {
+        unsafe {
+            let mut dlen = 0usize;
+            while *dst.add(dlen) != 0 {
+                dlen += 1;
+            }
+            let mut i = 0usize;
+            while i < n {
+                let b = *src.add(i);
+                if b == 0 {
+                    break;
+                }
+                *dst.add(dlen + i) = b;
+                i += 1;
+            }
+            *dst.add(dlen + i) = 0;
+        }
+    }
+    st.set_arm64_reg(0, dst as u64);
+}
+
+pub fn thunk_arm64_strdup(st: &mut CpuState) {
+    let s = st.arm64_reg(0) as *const u8;
+    if s.is_null() {
+        st.set_arm64_reg(0, 0);
+        return;
+    }
+    unsafe {
+        let mut n = 0usize;
+        while *s.add(n) != 0 {
+            n += 1;
+        }
+        let dst = malloc(n + 1) as *mut u8;
+        if !dst.is_null() {
+            ptr::copy_nonoverlapping(s, dst, n + 1);
+        }
+        st.set_arm64_reg(0, dst as u64);
+    }
+}
+
+pub fn thunk_arm64_strndup(st: &mut CpuState) {
+    let s = st.arm64_reg(0) as *const u8;
+    let maxlen = st.arm64_reg(1) as usize;
+    if s.is_null() {
+        st.set_arm64_reg(0, 0);
+        return;
+    }
+    unsafe {
+        let mut n = 0usize;
+        while n < maxlen && *s.add(n) != 0 {
+            n += 1;
+        }
+        let dst = malloc(n + 1) as *mut u8;
+        if !dst.is_null() {
+            if n > 0 {
+                ptr::copy_nonoverlapping(s, dst, n);
+            }
+            *dst.add(n) = 0;
+        }
+        st.set_arm64_reg(0, dst as u64);
+    }
+}
+
+pub fn thunk_arm64_write(st: &mut CpuState) {
+    let fd = st.arm64_reg(0) as i32;
+    let p = st.arm64_reg(1) as *const u8;
+    let len = st.arm64_reg(2) as usize;
+    if p.is_null() || len == 0 {
+        st.set_arm64_reg(0, 0);
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(p, len) };
+    let res = match fd {
+        1 => std::io::stdout().write(bytes).map(|n| n as i64).unwrap_or(-1),
+        2 => std::io::stderr().write(bytes).map(|n| n as i64).unwrap_or(-1),
+        _ => -1,
+    };
+    st.set_arm64_reg(0, res as u64);
+}
+
+pub fn thunk_arm64_fputc(st: &mut CpuState) {
+    let ch = (st.arm64_reg(0) & 0xFF) as u8;
+    let stream = st.arm64_reg(1);
+    if stream == DARWIN_FAKE_STDERR {
+        let _ = std::io::stderr().write_all(&[ch]);
+    } else {
+        let _ = std::io::stdout().write_all(&[ch]);
+    }
+    st.set_arm64_reg(0, ch as u64);
+}
+
+pub fn thunk_arm64_fputs(st: &mut CpuState) {
+    let s = st.arm64_reg(0) as *const u8;
+    let stream = st.arm64_reg(1);
+    if !s.is_null() {
+        let mut n = 0usize;
+        unsafe {
+            while *s.add(n) != 0 {
+                n += 1;
+            }
+            let bytes = std::slice::from_raw_parts(s, n);
+            if stream == DARWIN_FAKE_STDERR {
+                let _ = std::io::stderr().write_all(bytes);
+            } else {
+                let _ = std::io::stdout().write_all(bytes);
+            }
+        }
+    }
+    st.set_arm64_reg(0, 0);
+}
+
+pub fn thunk_arm64_fflush(st: &mut CpuState) {
+    let stream = st.arm64_reg(0);
+    if stream == DARWIN_FAKE_STDERR {
+        let _ = std::io::stderr().flush();
+    } else if stream == DARWIN_FAKE_STDOUT {
+        let _ = std::io::stdout().flush();
+    } else {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+    }
+    st.set_arm64_reg(0, 0);
+}
+
+pub fn thunk_arm64_exit(st: &mut CpuState) {
+    // Keep guest exit code in X0 and terminate cleanly.
+    st.exit_reason = EXIT_HALT;
+    st.rip = SENTINEL_RETURN_VA;
+}
+
 pub fn thunk_arm64_abort(st: &mut CpuState) {
     st.exit_reason = EXIT_HALT;
     st.rip = SENTINEL_RETURN_VA;
@@ -345,6 +577,15 @@ const DARWIN_ARM64_THUNKS: &[(&str, NativeThunkFn)] = &[
     ("strncmp", thunk_arm64_strncmp),
     ("strcpy", thunk_arm64_strcpy),
     ("strncpy", thunk_arm64_strncpy),
+    ("strchr", thunk_arm64_strchr),
+    ("strrchr", thunk_arm64_strrchr),
+    ("strstr", thunk_arm64_strstr),
+    ("strcat", thunk_arm64_strcat),
+    ("__strcat_chk", thunk_arm64_strcat),
+    ("strncat", thunk_arm64_strncat),
+    ("__strncat_chk", thunk_arm64_strncat),
+    ("strdup", thunk_arm64_strdup),
+    ("strndup", thunk_arm64_strndup),
     ("malloc", thunk_arm64_malloc),
     ("calloc", thunk_arm64_calloc),
     ("realloc", thunk_arm64_realloc),
@@ -352,9 +593,16 @@ const DARWIN_ARM64_THUNKS: &[(&str, NativeThunkFn)] = &[
     ("clock_gettime", thunk_arm64_clock_gettime),
     ("mach_absolute_time", thunk_arm64_mach_absolute_time),
     ("gettimeofday", thunk_arm64_gettimeofday),
+    ("write", thunk_arm64_write),
     ("fwrite", thunk_arm64_fwrite),
+    ("fputc", thunk_arm64_fputc),
+    ("putc", thunk_arm64_fputc),
+    ("fputs", thunk_arm64_fputs),
+    ("fflush", thunk_arm64_fflush),
     ("puts", thunk_arm64_puts),
     ("putchar", thunk_arm64_putchar),
+    ("exit", thunk_arm64_exit),
+    ("_exit", thunk_arm64_exit),
     ("abort", thunk_arm64_abort),
     ("__stack_chk_fail", thunk_arm64_abort),
 ];
@@ -535,7 +783,87 @@ mod tests {
         assert!(lookup_darwin_arm64_thunk("bzero").is_some());
         assert!(lookup_darwin_arm64_thunk("___stack_chk_fail").is_some());
         assert!(lookup_darwin_arm64_thunk("_fwrite").is_some());
+        assert!(lookup_darwin_arm64_thunk("_strchr").is_some());
+        assert!(lookup_darwin_arm64_thunk("_strdup").is_some());
+        assert!(lookup_darwin_arm64_thunk("_fflush").is_some());
+        assert!(lookup_darwin_arm64_thunk("_exit").is_some());
         assert!(lookup_darwin_arm64_thunk("_definitely_missing").is_none());
-        assert!(darwin_arm64_thunk_count() >= 25);
+        assert!(darwin_arm64_thunk_count() >= 44);
+    }
+
+    #[test]
+    fn test_darwin_extended_string_and_stdio_thunks() {
+        let mut st = CpuState::default();
+        let hay = b"abracadabra\0";
+
+        // strchr / strrchr
+        st.set_arm64_reg(0, hay.as_ptr() as u64);
+        st.set_arm64_reg(1, b'r' as u64);
+        thunk_arm64_strchr(&mut st);
+        assert_eq!(st.arm64_reg(0), unsafe { hay.as_ptr().add(2) } as u64);
+
+        st.set_arm64_reg(0, hay.as_ptr() as u64);
+        st.set_arm64_reg(1, b'r' as u64);
+        thunk_arm64_strrchr(&mut st);
+        assert_eq!(st.arm64_reg(0), unsafe { hay.as_ptr().add(9) } as u64);
+
+        st.set_arm64_reg(0, hay.as_ptr() as u64);
+        st.set_arm64_reg(1, 0);
+        thunk_arm64_strrchr(&mut st);
+        assert_eq!(st.arm64_reg(0), unsafe { hay.as_ptr().add(11) } as u64);
+
+        // strstr
+        st.set_arm64_reg(0, hay.as_ptr() as u64);
+        st.set_arm64_reg(1, b"cada\0".as_ptr() as u64);
+        thunk_arm64_strstr(&mut st);
+        assert_eq!(st.arm64_reg(0), unsafe { hay.as_ptr().add(4) } as u64);
+
+        st.set_arm64_reg(0, hay.as_ptr() as u64);
+        st.set_arm64_reg(1, b"xyz\0".as_ptr() as u64);
+        thunk_arm64_strstr(&mut st);
+        assert_eq!(st.arm64_reg(0), 0);
+
+        // strcat / strncat
+        let mut cbuf = [0u8; 32];
+        cbuf[..3].copy_from_slice(b"hi\0");
+        st.set_arm64_reg(0, cbuf.as_mut_ptr() as u64);
+        st.set_arm64_reg(1, b" there\0".as_ptr() as u64);
+        thunk_arm64_strcat(&mut st);
+        assert_eq!(&cbuf[..9], b"hi there\0");
+
+        st.set_arm64_reg(0, cbuf.as_mut_ptr() as u64);
+        st.set_arm64_reg(1, b"!abcdef\0".as_ptr() as u64);
+        st.set_arm64_reg(2, 2);
+        thunk_arm64_strncat(&mut st);
+        assert_eq!(&cbuf[..11], b"hi there!a\0");
+
+        // strdup / strndup
+        st.set_arm64_reg(0, b"a2x-rocks\0".as_ptr() as u64);
+        thunk_arm64_strdup(&mut st);
+        let p1 = st.arm64_reg(0) as *const u8;
+        assert!(!p1.is_null());
+        assert_eq!(unsafe { std::slice::from_raw_parts(p1, 10) }, b"a2x-rocks\0");
+        st.set_arm64_reg(0, p1 as u64);
+        thunk_arm64_free(&mut st);
+
+        st.set_arm64_reg(0, b"a2x-rocks\0".as_ptr() as u64);
+        st.set_arm64_reg(1, 3);
+        thunk_arm64_strndup(&mut st);
+        let p2 = st.arm64_reg(0) as *const u8;
+        assert!(!p2.is_null());
+        assert_eq!(unsafe { std::slice::from_raw_parts(p2, 4) }, b"a2x\0");
+        st.set_arm64_reg(0, p2 as u64);
+        thunk_arm64_free(&mut st);
+
+        // fflush & exit
+        st.set_arm64_reg(0, DARWIN_FAKE_STDOUT);
+        thunk_arm64_fflush(&mut st);
+        assert_eq!(st.arm64_reg(0), 0);
+
+        st.set_arm64_reg(0, 7);
+        thunk_arm64_exit(&mut st);
+        assert_eq!(st.arm64_reg(0), 7);
+        assert_eq!(st.exit_reason, EXIT_HALT);
+        assert_eq!(st.rip, SENTINEL_RETURN_VA);
     }
 }
