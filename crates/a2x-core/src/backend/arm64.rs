@@ -79,6 +79,7 @@ impl Arm64Backend {
             patch_sites: Vec::new(),
             hoisted_consts: Vec::new(),
             ea_cache: None,
+            neg_base_cache: None,
             tso_plain_loads: 0,
             ordered_loads: 0,
             addr_modes_fused: 0,
@@ -147,6 +148,7 @@ impl Arm64Backend {
             bb_offsets[idx] = em.words.len();
             em.hoisted_consts.clear();
             em.ea_cache = None;
+            em.neg_base_cache = None;
 
             // Stambha-style LICM: hoist up to 4 loop-invariant immediates into X23..X26 for self-loops.
             let is_self_loop = matches!(
@@ -224,6 +226,11 @@ impl Arm64Backend {
                             em.ea_cache = None;
                         }
                     }
+                    if let Some((b, _)) = em.neg_base_cache {
+                        if (pending_inval_mask & (1u16 << b)) != 0 {
+                            em.neg_base_cache = None;
+                        }
+                    }
                 }
                 pending_inval_mask = inst_written_gpr_mask(inst);
                 match *inst {
@@ -240,11 +247,7 @@ impl Arm64Backend {
                         match src {
                             Operand::Reg(s) => {
                                 if width == Width::B8 || width == Width::B16 {
-                                    let mask = if width == Width::B8 { 0xFFu64 } else { 0xFFFFu64 };
-                                    em.emit_mov_imm64(SCR0, mask);
-                                    em.emit(bic_reg(true, d, d, SCR0));
-                                    em.emit(and_reg(true, SCR1, s as u32, SCR0));
-                                    em.emit(orr_reg(true, d, d, SCR1));
+                                    em.emit(bfi(true, d, s as u32, width.bytes() * 8));
                                 } else {
                                     em.emit(mov_reg(is64, d, s as u32));
                                 }
@@ -255,11 +258,8 @@ impl Arm64Backend {
                                 } else if width == Width::B32 {
                                     em.emit_mov_imm32(d, imm as u32);
                                 } else {
-                                    let mask = if width == Width::B8 { 0xFFu64 } else { 0xFFFFu64 };
-                                    em.emit_mov_imm64(SCR0, mask);
-                                    em.emit(bic_reg(true, d, d, SCR0));
-                                    em.emit_mov_imm32(SCR1, (imm & mask) as u32);
-                                    em.emit(orr_reg(true, d, d, SCR1));
+                                    em.emit_mov_imm32(SCR0, imm as u32);
+                                    em.emit(bfi(true, d, SCR0, width.bytes() * 8));
                                 }
                             }
                             Operand::Mem(addr) => {
@@ -492,9 +492,7 @@ impl Arm64Backend {
                     IrInst::SetCc { cc, dst } => {
                         let d = dst as u32;
                         em.emit(cset(false, SCR0, cc_to_arm64(cc)));
-                        em.emit_mov_imm64(SCR1, 0xFF);
-                        em.emit(bic_reg(true, d, d, SCR1));
-                        em.emit(orr_reg(true, d, d, SCR0));
+                        em.emit(bfi(true, d, SCR0, 8));
                     }
                     IrInst::Div { src, width, signed } => {
                         let is64 = width.is_64();
@@ -777,6 +775,104 @@ impl Arm64Backend {
                             FixupKind::Cbz(cnt_r),
                             done_off as isize - wi_cbz_done as isize,
                         );
+                    }
+                    IrInst::StridedStoreLoop {
+                        base,
+                        idx,
+                        stride,
+                        val,
+                        bound,
+                        width,
+                        inclusive,
+                    } => {
+                        let base_r = base as u32;
+                        let idx_r = idx as u32;
+                        let stride_r = stride as u32;
+                        let val_r = em.load_operand(23, val, width, MemOrder::Tso, caps);
+                        let bound_r = em.load_operand(24, bound, Width::B64, MemOrder::Tso, caps);
+
+                        let loop_cc = if inclusive { 9 /* LS */ } else { 3 /* LO */ };
+                        let exit_cc = if inclusive { 8 /* HI */ } else { 2 /* HS */ };
+
+                        // Guard stride == 0 or stride >= 2^32 (prevents infinite loop / 3*stride overflow).
+                        let wi_cbz = em.words.len();
+                        em.emit(0xB400_0000); // cbz stride, tail
+                        em.emit(ubfm(true, SCR0, stride_r, 32, 63));
+                        let wi_huge = em.words.len();
+                        em.emit(0xB500_0000); // cbnz SCR0, tail
+
+                        // Precompute 2*stride (X25), 3*stride (X26), 4*stride (SCR3).
+                        em.emit(ubfm(true, 25, stride_r, 63, 62));
+                        em.emit(add_reg(true, false, 26, 25, stride_r));
+                        em.emit(ubfm(true, SCR3, stride_r, 62, 61));
+
+                        // limit = bound - 3*stride; skip fast loop if underflow / empty.
+                        em.emit(sub_reg(true, true, SCR0, bound_r, 26));
+                        let wi_underflow = em.words.len();
+                        em.emit(0x5400_0000); // b.ls (excl) / b.lo (incl) tail
+                        em.emit(add_reg(true, false, SCR1, base_r, idx_r));
+                        em.emit(add_reg(true, false, SCR2, base_r, SCR0));
+                        em.emit(sub_reg(true, true, XZR, SCR1, SCR2));
+                        let wi_skip_fast = em.words.len();
+                        em.emit(0x5400_0000); // b.hs (excl) / b.hi (incl) tail
+
+                        // 7-instruction 4x-unrolled strided store fast loop.
+                        let fast_off = em.words.len();
+                        em.emit(str_uimm0(width, val_r, SCR1));
+                        em.emit(str_reg_idx(width, val_r, SCR1, stride_r, false));
+                        em.emit(str_reg_idx(width, val_r, SCR1, 25, false));
+                        em.emit(str_reg_idx(width, val_r, SCR1, 26, false));
+                        em.emit(add_reg(true, false, SCR1, SCR1, SCR3));
+                        em.emit(sub_reg(true, true, XZR, SCR1, SCR2));
+                        let wi_fast_back = em.words.len();
+                        em.emit(encode_branch(
+                            FixupKind::BCond(loop_cc),
+                            fast_off as isize - wi_fast_back as isize,
+                        ));
+                        // Sync architectural idx.
+                        em.emit(sub_reg(true, false, idx_r, SCR1, base_r));
+
+                        // Exact 1x scalar tail (0..3 remaining stores + exact final cmp flags).
+                        let tail_off = em.words.len();
+                        em.emit(sub_reg(true, true, XZR, idx_r, bound_r));
+                        let wi_skip_tail = em.words.len();
+                        em.emit(0x5400_0000); // b.hs (excl) / b.hi (incl) done
+                        let tail_loop_off = em.words.len();
+                        em.emit(str_reg_idx(width, val_r, base_r, idx_r, false));
+                        em.emit(add_reg(true, false, idx_r, idx_r, stride_r));
+                        em.emit(sub_reg(true, true, XZR, idx_r, bound_r));
+                        let wi_tail_back = em.words.len();
+                        em.emit(encode_branch(
+                            FixupKind::BCond(loop_cc),
+                            tail_loop_off as isize - wi_tail_back as isize,
+                        ));
+                        let done_off = em.words.len();
+
+                        em.words[wi_cbz] = encode_branch(
+                            FixupKind::Cbz(stride_r),
+                            tail_off as isize - wi_cbz as isize,
+                        );
+                        em.words[wi_huge] = encode_branch(
+                            FixupKind::CbzCond {
+                                rn: SCR0,
+                                is_nz: true,
+                                is64: true,
+                            },
+                            tail_off as isize - wi_huge as isize,
+                        );
+                        em.words[wi_underflow] = encode_branch(
+                            FixupKind::BCond(if inclusive { 3 /* LO */ } else { 9 /* LS */ }),
+                            tail_off as isize - wi_underflow as isize,
+                        );
+                        em.words[wi_skip_fast] = encode_branch(
+                            FixupKind::BCond(exit_cc),
+                            tail_off as isize - wi_skip_fast as isize,
+                        );
+                        em.words[wi_skip_tail] = encode_branch(
+                            FixupKind::BCond(exit_cc),
+                            done_off as isize - wi_skip_tail as isize,
+                        );
+                        cf_inverted = true;
                     }
                     IrInst::Push { src, width } => {
                         let rsp = REG_RSP as u32;
@@ -1635,6 +1731,7 @@ struct Emitter {
     patch_sites: Vec<DirectPatchSite>,
     hoisted_consts: Vec<(u64, u32)>,
     ea_cache: Option<(u8, u8, u8)>,
+    neg_base_cache: Option<(u8, i32)>,
     tso_plain_loads: usize,
     ordered_loads: usize,
     addr_modes_fused: usize,
@@ -1779,6 +1876,22 @@ impl Emitter {
                     self.emit(ldur(width, dst, base as u32, addr.disp));
                     return;
                 }
+                if addr.disp < -256 && addr.disp >= -4095 {
+                    self.tso_plain_loads += 1;
+                    self.addr_modes_fused += 1;
+                    if let Some((b, base_disp)) = self.neg_base_cache {
+                        let delta = addr.disp - base_disp;
+                        if b == base && delta >= 0 && delta % bytes == 0 && (delta / bytes) <= 4095 {
+                            self.ea_cse_hits += 1;
+                            self.emit(ldr_uimm(width, dst, 28, delta as u32));
+                            return;
+                        }
+                    }
+                    self.emit(sub_imm12(true, false, 28, base as u32, (-addr.disp) as u32));
+                    self.neg_base_cache = Some((base, addr.disp));
+                    self.emit(ldr_uimm(width, dst, 28, 0));
+                    return;
+                }
             }
             if let (Some(base), Some(idx), 0) = (addr.base, addr.index, addr.disp) {
                 if addr.scale == 1 || addr.scale as u32 == width.bytes() {
@@ -1843,6 +1956,21 @@ impl Emitter {
                 if (-256..=255).contains(&addr.disp) {
                     self.addr_modes_fused += 1;
                     self.emit(stur(width, val_reg, base as u32, addr.disp));
+                    return;
+                }
+                if addr.disp < -256 && addr.disp >= -4095 {
+                    self.addr_modes_fused += 1;
+                    if let Some((b, base_disp)) = self.neg_base_cache {
+                        let delta = addr.disp - base_disp;
+                        if b == base && delta >= 0 && delta % bytes == 0 && (delta / bytes) <= 4095 {
+                            self.ea_cse_hits += 1;
+                            self.emit(str_uimm(width, val_reg, 28, delta as u32));
+                            return;
+                        }
+                    }
+                    self.emit(sub_imm12(true, false, 28, base as u32, (-addr.disp) as u32));
+                    self.neg_base_cache = Some((base, addr.disp));
+                    self.emit(str_uimm(width, val_reg, 28, 0));
                     return;
                 }
             }
@@ -1993,6 +2121,22 @@ impl Emitter {
                     self.emit(ldur_fp(elem, vt, base as u32, addr.disp));
                     return;
                 }
+                if addr.disp < -256 && addr.disp >= -4095 {
+                    self.addr_modes_fused += 1;
+                    if let Some((b, base_disp)) = self.neg_base_cache {
+                        let delta = addr.disp - base_disp;
+                        if b == base && delta >= 0 && delta % bytes == 0 && (delta / bytes) <= 4095 {
+                            let scaled = (delta / bytes) as u32;
+                            self.ea_cse_hits += 1;
+                            self.emit(op_uimm | (scaled << 10) | (28 << 5) | vt);
+                            return;
+                        }
+                    }
+                    self.emit(sub_imm12(true, false, 28, base as u32, (-addr.disp) as u32));
+                    self.neg_base_cache = Some((base, addr.disp));
+                    self.emit(op_uimm | (28 << 5) | vt);
+                    return;
+                }
             }
             if let (Some(base), Some(idx), 0) = (addr.base, addr.index, addr.disp) {
                 if addr.scale == 1 || addr.scale as i32 == bytes {
@@ -2067,6 +2211,22 @@ impl Emitter {
                 if (-256..=255).contains(&addr.disp) {
                     self.addr_modes_fused += 1;
                     self.emit(stur_fp(elem, vt, base as u32, addr.disp));
+                    return;
+                }
+                if addr.disp < -256 && addr.disp >= -4095 {
+                    self.addr_modes_fused += 1;
+                    if let Some((b, base_disp)) = self.neg_base_cache {
+                        let delta = addr.disp - base_disp;
+                        if b == base && delta >= 0 && delta % bytes == 0 && (delta / bytes) <= 4095 {
+                            let scaled = (delta / bytes) as u32;
+                            self.ea_cse_hits += 1;
+                            self.emit(op_uimm | (scaled << 10) | (28 << 5) | vt);
+                            return;
+                        }
+                    }
+                    self.emit(sub_imm12(true, false, 28, base as u32, (-addr.disp) as u32));
+                    self.neg_base_cache = Some((base, addr.disp));
+                    self.emit(op_uimm | (28 << 5) | vt);
                     return;
                 }
             }
@@ -2230,10 +2390,6 @@ fn and_reg(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
 
 fn ands_reg(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
     sf(is64) | 0x6A00_0000 | (rm << 16) | (rn << 5) | rd
-}
-
-fn bic_reg(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
-    sf(is64) | 0x0A20_0000 | (rm << 16) | (rn << 5) | rd
 }
 
 fn orr_reg(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
@@ -2499,6 +2655,7 @@ fn inst_written_gpr_mask(inst: &IrInst) -> u16 {
         | IrInst::RepMovs { .. }
         | IrInst::RepStos { .. }
         | IrInst::VecSumU64Loop { .. }
+        | IrInst::StridedStoreLoop { .. }
         | IrInst::Syscall { .. }
         | IrInst::Int { .. }
         | IrInst::AtomicCmpXchg { .. }

@@ -16,6 +16,7 @@ pub struct OptStats {
     pub addr_modes_fused: usize,
     pub post_idx_fused: usize,
     pub vec_loops_fused: usize,
+    pub strided_loops_fused: usize,
     pub loops_unrolled: usize,
     pub inlined_calls: usize,
     pub strength_reduced: usize,
@@ -56,9 +57,10 @@ pub fn optimize_region_with_caps(region: &mut IrRegion, enable_opt: bool, has_ts
     let mut stats = dead_flag_elimination(region);
     stats.cbz_fused = cbz_fused;
 
-    // 3. Fuse counted contiguous u64 sum loops into NEON VecSumU64Loop BEFORE post-index fusion.
+    // 3. Fuse counted contiguous u64 sum loops & strided store loops BEFORE post-index fusion.
     if has_tso {
         stats.vec_loops_fused = fuse_vec_sum_u64_loops(region);
+        stats.strided_loops_fused = fuse_strided_store_loops(region);
     }
 
     // 4. Per-block peepholes (redundant mov/zero-alu, strength reduction, MADD, post-index).
@@ -66,7 +68,318 @@ pub fn optimize_region_with_caps(region: &mut IrRegion, enable_opt: bool, has_ts
         run_block_peepholes(&mut bb.insts, has_tso, &mut stats);
     }
 
+    // 5. 2x unroll small register/read-only counted NE self-loops (e.g. SGEMM inner loop).
+    stats.loops_unrolled = unroll_counted_ne_loops(region);
+
     stats
+}
+
+fn fuse_strided_store_loops(region: &mut IrRegion) -> usize {
+    let mut fused = 0;
+    for bb in &mut region.blocks {
+        let (cc, fallthrough) = match bb.term {
+            Terminator::CondBranch {
+                cc: cc @ (CondCode::B | CondCode::Be),
+                target,
+                fallthrough,
+            } if target == bb.id && fallthrough != bb.id => (cc, fallthrough),
+            _ => continue,
+        };
+
+        let mut first_pc: Option<IrInst> = None;
+        let mut real: Vec<&IrInst> = Vec::with_capacity(3);
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::GuestPc(_)) {
+                if first_pc.is_none() {
+                    first_pc = Some(inst.clone());
+                }
+            } else {
+                real.push(inst);
+            }
+        }
+        if real.len() != 3 {
+            continue;
+        }
+
+        // 1. Store { addr: [r_a + r_b], src: val, width, Tso|Relaxed }
+        let (r_a, r_b, val, width) = match *real[0] {
+            IrInst::Store {
+                addr,
+                src,
+                width,
+                order: MemOrder::Tso | MemOrder::Relaxed,
+            } if addr.seg == SegBase::None
+                && addr.abs_base.is_none()
+                && addr.disp == 0
+                && addr.scale == 1 =>
+            {
+                match (addr.base, addr.index) {
+                    (Some(a), Some(b)) => (a, b, src, width),
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+
+        // 2. Add idx, stride (B64, flags dead)
+        let (idx, stride) = match *real[1] {
+            IrInst::Alu {
+                op: AluBinOp::Add,
+                dst,
+                src: Operand::Reg(s),
+                width: Width::B64,
+                set_flags: false,
+            } => (dst, s),
+            _ => continue,
+        };
+        if idx != r_a && idx != r_b {
+            continue;
+        }
+        let base = if idx == r_a { r_b } else { r_a };
+        if base == idx || base == stride || idx == stride {
+            continue;
+        }
+
+        // 3. Cmp idx, bound (B64)
+        let bound = match *real[2] {
+            IrInst::Cmp {
+                lhs,
+                rhs,
+                width: Width::B64,
+            } if lhs == idx => rhs,
+            _ => continue,
+        };
+
+        // Ensure val & bound are safe (Imm or Reg != idx).
+        let val_ok = match val {
+            Operand::Imm(_) => true,
+            Operand::Reg(v) => v != idx,
+            Operand::Mem(_) => false,
+        };
+        let bound_ok = match bound {
+            Operand::Imm(_) => true,
+            Operand::Reg(b) => b != idx,
+            Operand::Mem(_) => false,
+        };
+        if !val_ok || !bound_ok {
+            continue;
+        }
+
+        bb.insts.clear();
+        if let Some(pc) = first_pc {
+            bb.insts.push(pc);
+        }
+        bb.insts.push(IrInst::StridedStoreLoop {
+            base,
+            idx,
+            stride,
+            val,
+            bound,
+            width,
+            inclusive: cc == CondCode::Be,
+        });
+        bb.term = Terminator::Branch {
+            target: fallthrough,
+        };
+        fused += 1;
+    }
+    fused
+}
+
+fn unroll_counted_ne_loops(region: &mut IrRegion) -> usize {
+    let orig_len = region.blocks.len();
+    let mut unrolled = 0;
+
+    for id in 0..orig_len {
+        let fallthrough = match region.blocks[id].term {
+            Terminator::CondBranch {
+                cc: CondCode::Ne,
+                target,
+                fallthrough,
+            } if target == id && fallthrough != id => fallthrough,
+            _ => continue,
+        };
+
+        let mut first_pc: Option<IrInst> = None;
+        let mut real_indices: Vec<usize> = Vec::new();
+        let mut disallowed = false;
+        for (k, inst) in region.blocks[id].insts.iter().enumerate() {
+            if matches!(inst, IrInst::GuestPc(_)) {
+                if first_pc.is_none() {
+                    first_pc = Some(inst.clone());
+                }
+                continue;
+            }
+            if matches!(
+                inst,
+                IrInst::Store { .. }
+                    | IrInst::StorePostIdx { .. }
+                    | IrInst::AluMem { .. }
+                    | IrInst::XmmStore { .. }
+                    | IrInst::Push { .. }
+                    | IrInst::Pop { .. }
+                    | IrInst::Syscall { .. }
+                    | IrInst::Int { .. }
+                    | IrInst::AtomicCmpXchg { .. }
+                    | IrInst::AtomicXadd { .. }
+                    | IrInst::RepMovs { .. }
+                    | IrInst::RepStos { .. }
+                    | IrInst::VecSumU64Loop { .. }
+                    | IrInst::StridedStoreLoop { .. }
+            ) {
+                disallowed = true;
+                break;
+            }
+            real_indices.push(k);
+        }
+        if disallowed || real_indices.len() < 4 || real_indices.len() > 24 {
+            continue;
+        }
+
+        let last_real_idx = *real_indices.last().unwrap();
+        let (iv, limit) = match region.blocks[id].insts[last_real_idx] {
+            IrInst::Cmp {
+                lhs,
+                rhs: Operand::Imm(lim),
+                width: Width::B64,
+            } => (lhs, lim),
+            _ => continue,
+        };
+
+        // Ensure body updates `iv` exactly once via `Add iv, Imm(step)` with flags dead.
+        let mut iv_step: Option<u64> = None;
+        let mut ok = true;
+        for &k in &real_indices[..real_indices.len() - 1] {
+            let inst = &region.blocks[id].insts[k];
+            match *inst {
+                IrInst::Alu {
+                    op: AluBinOp::Add,
+                    dst,
+                    src: Operand::Imm(s),
+                    width: Width::B64,
+                    set_flags: false,
+                } if dst == iv && s > 0 => {
+                    if iv_step.is_some() {
+                        ok = false;
+                        break;
+                    }
+                    iv_step = Some(s);
+                }
+                IrInst::Mov { dst, .. }
+                | IrInst::MovZx { dst, .. }
+                | IrInst::MovSx { dst, .. }
+                | IrInst::Lea { dst, .. }
+                | IrInst::Alu { dst, .. }
+                | IrInst::Neg { dst, .. }
+                | IrInst::Not { dst, .. }
+                | IrInst::CMov { dst, .. }
+                | IrInst::SetCc { dst, .. }
+                | IrInst::Load { dst, .. }
+                | IrInst::LoadPostIdx { dst, .. }
+                | IrInst::Adc { dst, .. }
+                | IrInst::Sbb { dst, .. }
+                | IrInst::Bswap { dst, .. }
+                | IrInst::Madd { dst, .. }
+                | IrInst::BitScan { dst, .. }
+                | IrInst::Rotate { dst, .. }
+                | IrInst::CvtFpToInt { dst_gpr: dst, .. }
+                | IrInst::XmmToGpr { dst_gpr: dst, .. }
+                    if dst == iv =>
+                {
+                    ok = false;
+                    break;
+                }
+                IrInst::LoadPostIdx { base, .. } if base == iv => {
+                    ok = false;
+                    break;
+                }
+                IrInst::Div { .. } | IrInst::MulWide { .. } | IrInst::Xchg { .. } => {
+                    ok = false;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(step) = iv_step else { continue };
+        if !ok || limit < step.saturating_mul(2) {
+            continue;
+        }
+        let fast_limit = limit - step;
+
+        let orig_insts = region.blocks[id].insts.clone();
+        let orig_va = region.blocks[id].start_va;
+        let body_insts: Vec<IrInst> = orig_insts[..last_real_idx].to_vec();
+
+        let id_fast = region.blocks.len();
+        let id_check = id_fast + 1;
+        let id_tail = id_fast + 2;
+
+        // Keep `id` as the pre-check header so all existing CFG edges remain valid.
+        let mut pre_insts = Vec::with_capacity(2);
+        if let Some(pc) = first_pc.clone() {
+            pre_insts.push(pc);
+        }
+        pre_insts.push(IrInst::Cmp {
+            lhs: iv,
+            rhs: Operand::Imm(fast_limit),
+            width: Width::B64,
+        });
+        region.blocks[id].insts = pre_insts;
+        region.blocks[id].term = Terminator::CondBranch {
+            cc: CondCode::Ae,
+            target: id_tail,
+            fallthrough: id_fast,
+        };
+
+        let mut fast_insts = Vec::with_capacity(body_insts.len() * 2 + 1);
+        fast_insts.extend(body_insts.iter().cloned());
+        fast_insts.extend(body_insts);
+        fast_insts.push(IrInst::Cmp {
+            lhs: iv,
+            rhs: Operand::Imm(fast_limit),
+            width: Width::B64,
+        });
+        region.blocks.push(crate::ir::BasicBlock {
+            id: id_fast,
+            start_va: orig_va,
+            insts: fast_insts,
+            term: Terminator::CondBranch {
+                cc: CondCode::B,
+                target: id_fast,
+                fallthrough: id_check,
+            },
+        });
+
+        region.blocks.push(crate::ir::BasicBlock {
+            id: id_check,
+            start_va: orig_va,
+            insts: vec![IrInst::Cmp {
+                lhs: iv,
+                rhs: Operand::Imm(limit),
+                width: Width::B64,
+            }],
+            term: Terminator::CondBranch {
+                cc: CondCode::E,
+                target: fallthrough,
+                fallthrough: id_tail,
+            },
+        });
+
+        region.blocks.push(crate::ir::BasicBlock {
+            id: id_tail,
+            start_va: orig_va,
+            insts: orig_insts,
+            term: Terminator::CondBranch {
+                cc: CondCode::Ne,
+                target: id_tail,
+                fallthrough,
+            },
+        });
+
+        unrolled += 1;
+    }
+
+    unrolled
 }
 
 fn fuse_vec_sum_u64_loops(region: &mut IrRegion) -> usize {

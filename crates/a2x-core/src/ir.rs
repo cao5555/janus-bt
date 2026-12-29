@@ -433,6 +433,17 @@ pub enum IrInst {
         cnt: u8,
         tmp: u8,
     },
+    /// Fused strided store loop (`while idx <(=) bound { *(base + idx) = val; idx += stride; }`)
+    /// lowered as a 4x-unrolled ARM64 loop + exact 1x scalar tail (preserving `idx` and flags).
+    StridedStoreLoop {
+        base: u8,
+        idx: u8,
+        stride: u8,
+        val: Operand,
+        bound: Operand,
+        width: Width,
+        inclusive: bool,
+    },
     Fence,
     Nop,
 }

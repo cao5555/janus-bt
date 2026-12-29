@@ -957,3 +957,90 @@ fn test_native_thunk_route_memcpy_and_memset() {
     assert_eq!(fill, vec![0x5Au8; 32]);
     assert_eq!(st.regs[REG_RAX as usize], fill.as_ptr() as u64);
 }
+
+#[test]
+fn test_strided_store_loop_4x_unroll_exact() {
+    // Exact SIEVE1M inner loop shape:
+    //   mov byte ptr [rdx + rax], 1; add rdx, rcx; cmp rdx, rdi; jb loop; ret
+    let code = vec![
+        0xC6, 0x04, 0x02, 0x01, // mov byte ptr [rdx + rax], 1
+        0x48, 0x01, 0xCA,       // add rdx, rcx
+        0x48, 0x39, 0xFA,       // cmp rdx, rdi
+        0x72, 0xF4,             // jb -12 (-> +0)
+        0xC3,                   // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0xF400, 0xF400, GuestArch::X86_64).unwrap();
+    assert_eq!(
+        reg.opt_stats.strided_loops_fused, 1,
+        "expected StridedStoreLoop fusion"
+    );
+
+    for &stride in &[1usize, 2, 3, 7, 13, 97] {
+        for &bound in &[0usize, 1, 5, 16, 17, 1000] {
+            let mut buf = vec![0u8; bound.max(1) + 16];
+            let mut expected = buf.clone();
+            let mut exp_idx = 0usize;
+            while exp_idx < bound {
+                expected[exp_idx] = 1;
+                exp_idx += stride;
+            }
+            let mut st = CpuState::new(0xF400, false);
+            st.regs[REG_RAX as usize] = buf.as_mut_ptr() as u64;
+            st.regs[REG_RDX as usize] = 0;
+            st.regs[REG_RCX as usize] = stride as u64;
+            st.regs[REG_RDI as usize] = bound as u64;
+            reg.execute_once(&mut st);
+
+            assert_eq!(
+                buf, expected,
+                "strided store mismatch stride={stride} bound={bound}"
+            );
+            assert_eq!(
+                st.regs[REG_RDX as usize], exp_idx as u64,
+                "idx mismatch stride={stride} bound={bound}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_counted_ne_loop_2x_unroll_and_neg_base_cache() {
+    let mut data = vec![0u8; 2048];
+    // Place recognizable u32s at offsets 512 (-1536), 1024 (-1024), 1536 (-512) relative to base=2048.
+    data[512..516].copy_from_slice(&11u32.to_le_bytes());
+    data[1024..1028].copy_from_slice(&22u32.to_le_bytes());
+    data[1536..1540].copy_from_slice(&33u32.to_le_bytes());
+
+    let code = vec![
+        0x41, 0x8B, 0x9A, 0x00, 0xFA, 0xFF, 0xFF, // mov ebx, [r10 - 1536]
+        0x41, 0x8B, 0x8A, 0x00, 0xFC, 0xFF, 0xFF, // mov ecx, [r10 - 1024]
+        0x41, 0x8B, 0x92, 0x00, 0xFE, 0xFF, 0xFF, // mov edx, [r10 - 512]
+        0x01, 0xD8,                               // add eax, ebx
+        0x01, 0xC8,                               // add eax, ecx
+        0x01, 0xD0,                               // add eax, edx
+        0x49, 0x83, 0xC3, 0x04,                   // add r11, 4
+        0x49, 0x81, 0xFB, 0x80, 0x00, 0x00, 0x00, // cmp r11, 128
+        0x75, 0xD8,                               // jne -40 (-> +0)
+        0xC3,                                     // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0xF500, 0xF500, GuestArch::X86_64).unwrap();
+    assert_eq!(reg.opt_stats.loops_unrolled, 1, "expected 2x counted NE loop unroll");
+    assert!(
+        reg.opt_stats.ea_cse_hits >= 2,
+        "expected X28 negative-base cache hits >= 2, got {}",
+        reg.opt_stats.ea_cse_hits
+    );
+
+    let r10 = unsafe { data.as_ptr().add(2048) } as u64;
+    for &(start_r11, iters) in &[(0u64, 32u64), (116u64, 3u64), (124u64, 1u64)] {
+        let mut st = CpuState::new(0xF500, false);
+        st.regs[10] = r10;
+        st.regs[11] = start_r11;
+        st.regs[REG_RAX as usize] = 0;
+        reg.execute_once(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], iters * 66, "start={start_r11}");
+        assert_eq!(st.regs[11], 128, "start={start_r11}");
+    }
+}
