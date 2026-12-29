@@ -38,6 +38,7 @@ impl AotCache {
         arch: GuestArch,
         caps: TargetCaps,
         enable_dfe: bool,
+        enable_sched: bool,
     ) -> u128 {
         let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
         let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
@@ -52,6 +53,7 @@ impl AotCache {
             arch as u64,
             caps.cache_key_bits() as u64,
             enable_dfe as u64,
+            enable_sched as u64,
         ] {
             for b in v.to_le_bytes() {
                 h1 ^= b as u64;

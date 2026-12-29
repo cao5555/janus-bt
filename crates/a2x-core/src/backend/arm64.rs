@@ -31,7 +31,6 @@ const SCR1: u32 = 17;
 const STATE_PTR: u32 = 19;
 const SCR2: u32 = 20;
 const SCR3: u32 = 21;
-const VSCR0: u32 = 16;
 const XZR: u32 = 31;
 const SP: u32 = 31;
 
@@ -65,6 +64,7 @@ impl HostBackend for Arm64Backend {
             CompileOpts {
                 caps,
                 count_ibc_hits: true,
+                enable_sched: true,
             },
         )
     }
@@ -80,12 +80,14 @@ impl Arm64Backend {
             hoisted_consts: Vec::new(),
             ea_cache: None,
             neg_base_cache: None,
+            vscr_cursor: 0,
             tso_plain_loads: 0,
             ordered_loads: 0,
             addr_modes_fused: 0,
             imm_shifts_emitted: 0,
             licm_consts_hoisted: 0,
             ea_cse_hits: 0,
+            arm64_insts_reordered: 0,
         };
 
         // --- Prologue (32 words = 128 bytes = BODY_ENTRY_OFFSET, 16B aligned) ---
@@ -149,6 +151,7 @@ impl Arm64Backend {
             em.hoisted_consts.clear();
             em.ea_cache = None;
             em.neg_base_cache = None;
+            em.vscr_cursor = 0;
 
             // Stambha-style LICM: hoist up to 4 loop-invariant immediates into X23..X26 for self-loops.
             let is_self_loop = matches!(
@@ -934,7 +937,8 @@ impl Arm64Backend {
                         packed,
                     } => {
                         let d = dst as u32;
-                        let rhs = em.load_xmm_src(VSCR0, src, elem);
+                        let vscr = em.next_vscr();
+                        let rhs = em.load_xmm_src(vscr, src, elem);
                         let is_f64 = matches!(elem, SimdElem::F64);
                         if packed {
                             let ins = match op {
@@ -956,11 +960,13 @@ impl Arm64Backend {
                     }
                     IrInst::XmmSqrt { dst, src, elem } => {
                         let d = dst as u32;
-                        let rhs = em.load_xmm_src(VSCR0, src, elem);
+                        let vscr = em.next_vscr();
+                        let rhs = em.load_xmm_src(vscr, src, elem);
                         em.emit(fp_sqrt(matches!(elem, SimdElem::F64), d, rhs));
                     }
                     IrInst::XmmCmp { lhs, rhs, elem } => {
-                        let r = em.load_xmm_src(VSCR0, rhs, elem);
+                        let vscr = em.next_vscr();
+                        let r = em.load_xmm_src(vscr, rhs, elem);
                         em.emit(fp_cmp(matches!(elem, SimdElem::F64), lhs as u32, r));
                     }
                     IrInst::XmmIntBin {
@@ -970,7 +976,8 @@ impl Arm64Backend {
                         is_sub,
                     } => {
                         let d = dst as u32;
-                        let r = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
+                        let vscr = em.next_vscr();
+                        let r = em.load_xmm_src(vscr, src, SimdElem::Bits128);
                         let sz = match elem {
                             SimdElem::I8 => 0u32,
                             SimdElem::I16 => 1u32,
@@ -986,7 +993,8 @@ impl Arm64Backend {
                     }
                     IrInst::XmmBit { op, dst, src } => {
                         let d = dst as u32;
-                        let r = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
+                        let vscr = em.next_vscr();
+                        let r = em.load_xmm_src(vscr, src, SimdElem::Bits128);
                         em.emit(match op {
                             SimdBitOp::And => neon_and_16b(d, d, r),
                             SimdBitOp::Or => neon_orr_16b(d, d, r),
@@ -995,7 +1003,8 @@ impl Arm64Backend {
                     }
                     IrInst::XmmPshufd { dst, src, imm8 } => {
                         let d = dst as u32;
-                        let s = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
+                        let vscr = em.next_vscr();
+                        let s = em.load_xmm_src(vscr, src, SimdElem::Bits128);
                         match imm8 {
                             0xE4 => {
                                 if d != s {
@@ -1026,8 +1035,8 @@ impl Arm64Backend {
                                 }
                             }
                             mask => {
-                                // Use V17 as temp so V16 (VSCR0) is never clobbered when src is Mem.
-                                let tmp = if d == s { 17 } else { d };
+                                // Use V20 as temp so rotating V16..V19 scratch is never clobbered.
+                                let tmp = if d == s { 20 } else { d };
                                 for lane in 0..4u32 {
                                     let sel = ((mask >> (lane * 2)) & 3) as u32;
                                     em.emit(neon_ins_s(tmp, lane, s, sel));
@@ -1044,7 +1053,8 @@ impl Arm64Backend {
                         elem_size,
                     } => {
                         let d = dst as u32;
-                        let r = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
+                        let vscr = em.next_vscr();
+                        let r = em.load_xmm_src(vscr, src, SimdElem::Bits128);
                         em.emit(neon_cmeq(size_bits(elem_size), d, d, r));
                     }
                     IrInst::XmmUnpack {
@@ -1054,11 +1064,13 @@ impl Arm64Backend {
                         high,
                     } => {
                         let d = dst as u32;
-                        let r = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
+                        let vscr = em.next_vscr();
+                        let r = em.load_xmm_src(vscr, src, SimdElem::Bits128);
                         em.emit(neon_zip(size_bits(elem_size), high, d, d, r));
                     }
                     IrInst::XmmCvtIntToFpPacked { dst, src } => {
-                        let s = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
+                        let vscr = em.next_vscr();
+                        let s = em.load_xmm_src(vscr, src, SimdElem::Bits128);
                         em.emit(0x4E21_D800 | (s << 5) | (dst as u32)); // SCVTF Vd.4S, Vs.4S
                     }
                     IrInst::XmmShiftImm {
@@ -1095,10 +1107,11 @@ impl Arm64Backend {
                     }
                     IrInst::XmmPackUsWb { dst, src } => {
                         let d = dst as u32;
-                        let r = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
-                        em.emit(0x2E21_2800 | (d << 5) | 17); // SQXTUN V17.8B, Vd.8H
-                        em.emit(0x6E21_2800 | (r << 5) | 17); // SQXTUN2 V17.16B, Vr.8H
-                        em.emit(neon_orr_16b(d, 17, 17));
+                        let vscr = em.next_vscr();
+                        let r = em.load_xmm_src(vscr, src, SimdElem::Bits128);
+                        em.emit(0x2E21_2800 | (d << 5) | 20); // SQXTUN V20.8B, Vd.8H
+                        em.emit(0x6E21_2800 | (r << 5) | 20); // SQXTUN2 V20.16B, Vr.8H
+                        em.emit(neon_orr_16b(d, 20, 20));
                     }
                     IrInst::XmmMulW {
                         dst,
@@ -1106,13 +1119,14 @@ impl Arm64Backend {
                         high_unsigned,
                     } => {
                         let d = dst as u32;
-                        let r = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
+                        let vscr = em.next_vscr();
+                        let r = em.load_xmm_src(vscr, src, SimdElem::Bits128);
                         if !high_unsigned {
                             em.emit(0x4E60_9C00 | (r << 16) | (d << 5) | d); // MUL Vd.8H
                         } else {
-                            em.emit(0x2E60_C000 | (r << 16) | (d << 5) | 17); // UMULL V17.4S
-                            em.emit(0x6E60_C000 | (r << 16) | (d << 5) | 18); // UMULL2 V18.4S
-                            em.emit(0x4E40_5800 | (18 << 16) | (17 << 5) | d); // UZP2 Vd.8H
+                            em.emit(0x2E60_C000 | (r << 16) | (d << 5) | 20); // UMULL V20.4S
+                            em.emit(0x6E60_C000 | (r << 16) | (d << 5) | 21); // UMULL2 V21.4S
+                            em.emit(0x4E40_5800 | (21 << 16) | (20 << 5) | d); // UZP2 Vd.8H
                         }
                     }
                     IrInst::XmmPshufw {
@@ -1122,14 +1136,15 @@ impl Arm64Backend {
                         high,
                     } => {
                         let d = dst as u32;
-                        let s = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
-                        em.emit(neon_orr_16b(17, s, s));
+                        let vscr = em.next_vscr();
+                        let s = em.load_xmm_src(vscr, src, SimdElem::Bits128);
+                        em.emit(neon_orr_16b(20, s, s));
                         let base = if high { 4u32 } else { 0u32 };
                         for k in 0..4u32 {
                             let sel = ((imm8 >> (k * 2)) & 3) as u32;
-                            em.emit(neon_ins_h(17, base + k, s, base + sel));
+                            em.emit(neon_ins_h(20, base + k, s, base + sel));
                         }
-                        em.emit(neon_orr_16b(d, 17, 17));
+                        em.emit(neon_orr_16b(d, 20, 20));
                     }
                     IrInst::CvtIntToFp {
                         dst_xmm,
@@ -1364,6 +1379,15 @@ impl Arm64Backend {
                         em.emit(0xD503_3BBF); // DMB ISH
                     }
                 }
+            }
+
+            if opts.enable_sched {
+                let start_w = bb_loop_body[idx];
+                em.arm64_insts_reordered += crate::backend::arm64_sched::schedule_span(
+                    &mut em.words[start_w..],
+                    start_w,
+                    &mut em.side_table,
+                );
             }
 
             match bb.term {
@@ -1703,6 +1727,7 @@ impl Arm64Backend {
             imm_shifts_emitted: em.imm_shifts_emitted,
             licm_consts_hoisted: em.licm_consts_hoisted,
             ea_cse_hits: em.ea_cse_hits,
+            arm64_insts_reordered: em.arm64_insts_reordered,
         })
     }
 }
@@ -1732,15 +1757,23 @@ struct Emitter {
     hoisted_consts: Vec<(u64, u32)>,
     ea_cache: Option<(u8, u8, u8)>,
     neg_base_cache: Option<(u8, i32)>,
+    vscr_cursor: u32,
     tso_plain_loads: usize,
     ordered_loads: usize,
     addr_modes_fused: usize,
     imm_shifts_emitted: usize,
     licm_consts_hoisted: usize,
     ea_cse_hits: usize,
+    arm64_insts_reordered: usize,
 }
 
 impl Emitter {
+    fn next_vscr(&mut self) -> u32 {
+        let r = 16 + (self.vscr_cursor & 3);
+        self.vscr_cursor = self.vscr_cursor.wrapping_add(1);
+        r
+    }
+
     fn emit(&mut self, ins: u32) {
         self.words.push(ins);
     }

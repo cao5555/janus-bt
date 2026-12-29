@@ -8,4 +8,5 @@ pub mod ir;
 pub mod jit_mem;
 pub mod opt;
 pub mod runtime;
+pub mod sched;
 pub mod state;

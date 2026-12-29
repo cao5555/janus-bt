@@ -45,7 +45,7 @@ fn print_usage() {
     println!("Usage:");
     println!("  a2x info");
     println!("  a2x bench [--iters N]");
-    println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--aot-cache <dir>] [--dump-ir] <elf>");
+    println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--no-sched] [--aot-cache <dir>] [--dump-ir] <elf>");
 }
 
 fn cmd_info() {
@@ -196,6 +196,7 @@ fn cmd_bench(iters: u64) {
         enable_dfe: true,
         enable_ibc: true,
         enable_inline: true,
+        enable_sched: true,
         count_ibc_hits: false,
         aot_cache: Some(AotCache::new(&cache_dir)),
     });
@@ -206,6 +207,7 @@ fn cmd_bench(iters: u64) {
         enable_dfe: false,
         enable_ibc: false,
         enable_inline: false,
+        enable_sched: false,
         count_ibc_hits: false,
         aot_cache: None,
     });
@@ -329,6 +331,7 @@ fn cmd_bench(iters: u64) {
         enable_dfe: true,
         enable_ibc: true,
         enable_inline: false,
+        enable_sched: true,
         count_ibc_hits: false,
         aot_cache: None,
     });
@@ -493,6 +496,7 @@ fn cmd_bench(iters: u64) {
 fn cmd_run(args: &[String]) {
     let mut enable_dfe = true;
     let mut enable_ibc = true;
+    let mut enable_sched = true;
     let mut caps = TargetCaps::detect_host();
     let mut cache_dir: Option<String> = None;
     let mut dump_ir = false;
@@ -504,6 +508,7 @@ fn cmd_run(args: &[String]) {
             "--no-dfe" => enable_dfe = false,
             "--no-tso" => caps.has_tso = false,
             "--no-ibc" => enable_ibc = false,
+            "--no-sched" => enable_sched = false,
             "--dump-ir" => dump_ir = true,
             "--aot-cache" if i + 1 < args.len() => {
                 cache_dir = Some(args[i + 1].clone());
@@ -525,6 +530,7 @@ fn cmd_run(args: &[String]) {
         enable_dfe,
         enable_ibc,
         enable_inline: true,
+        enable_sched,
         count_ibc_hits: false,
         aot_cache: cache_dir.map(AotCache::new),
     });

@@ -10,7 +10,7 @@ use crate::frontend::x86::X86Frontend;
 use crate::frontend::GuestFrontend;
 use crate::ir::{GuestArch, IrRegion, SideTableEntry};
 use crate::jit_mem::{JitArena, JitMemory};
-use crate::opt::{optimize_region_with_caps, OptStats};
+use crate::opt::{optimize_region_full, OptStats};
 use crate::state::{
     CpuState, IbcEntry, EXIT_BRANCH, EXIT_INT, EXIT_RETURN, EXIT_SYSCALL, IBC_MASK, IBC_SIZE,
     SENTINEL_RETURN_VA, SENTINEL_RETURN_VA_32,
@@ -144,6 +144,7 @@ pub struct EngineConfig {
     pub enable_dfe: bool,
     pub enable_ibc: bool,
     pub enable_inline: bool,
+    pub enable_sched: bool,
     pub count_ibc_hits: bool,
     pub aot_cache: Option<AotCache>,
 }
@@ -155,6 +156,7 @@ impl Default for EngineConfig {
             enable_dfe: true,
             enable_ibc: true,
             enable_inline: true,
+            enable_sched: true,
             count_ibc_hits: true,
             aot_cache: None,
         }
@@ -232,6 +234,7 @@ impl ExecutionEngine {
                 arch,
                 self.config.caps,
                 self.config.enable_dfe,
+                self.config.enable_sched,
             ))
         } else {
             None
@@ -263,10 +266,11 @@ impl ExecutionEngine {
             arch,
             self.config.enable_inline && self.config.enable_dfe,
         )?;
-        let mut opt_stats = optimize_region_with_caps(
+        let mut opt_stats = optimize_region_full(
             &mut region,
             self.config.enable_dfe,
             self.config.caps.has_tso,
+            self.config.enable_sched,
         );
         opt_stats.inlined_calls = inlined_calls;
         let compiled = Arm64Backend.compile_with_opts(
@@ -274,11 +278,13 @@ impl ExecutionEngine {
             CompileOpts {
                 caps: self.config.caps,
                 count_ibc_hits: self.config.count_ibc_hits,
+                enable_sched: self.config.enable_sched,
             },
         )?;
         opt_stats.addr_modes_fused = compiled.addr_modes_fused;
         opt_stats.licm_consts_hoisted = compiled.licm_consts_hoisted;
         opt_stats.ea_cse_hits = compiled.ea_cse_hits;
+        opt_stats.arm64_insts_reordered = compiled.arm64_insts_reordered;
 
         if let (Some(key), Some(cache)) = (cache_key, self.config.aot_cache.as_mut()) {
             let art = CachedArtifact {

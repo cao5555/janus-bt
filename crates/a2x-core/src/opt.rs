@@ -25,6 +25,9 @@ pub struct OptStats {
     pub licm_consts_hoisted: usize,
     pub ea_cse_hits: usize,
     pub dead_insts_removed: usize,
+    pub blocks_scheduled: usize,
+    pub insts_reordered: usize,
+    pub arm64_insts_reordered: usize,
 }
 
 pub fn optimize_region(region: &mut IrRegion, enable_dfe: bool) -> OptStats {
@@ -32,6 +35,15 @@ pub fn optimize_region(region: &mut IrRegion, enable_dfe: bool) -> OptStats {
 }
 
 pub fn optimize_region_with_caps(region: &mut IrRegion, enable_opt: bool, has_tso: bool) -> OptStats {
+    optimize_region_full(region, enable_opt, has_tso, enable_opt)
+}
+
+pub fn optimize_region_full(
+    region: &mut IrRegion,
+    enable_opt: bool,
+    has_tso: bool,
+    enable_sched: bool,
+) -> OptStats {
     if !enable_opt {
         let mut before = 0;
         for b in &region.blocks {
@@ -70,6 +82,13 @@ pub fn optimize_region_with_caps(region: &mut IrRegion, enable_opt: bool, has_ts
 
     // 5. 2x unroll small register/read-only counted NE self-loops (e.g. SGEMM inner loop).
     stats.loops_unrolled = unroll_counted_ne_loops(region);
+
+    // 6. Stage 1 guest-agnostic IR dependency-DAG list scheduler.
+    if enable_sched {
+        let s = crate::sched::schedule_region(region);
+        stats.blocks_scheduled = s.blocks_scheduled;
+        stats.insts_reordered = s.insts_reordered;
+    }
 
     stats
 }

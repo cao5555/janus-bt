@@ -1,4 +1,5 @@
 pub mod arm64;
+pub mod arm64_sched;
 pub mod x86_64;
 
 use crate::caps::TargetCaps;
@@ -23,12 +24,14 @@ pub struct CompiledCode {
     pub imm_shifts_emitted: usize,
     pub licm_consts_hoisted: usize,
     pub ea_cse_hits: usize,
+    pub arm64_insts_reordered: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct CompileOpts {
     pub caps: TargetCaps,
     pub count_ibc_hits: bool,
+    pub enable_sched: bool,
 }
 
 pub trait HostBackend {

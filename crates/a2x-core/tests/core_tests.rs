@@ -34,6 +34,7 @@ fn test_x86_64_loop_and_dfe() {
         enable_dfe: true,
         enable_ibc: true,
         enable_inline: true,
+        enable_sched: true,
         count_ibc_hits: true,
         aot_cache: None,
     });
@@ -271,6 +272,7 @@ fn test_aot_cache_hit() {
         enable_dfe: true,
         enable_ibc: true,
         enable_inline: true,
+        enable_sched: true,
         count_ibc_hits: true,
         aot_cache: Some(AotCache::new(&dir)),
     });
@@ -1042,5 +1044,141 @@ fn test_counted_ne_loop_2x_unroll_and_neg_base_cache() {
         reg.execute_once(&mut st);
         assert_eq!(st.regs[REG_RAX as usize], iters * 66, "start={start_r11}");
         assert_eq!(st.regs[11], 128, "start={start_r11}");
+    }
+}
+
+#[test]
+fn test_ir_and_arm64_instruction_scheduler_hoists_loads() {
+    // 4x unrolled SGEMM-style scalar FP multiply-add chain reading disjoint slots.
+    let mat_a: [f32; 4] = [1.25, -2.5, 3.75, 0.5];
+    let mat_b: [f32; 4] = [4.0, 1.5, -0.25, 8.0];
+    let code = vec![
+        // movss xmm1, [rdi+0]; mulss xmm1, [rsi+0]; addss xmm0, xmm1
+        0xF3, 0x0F, 0x10, 0x0F,
+        0xF3, 0x0F, 0x59, 0x0E,
+        0xF3, 0x0F, 0x58, 0xC1,
+        // movss xmm2, [rdi+4]; mulss xmm2, [rsi+4]; addss xmm0, xmm2
+        0xF3, 0x0F, 0x10, 0x57, 0x04,
+        0xF3, 0x0F, 0x59, 0x56, 0x04,
+        0xF3, 0x0F, 0x58, 0xC2,
+        // movss xmm3, [rdi+8]; mulss xmm3, [rsi+8]; addss xmm0, xmm3
+        0xF3, 0x0F, 0x10, 0x5F, 0x08,
+        0xF3, 0x0F, 0x59, 0x5E, 0x08,
+        0xF3, 0x0F, 0x58, 0xC3,
+        // movss xmm4, [rdi+12]; mulss xmm4, [rsi+12]; addss xmm0, xmm4
+        0xF3, 0x0F, 0x10, 0x67, 0x0C,
+        0xF3, 0x0F, 0x59, 0x66, 0x0C,
+        0xF3, 0x0F, 0x58, 0xC4,
+        // ret
+        0xC3,
+    ];
+
+    let mut eng_on = ExecutionEngine::new(EngineConfig {
+        enable_sched: true,
+        ..EngineConfig::default()
+    });
+    let mut eng_off = ExecutionEngine::new(EngineConfig {
+        enable_sched: false,
+        ..EngineConfig::default()
+    });
+    let reg_on = eng_on.compile_region(&code, 0xF600, 0xF600, GuestArch::X86_64).unwrap();
+    let reg_off = eng_off.compile_region(&code, 0xF600, 0xF600, GuestArch::X86_64).unwrap();
+
+    assert!(
+        reg_on.opt_stats.insts_reordered > 0 || reg_on.opt_stats.arm64_insts_reordered > 0,
+        "expected scheduler to reorder SGEMM FP loads/ops (ir={}, arm64={})",
+        reg_on.opt_stats.insts_reordered,
+        reg_on.opt_stats.arm64_insts_reordered
+    );
+
+    let mut s_on = CpuState::new(0xF600, false);
+    s_on.regs[REG_RDI as usize] = mat_a.as_ptr() as u64;
+    s_on.regs[REG_RSI as usize] = mat_b.as_ptr() as u64;
+    s_on.xmm[0][0] = 0.75f32.to_bits() as u64;
+    reg_on.execute_once(&mut s_on);
+
+    let mut s_off = CpuState::new(0xF600, false);
+    s_off.regs[REG_RDI as usize] = mat_a.as_ptr() as u64;
+    s_off.regs[REG_RSI as usize] = mat_b.as_ptr() as u64;
+    s_off.xmm[0][0] = 0.75f32.to_bits() as u64;
+    reg_off.execute_once(&mut s_off);
+
+    assert_eq!(s_on.xmm[0][0] as u32, s_off.xmm[0][0] as u32);
+    let mut exp = 0.75f32;
+    for k in 0..4 {
+        exp += mat_a[k] * mat_b[k];
+    }
+    assert_eq!(s_on.xmm[0][0] as u32, exp.to_bits());
+}
+
+#[test]
+fn test_scheduler_preserves_flags_movk_bfi_and_aliasing() {
+    // Tests:
+    // 1. 64-bit MOVZ+MOVK constant materialization (MOVK RMW on rd)
+    // 2. BFI partial-width write on 8-bit mov / setcc
+    // 3. CMP -> ADC flag dependency ordering
+    // 4. Aliasing store->load [rdi+0] -> [rdi+0] preserved
+    // 5. Non-aliasing load [rdi+8] alongside store [rdi+0]
+    let mem = [0x1111_2222_3333_4444u64, 0xDEAD_BEEF_CAFE_BABEu64];
+    let code = vec![
+        // mov rax, 0x1234_5678_9ABC_DEF0  (emits MOVZ + 3x MOVK)
+        0x48, 0xB8, 0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12,
+        // mov [rdi+0], rax                (store slot 0)
+        0x48, 0x89, 0x07,
+        // mov rbx, [rdi+0]                (aliasing load slot 0 — MUST see rax!)
+        0x48, 0x8B, 0x1F,
+        // mov rcx, [rdi+8]                (non-aliasing load slot 8 — safe to hoist!)
+        0x48, 0x8B, 0x4F, 0x08,
+        // cmp rbx, rcx                    (sets CF/ZF for ADC & SETE)
+        0x48, 0x39, 0xCB,
+        // mov r8, 0xAAAA_BBBB_CCCC_DD00
+        0x49, 0xB8, 0x00, 0xDD, 0xCC, 0xCC, 0xBB, 0xBB, 0xAA, 0xAA,
+        // sete r8b                        (BFI preserves upper 56 bits of r8!)
+        0x41, 0x0F, 0x94, 0xC0,
+        // adc rdx, 10                     (reads CF from cmp rbx, rcx!)
+        0x48, 0x83, 0xD2, 0x0A,
+        // mov r9, 0x5555_6666_7777_8899
+        0x49, 0xB9, 0x99, 0x88, 0x77, 0x77, 0x66, 0x66, 0x55, 0x55,
+        // mov r9b, al                     (BFI preserves upper 56 bits of r9!)
+        0x41, 0x88, 0xC1,
+        // ret
+        0xC3,
+    ];
+
+    let mut eng_on = ExecutionEngine::new(EngineConfig {
+        enable_sched: true,
+        ..EngineConfig::default()
+    });
+    let mut eng_off = ExecutionEngine::new(EngineConfig {
+        enable_sched: false,
+        ..EngineConfig::default()
+    });
+    let reg_on = eng_on.compile_region(&code, 0xF700, 0xF700, GuestArch::X86_64).unwrap();
+    let reg_off = eng_off.compile_region(&code, 0xF700, 0xF700, GuestArch::X86_64).unwrap();
+
+    let mut mem_on = mem;
+    let mut s_on = CpuState::new(0xF700, false);
+    s_on.regs[REG_RDI as usize] = mem_on.as_mut_ptr() as u64;
+    s_on.regs[REG_RDX as usize] = 100;
+    reg_on.execute_once(&mut s_on);
+
+    let mut mem_off = mem;
+    let mut s_off = CpuState::new(0xF700, false);
+    s_off.regs[REG_RDI as usize] = mem_off.as_mut_ptr() as u64;
+    s_off.regs[REG_RDX as usize] = 100;
+    reg_off.execute_once(&mut s_off);
+
+    assert_eq!(mem_on, mem_off);
+    assert_eq!(s_on.regs[REG_RAX as usize], 0x1234_5678_9ABC_DEF0);
+    assert_eq!(s_on.regs[REG_RBX as usize], 0x1234_5678_9ABC_DEF0);
+    assert_eq!(s_on.regs[REG_RCX as usize], 0xDEAD_BEEF_CAFE_BABE);
+    // 0x1234... < 0xDEAD... unsigned -> CF=1 -> rdx = 100 + 10 + 1 = 111
+    assert_eq!(s_on.regs[REG_RDX as usize], 111);
+    assert_eq!(s_on.regs[8], 0xAAAA_BBBB_CCCC_DD00);
+    assert_eq!(s_on.regs[9], 0x5555_6666_7777_88F0);
+    for r in 0..16 {
+        if r != REG_RDI as usize {
+            assert_eq!(s_on.regs[r], s_off.regs[r], "reg {r} mismatch");
+        }
     }
 }
