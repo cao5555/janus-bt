@@ -635,6 +635,12 @@ impl Arm64Backend {
                     IrInst::XmmPairAddU64 { dst, src } => {
                         em.emit(0x5EF1_B800 | ((src as u32) << 5) | (dst as u32));
                     }
+                    IrInst::XmmFpBin3 { .. }
+                    | IrInst::XmmIntBin3 { .. }
+                    | IrInst::XmmBit3 { .. }
+                    | IrInst::XmmFma { .. } => {
+                        return Err("3-op SIMD/FMA IR is handled by X86_64Backend".to_string());
+                    }
                     IrInst::ReadSysReg { dst, sys } => {
                         let off = match sys {
                             crate::ir::SysReg::TpidrEl0 => crate::state::OFF_TPIDR_EL0,
@@ -1944,6 +1950,8 @@ impl Arm64Backend {
             licm_consts_hoisted: em.licm_consts_hoisted,
             ea_cse_hits: em.ea_cse_hits,
             arm64_insts_reordered: em.arm64_insts_reordered,
+            x64_regs_remapped: 0,
+            vex_insts_emitted: 0,
         })
     }
 }

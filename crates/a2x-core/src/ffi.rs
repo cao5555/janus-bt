@@ -31,6 +31,7 @@ pub extern "C" fn a2x_abi_version() -> u32 {
 /// - bit 1: `has_avx2`
 /// - bit 2: `has_lse`
 /// - bit 3: `has_flagm`
+/// - bit 4: `has_fma`
 #[no_mangle]
 pub extern "C" fn a2x_host_caps_mask() -> u32 {
     let c = TargetCaps::detect_host();
@@ -38,6 +39,7 @@ pub extern "C" fn a2x_host_caps_mask() -> u32 {
         | ((c.has_avx2 as u32) << 1)
         | ((c.has_lse as u32) << 2)
         | ((c.has_flagm as u32) << 3)
+        | ((c.has_fma as u32) << 4)
 }
 
 #[no_mangle]

@@ -265,6 +265,40 @@ pub enum IrInst {
         dst: u8,
         src: u8,
     },
+    /// 3-operand scalar/packed FP op (`dst = lhs op rhs`), maps to 1-ins VEX on AVX2.
+    XmmFpBin3 {
+        op: FpBinOp,
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        elem: SimdElem,
+        packed: bool,
+    },
+    /// 3-operand packed integer ADD/SUB (`dst = lhs ± rhs`), maps to 1-ins VEX on AVX2.
+    XmmIntBin3 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        elem: SimdElem,
+        is_sub: bool,
+    },
+    /// 3-operand bitwise SIMD (`AndNot`: `dst = (!lhs) & rhs`, matches `VPANDN` and `BIC`).
+    XmmBit3 {
+        op: SimdBitOp,
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    /// Fused multiply-add/sub (`dst = acc + lhs * rhs`, or `acc - lhs * rhs` if `negate_prod`).
+    XmmFma {
+        dst: u8,
+        acc: u8,
+        lhs: u8,
+        rhs: u8,
+        elem: SimdElem,
+        packed: bool,
+        negate_prod: bool,
+    },
     ReadSysReg {
         dst: u8,
         sys: SysReg,

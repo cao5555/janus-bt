@@ -16,6 +16,7 @@ extern "C" {
 #define A2X_CAP_AVX2  (1u << 1)
 #define A2X_CAP_LSE   (1u << 2)
 #define A2X_CAP_FLAGM (1u << 3)
+#define A2X_CAP_FMA   (1u << 4)
 
 typedef struct A2xEngine A2xEngine;
 typedef struct A2xCpuState A2xCpuState;

@@ -1633,7 +1633,7 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         return Ok(());
     }
 
-    // 25. Scalar FP FMUL/FDIV/FADD/FSUB
+    // 25. Scalar FP FMUL/FDIV/FADD/FSUB (3-operand IR -> 1-ins VEX on AVX2, aliasing-safe SSE2)
     if (w & 0xFFA0_0C00) == 0x1E20_0800 {
         let op_code = (w >> 12) & 0xF;
         let is_f64 = ((w >> 22) & 1) != 0;
@@ -1645,41 +1645,39 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             3 => FpBinOp::Sub,
             _ => return Err(format!("unsupported scalar FP op={op_code} at 0x{va:x}")),
         };
-        if rd == rn {
-            insts.push(IrInst::XmmFpBin {
-                op,
-                dst: rd,
-                src: XmmSrc::Reg(rm),
-                elem,
-                packed: false,
-            });
-        } else if rd == rm && matches!(op, FpBinOp::Add | FpBinOp::Mul) {
-            insts.push(IrInst::XmmFpBin {
-                op,
-                dst: rd,
-                src: XmmSrc::Reg(rn),
-                elem,
-                packed: false,
-            });
-        } else if rd != rm {
-            insts.push(IrInst::XmmMov {
-                dst: rd,
-                src: XmmSrc::Reg(rn),
-                elem,
-            });
-            insts.push(IrInst::XmmFpBin {
-                op,
-                dst: rd,
-                src: XmmSrc::Reg(rm),
-                elem,
-                packed: false,
-            });
-        } else {
-            // rd == rm and non-commutative (FSUB/FDIV): stage rn in scratch not needed if we keep XmmFpBin simple
-            // Use V30? Better: return explicit error if rare non-commutative aliasing occurs.
-            return Err(format!("unsupported non-commutative FP rd==rm aliasing at 0x{va:x}"));
-        }
+        insts.push(IrInst::XmmFpBin3 {
+            op,
+            dst: rd,
+            lhs: rn,
+            rhs: rm,
+            elem,
+            packed: false,
+        });
         return Ok(());
+    }
+
+    // 25b. Scalar FP FMADD/FMSUB (Sd/Dd)
+    if (w & 0xFF20_0000) == 0x1F00_0000 {
+        let ftype = (w >> 22) & 3;
+        if ftype == 0 || ftype == 1 {
+            let elem = if ftype == 1 {
+                SimdElem::F64
+            } else {
+                SimdElem::F32
+            };
+            let negate_prod = ((w >> 15) & 1) != 0;
+            let ra = ((w >> 10) & 31) as u8;
+            insts.push(IrInst::XmmFma {
+                dst: rd,
+                acc: ra,
+                lhs: rn,
+                rhs: rm,
+                elem,
+                packed: false,
+                negate_prod,
+            });
+            return Ok(());
+        }
     }
 
     // 26. Scalar FP FSQRT / FMOV / FCVT
@@ -1922,29 +1920,30 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         });
         return Ok(());
     }
-    // BIC.8B/16B Vd, Vn, Vm (Vd = Vn & ~Vm)
+    // BIC.8B/16B Vd, Vn, Vm (Vd = Vn & ~Vm -> XmmBit3 AndNot: (!lhs) & rhs)
     if (w & 0xBFE0_FC00) == 0x0E60_1C00 {
-        if rd == rm {
-            // 1-ins PANDN dst, src: (!dst) & src
-            insts.push(IrInst::XmmBit {
-                op: SimdBitOp::AndNot,
-                dst: rd,
-                src: XmmSrc::Reg(rn),
-            });
-        } else if rd != rn {
-            insts.push(IrInst::XmmMov {
-                dst: rd,
-                src: XmmSrc::Reg(rm),
-                elem: SimdElem::Bits128,
-            });
-            insts.push(IrInst::XmmBit {
-                op: SimdBitOp::AndNot,
-                dst: rd,
-                src: XmmSrc::Reg(rn),
-            });
-        } else {
-            return Err(format!("unsupported NEON BIC rd==rn aliasing at 0x{va:x}"));
-        }
+        insts.push(IrInst::XmmBit3 {
+            op: SimdBitOp::AndNot,
+            dst: rd,
+            lhs: rm,
+            rhs: rn,
+        });
+        return Ok(());
+    }
+    // NEON FMLA/FMLS (.2S/.4S/.2D)
+    if (w & 0xBF20_FC00) == 0x0E20_CC00 {
+        let negate_prod = ((w >> 23) & 1) != 0;
+        let is_f64 = ((w >> 22) & 1) != 0;
+        let elem = if is_f64 { SimdElem::F64 } else { SimdElem::F32 };
+        insts.push(IrInst::XmmFma {
+            dst: rd,
+            acc: rd,
+            lhs: rn,
+            rhs: rm,
+            elem,
+            packed: true,
+            negate_prod,
+        });
         return Ok(());
     }
     if (w & 0xBFA0_FC00) == 0x0E20_D400
@@ -1961,30 +1960,14 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             0x2E20_FC00 => FpBinOp::Div,
             _ => return Err(format!("unsupported NEON FP 0x{w:08x} at 0x{va:x}")),
         };
-        if rd == rm && matches!(op, FpBinOp::Add | FpBinOp::Mul) {
-            insts.push(IrInst::XmmFpBin {
-                op,
-                dst: rd,
-                src: XmmSrc::Reg(rn),
-                elem,
-                packed: true,
-            });
-        } else {
-            if rd != rn {
-                insts.push(IrInst::XmmMov {
-                    dst: rd,
-                    src: XmmSrc::Reg(rn),
-                    elem: SimdElem::Bits128,
-                });
-            }
-            insts.push(IrInst::XmmFpBin {
-                op,
-                dst: rd,
-                src: XmmSrc::Reg(rm),
-                elem,
-                packed: true,
-            });
-        }
+        insts.push(IrInst::XmmFpBin3 {
+            op,
+            dst: rd,
+            lhs: rn,
+            rhs: rm,
+            elem,
+            packed: true,
+        });
         return Ok(());
     }
     if (w & 0xDF20_FC00) == 0x4E20_8400 {
@@ -1996,28 +1979,13 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             2 => SimdElem::I32,
             _ => SimdElem::I64,
         };
-        if rd == rm && !is_sub {
-            insts.push(IrInst::XmmIntBin {
-                dst: rd,
-                src: XmmSrc::Reg(rn),
-                elem,
-                is_sub: false,
-            });
-        } else {
-            if rd != rn {
-                insts.push(IrInst::XmmMov {
-                    dst: rd,
-                    src: XmmSrc::Reg(rn),
-                    elem: SimdElem::Bits128,
-                });
-            }
-            insts.push(IrInst::XmmIntBin {
-                dst: rd,
-                src: XmmSrc::Reg(rm),
-                elem,
-                is_sub,
-            });
-        }
+        insts.push(IrInst::XmmIntBin3 {
+            dst: rd,
+            lhs: rn,
+            rhs: rm,
+            elem,
+            is_sub,
+        });
         return Ok(());
     }
     if (w & 0xBFE0_FC00) == 0x0EA0_1C00 {
@@ -2028,72 +1996,32 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
                 src: XmmSrc::Reg(rn),
                 elem: SimdElem::Bits128,
             });
-        } else if rd == rm {
-            insts.push(IrInst::XmmBit {
-                op: SimdBitOp::Or,
-                dst: rd,
-                src: XmmSrc::Reg(rn),
-            });
         } else {
-            if rd != rn {
-                insts.push(IrInst::XmmMov {
-                    dst: rd,
-                    src: XmmSrc::Reg(rn),
-                    elem: SimdElem::Bits128,
-                });
-            }
-            insts.push(IrInst::XmmBit {
+            insts.push(IrInst::XmmBit3 {
                 op: SimdBitOp::Or,
                 dst: rd,
-                src: XmmSrc::Reg(rm),
+                lhs: rn,
+                rhs: rm,
             });
         }
         return Ok(());
     }
     if (w & 0xBFE0_FC00) == 0x0E20_1C00 {
-        if rd == rm {
-            insts.push(IrInst::XmmBit {
-                op: SimdBitOp::And,
-                dst: rd,
-                src: XmmSrc::Reg(rn),
-            });
-        } else {
-            if rd != rn {
-                insts.push(IrInst::XmmMov {
-                    dst: rd,
-                    src: XmmSrc::Reg(rn),
-                    elem: SimdElem::Bits128,
-                });
-            }
-            insts.push(IrInst::XmmBit {
-                op: SimdBitOp::And,
-                dst: rd,
-                src: XmmSrc::Reg(rm),
-            });
-        }
+        insts.push(IrInst::XmmBit3 {
+            op: SimdBitOp::And,
+            dst: rd,
+            lhs: rn,
+            rhs: rm,
+        });
         return Ok(());
     }
     if (w & 0xBFE0_FC00) == 0x2E20_1C00 {
-        if rd == rm {
-            insts.push(IrInst::XmmBit {
-                op: SimdBitOp::Xor,
-                dst: rd,
-                src: XmmSrc::Reg(rn),
-            });
-        } else {
-            if rd != rn {
-                insts.push(IrInst::XmmMov {
-                    dst: rd,
-                    src: XmmSrc::Reg(rn),
-                    elem: SimdElem::Bits128,
-                });
-            }
-            insts.push(IrInst::XmmBit {
-                op: SimdBitOp::Xor,
-                dst: rd,
-                src: XmmSrc::Reg(rm),
-            });
-        }
+        insts.push(IrInst::XmmBit3 {
+            op: SimdBitOp::Xor,
+            dst: rd,
+            lhs: rn,
+            rhs: rm,
+        });
         return Ok(());
     }
 

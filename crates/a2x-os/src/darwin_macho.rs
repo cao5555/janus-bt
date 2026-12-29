@@ -557,8 +557,17 @@ mod tests {
             assert!(mapped.write_u64_at_mapped_va(got_va, canary_ptr));
         }
 
-        // Audit Win64 ABI x86_64 encoding for ALL 5 real Apple clang -O3 kernels!
+        // Audit Win64 ABI x86_64 encoding (both SSE2 and AVX2+FMA3) for ALL 5 real Apple clang -O3 kernels!
         let eng_audit = ExecutionEngine::new(EngineConfig::default());
+        let eng_avx = ExecutionEngine::new(EngineConfig {
+            caps: a2x_core::caps::TargetCaps {
+                has_avx2: true,
+                has_fma: true,
+                ..a2x_core::caps::TargetCaps::detect_host()
+            },
+            ..EngineConfig::default()
+        });
+        let mut total_vex = 0usize;
         for (name, va) in [
             ("_crc32_calc", crc_fn),
             ("_sha256_block", sha_fn),
@@ -572,7 +581,15 @@ mod tests {
             let n = verify_x86_64_encoding(&win_x64.code)
                 .unwrap_or_else(|e| panic!("Win64 invalid encoding in {name}: {e}"));
             assert!(n > 10, "{name} Win64 code suspiciously short");
+
+            let (avx_x64, _) = eng_avx
+                .compile_arm64_to_x86_64(mapped.image(), mapped.guest_base, va, X86HostAbi::Win64)
+                .unwrap_or_else(|e| panic!("Win64 AVX2/FMA3 compile {name} failed: {e}"));
+            verify_x86_64_encoding(&avx_x64.code)
+                .unwrap_or_else(|e| panic!("Win64 AVX2/FMA3 invalid encoding in {name}: {e}"));
+            total_vex += avx_x64.vex_insts_emitted;
         }
+        assert!(total_vex > 0, "expected VEX/FMA3 instructions emitted across real Mach-O kernels");
 
         let empty_thunks = HashMap::new();
         let mut cache = HashMap::new();

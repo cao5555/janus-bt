@@ -103,6 +103,290 @@ struct X64CallSlowStub {
     depth_exceeded_disp: usize,
 }
 
+#[derive(Default)]
+struct RegRemapPlan {
+    gpr_remaps: Vec<(u8, u8, u8)>, // (canonical_u, hot_h, host_hr)
+    xmm_remaps: Vec<(u8, u8, u8)>, // (canonical_u, hot_h, host_hx)
+}
+
+fn tally_addr(addr: MemAddr, gpr_uses: &mut [u32; 32], gpr_score: &mut [u32; 32], w: u32) {
+    if let Some(b) = addr.base {
+        if b < 32 {
+            gpr_uses[b as usize] += 1;
+            gpr_score[b as usize] += w;
+        }
+    }
+    if let Some(i) = addr.index {
+        if i < 32 {
+            gpr_uses[i as usize] += 1;
+            gpr_score[i as usize] += w;
+        }
+    }
+}
+
+fn tally_op(op: Operand, gpr_uses: &mut [u32; 32], gpr_score: &mut [u32; 32], w: u32) {
+    match op {
+        Operand::Reg(r) if r < 32 => {
+            gpr_uses[r as usize] += 1;
+            gpr_score[r as usize] += w;
+        }
+        Operand::Mem(a) => tally_addr(a, gpr_uses, gpr_score, w),
+        _ => {}
+    }
+}
+
+fn tally_xsrc(
+    src: XmmSrc,
+    gpr_uses: &mut [u32; 32],
+    gpr_score: &mut [u32; 32],
+    xmm_uses: &mut [u32; 32],
+    xmm_score: &mut [u32; 32],
+    w: u32,
+) {
+    match src {
+        XmmSrc::Reg(v) if v < 32 => {
+            xmm_uses[v as usize] += 1;
+            xmm_score[v as usize] += w;
+        }
+        XmmSrc::Mem(a) => tally_addr(a, gpr_uses, gpr_score, w),
+        _ => {}
+    }
+}
+
+fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
+    if region.arch != GuestArch::Arm64 {
+        return RegRemapPlan::default();
+    }
+    let n = region.blocks.len();
+    let mut in_loop = vec![false; n];
+    for (idx, bb) in region.blocks.iter().enumerate() {
+        let mut mark = |t: usize| {
+            if t <= idx {
+                for slot in &mut in_loop[t..=idx] {
+                    *slot = true;
+                }
+            }
+        };
+        match bb.term {
+            Terminator::Branch { target } => mark(target),
+            Terminator::CondBranch {
+                target,
+                fallthrough,
+                ..
+            }
+            | Terminator::CbzBranch {
+                target,
+                fallthrough,
+                ..
+            } => {
+                mark(target);
+                mark(fallthrough);
+            }
+            _ => {}
+        }
+    }
+
+    let mut gpr_uses = [0u32; 32];
+    let mut gpr_score = [0u32; 32];
+    let mut xmm_uses = [0u32; 32];
+    let mut xmm_score = [0u32; 32];
+
+    let ug = |r: u8, u: &mut [u32; 32], s: &mut [u32; 32], w: u32| {
+        if r < 32 {
+            u[r as usize] += 1;
+            s[r as usize] += w;
+        }
+    };
+
+    for (idx, bb) in region.blocks.iter().enumerate() {
+        let w = if in_loop[idx] { 16u32 } else { 1u32 };
+        for inst in &bb.insts {
+            match *inst {
+                IrInst::GuestPc(_) | IrInst::Nop | IrInst::Fence => {}
+                IrInst::ReadSysReg { dst, .. } => ug(dst, &mut gpr_uses, &mut gpr_score, w),
+                IrInst::Mov { dst, src, .. } | IrInst::MovZx { dst, src, .. } | IrInst::MovSx { dst, src, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    tally_op(src, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::Lea { dst, addr, .. } | IrInst::Load { dst, addr, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    tally_addr(addr, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::Store { addr, src, .. } => {
+                    tally_addr(addr, &mut gpr_uses, &mut gpr_score, w);
+                    tally_op(src, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::LoadPostIdx { dst, base, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    ug(base, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::StorePostIdx { base, src, .. } => {
+                    ug(base, &mut gpr_uses, &mut gpr_score, w);
+                    tally_op(src, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::Alu { dst, src, .. }
+                | IrInst::CMov { dst, src, .. }
+                | IrInst::Rotate { dst, count: src, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    tally_op(src, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::Alu3 { dst, lhs, rhs, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    ug(lhs, &mut gpr_uses, &mut gpr_score, w);
+                    tally_op(rhs, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::Alu3Shifted { dst, lhs, rhs, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    ug(lhs, &mut gpr_uses, &mut gpr_score, w);
+                    ug(rhs, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::CondSelect { dst, t_reg, f_reg, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    ug(t_reg, &mut gpr_uses, &mut gpr_score, w);
+                    ug(f_reg, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::Msub { dst, mul_lhs, mul_rhs, minuend: acc, .. }
+                | IrInst::Madd { dst, mul_lhs, mul_rhs, addend: acc, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    ug(mul_lhs, &mut gpr_uses, &mut gpr_score, w);
+                    ug(mul_rhs, &mut gpr_uses, &mut gpr_score, w);
+                    ug(acc, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::MulHigh { dst, lhs, rhs, .. } | IrInst::Div3 { dst, lhs, rhs, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    ug(lhs, &mut gpr_uses, &mut gpr_score, w);
+                    ug(rhs, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::AluMem { dst_mem, src, .. } => {
+                    tally_addr(dst_mem, &mut gpr_uses, &mut gpr_score, w);
+                    tally_op(src, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::Neg { dst, .. }
+                | IrInst::Not { dst, .. }
+                | IrInst::SetCc { dst, .. }
+                | IrInst::Bswap { dst, .. } => ug(dst, &mut gpr_uses, &mut gpr_score, w),
+                IrInst::Cmp { lhs, rhs, .. }
+                | IrInst::Test { lhs, rhs, .. }
+                | IrInst::CondCmp { lhs, rhs, .. } => {
+                    ug(lhs, &mut gpr_uses, &mut gpr_score, w);
+                    tally_op(rhs, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::CmpMem { lhs_mem, rhs, .. } | IrInst::TestMem { lhs_mem, rhs, .. } => {
+                    tally_addr(lhs_mem, &mut gpr_uses, &mut gpr_score, w);
+                    tally_op(rhs, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::BitScan { dst, src, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    tally_op(src, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::Xchg { a, b, .. } => {
+                    ug(a, &mut gpr_uses, &mut gpr_score, w);
+                    ug(b, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::SignExtendA { .. } => {
+                    ug(REG_RAX, &mut gpr_uses, &mut gpr_score, w);
+                    ug(REG_RDX, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::XmmMov { dst, src, .. }
+                | IrInst::XmmFpBin { dst, src, .. }
+                | IrInst::XmmSqrt { dst, src, .. }
+                | IrInst::XmmIntBin { dst, src, .. }
+                | IrInst::XmmBit { dst, src, .. }
+                | IrInst::XmmPshufd { dst, src, .. }
+                | IrInst::XmmCmpEq { dst, src, .. } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    tally_xsrc(src, &mut gpr_uses, &mut gpr_score, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmStore { addr, src, .. } => {
+                    tally_addr(addr, &mut gpr_uses, &mut gpr_score, w);
+                    ug(src, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmCmp { lhs, rhs, .. } => {
+                    ug(lhs, &mut xmm_uses, &mut xmm_score, w);
+                    tally_xsrc(rhs, &mut gpr_uses, &mut gpr_score, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmCmpEqZero { dst, src, .. }
+                | IrInst::XmmZeroExt { dst, src, .. }
+                | IrInst::XmmPairAddU64 { dst, src }
+                | IrInst::CvtFpToFp { dst_xmm: dst, src_xmm: src, .. } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    ug(src, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmInsertLaneMem { dst, addr, .. } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    tally_addr(addr, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::XmmFpBin3 { dst, lhs, rhs, .. }
+                | IrInst::XmmIntBin3 { dst, lhs, rhs, .. }
+                | IrInst::XmmBit3 { dst, lhs, rhs, .. } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    ug(lhs, &mut xmm_uses, &mut xmm_score, w);
+                    ug(rhs, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmFma { dst, acc, lhs, rhs, .. } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    ug(acc, &mut xmm_uses, &mut xmm_score, w);
+                    ug(lhs, &mut xmm_uses, &mut xmm_score, w);
+                    ug(rhs, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::CvtIntToFp { dst_xmm, src_gpr, .. }
+                | IrInst::GprToXmm { dst_xmm, src_gpr, .. } => {
+                    ug(dst_xmm, &mut xmm_uses, &mut xmm_score, w);
+                    ug(src_gpr, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::CvtFpToInt { dst_gpr, src_xmm, .. }
+                | IrInst::XmmToGpr { dst_gpr, src_xmm, .. } => {
+                    ug(dst_gpr, &mut gpr_uses, &mut gpr_score, w);
+                    ug(src_xmm, &mut xmm_uses, &mut xmm_score, w);
+                }
+                _ => {}
+            }
+        }
+        match bb.term {
+            Terminator::CbzBranch { reg, .. }
+            | Terminator::IndirectBranch { reg }
+            | Terminator::Arm64Return { reg } => ug(reg, &mut gpr_uses, &mut gpr_score, w),
+            Terminator::IndirectMemBranch { addr } => {
+                tally_addr(addr, &mut gpr_uses, &mut gpr_score, w);
+            }
+            _ => {}
+        }
+    }
+
+    let free_gprs: Vec<(u8, u8)> = PINNED_GPRS
+        .iter()
+        .copied()
+        .filter(|&(u, _)| gpr_uses[u as usize] == 0)
+        .collect();
+    let mut hot_gprs: Vec<(u32, u8)> = (10u8..=29)
+        .filter(|&h| gpr_score[h as usize] >= 4)
+        .map(|h| (gpr_score[h as usize], h))
+        .collect();
+    hot_gprs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let gpr_remaps: Vec<(u8, u8, u8)> = free_gprs
+        .into_iter()
+        .zip(hot_gprs)
+        .map(|((u, hr), (_, h))| (u, h, hr))
+        .collect();
+
+    let free_xmms: Vec<u8> = (0u8..14).filter(|&u| xmm_uses[u as usize] == 0).collect();
+    let mut hot_xmms: Vec<(u32, u8)> = (14u8..32)
+        .filter(|&h| xmm_score[h as usize] >= 4)
+        .map(|h| (xmm_score[h as usize], h))
+        .collect();
+    hot_xmms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let xmm_remaps: Vec<(u8, u8, u8)> = free_xmms
+        .into_iter()
+        .zip(hot_xmms)
+        .map(|(u, (_, h))| (u, h, u))
+        .collect();
+
+    RegRemapPlan {
+        gpr_remaps,
+        xmm_remaps,
+    }
+}
+
 impl X86_64Backend {
     pub fn compile_with_abi(
         &self,
@@ -128,14 +412,44 @@ impl X86_64Backend {
         abi: X86HostAbi,
     ) -> Result<CompiledCode, String> {
         let is_arm64 = region.arch == GuestArch::Arm64;
+        let remap = compute_remap_plan(region);
+        let mut gpr_map = [None; 32];
+        for &(g, h) in &PINNED_GPRS {
+            gpr_map[g as usize] = Some(h);
+        }
+        if is_arm64 {
+            gpr_map[31] = Some(R15);
+        } else {
+            gpr_map[10] = Some(R15);
+        }
+        for &(u, h, hr) in &remap.gpr_remaps {
+            gpr_map[u as usize] = None;
+            gpr_map[h as usize] = Some(hr);
+        }
+        let mut xmm_map = [None; 32];
+        for v in 0..14u8 {
+            xmm_map[v as usize] = Some(v);
+        }
+        for &(u, h, hx) in &remap.xmm_remaps {
+            xmm_map[u as usize] = None;
+            xmm_map[h as usize] = Some(hx);
+        }
+        let remapped_count = remap.gpr_remaps.len() + remap.xmm_remaps.len();
+
         let mut em = X64Emitter {
             code: Vec::with_capacity(1024),
             side_table: Vec::new(),
             patch_sites: Vec::new(),
             is_arm64,
+            has_avx2: opts.caps.has_avx2,
+            has_fma: opts.caps.has_fma,
+            gpr_map,
+            xmm_map,
+            remap,
             tso_plain_loads: 0,
             addr_modes_fused: 0,
             imm_shifts_emitted: 0,
+            vex_insts_emitted: 0,
         };
 
         // --- Prologue ---
@@ -184,6 +498,7 @@ impl X86_64Backend {
         }
 
         let body_entry_offset = em.code.len();
+        em.emit_remap_enter();
         let mut bb_offsets = vec![0usize; region.blocks.len()];
         let mut fixups: Vec<Rel32Fixup> = Vec::new();
         let mut epi_fixups: Vec<LabelFixup> = Vec::new();
@@ -266,6 +581,7 @@ impl X86_64Backend {
                     }
                 }
                 Terminator::DirectBranchExt { target_va } => {
+                    em.emit_remap_exit();
                     let patch_off = em.code.len() as u32;
                     em.nop5(); // 5-byte patch slot -> E9 rel32 target_body
                     em.patch_sites.push(DirectPatchSite {
@@ -283,6 +599,7 @@ impl X86_64Backend {
                     ret_va,
                     fallthrough,
                 } => {
+                    em.emit_remap_exit();
                     // Shadow-RAS depth guard (64 KiB = 4096 nested 16B CALL/ret_va frames).
                     em.mov_load_rm(Width::B64, RCX, RBP, OFF_X64_HOST_SP as i32);
                     em.alu_rr(true, AluBinOp::Sub, RCX, RSP);
@@ -298,6 +615,7 @@ impl X86_64Backend {
                         is_call: true,
                     });
                     em.add_r64_imm32(RSP, 8);
+                    em.emit_remap_enter();
                     if fallthrough != idx + 1 {
                         let foff = em.jmp_rel32_placeholder();
                         fixups.push(Rel32Fixup {
@@ -313,6 +631,7 @@ impl X86_64Backend {
                 }
                 Terminator::IndirectBranch { reg } => {
                     em.load_guest_gpr_into(RAX, reg, Width::B64);
+                    em.emit_remap_exit();
                     ibc_fixups.push(LabelFixup {
                         disp_off: em.jmp_rel32_placeholder(),
                     });
@@ -320,11 +639,13 @@ impl X86_64Backend {
                 Terminator::IndirectMemBranch { addr } => {
                     em.emit_addr(RDX, addr);
                     em.mov_load_rm(Width::B64, RAX, RDX, 0);
+                    em.emit_remap_exit();
                     ibc_fixups.push(LabelFixup {
                         disp_off: em.jmp_rel32_placeholder(),
                     });
                 }
                 Terminator::Return => {
+                    em.emit_remap_exit();
                     em.mov_r_imm64(RAX, 0);
                     em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
                     em.mov_r_imm64(RCX, EXIT_RETURN as u64);
@@ -337,6 +658,7 @@ impl X86_64Backend {
                 }
                 Terminator::Arm64Return { reg } => {
                     em.load_guest_gpr_into(RAX, reg, Width::B64);
+                    em.emit_remap_exit();
                     em.cmp_r64_rm64(RSP, RBP, OFF_X64_HOST_SP as i32);
                     ras_miss_fixups.push(LabelFixup {
                         disp_off: em.jcc_rel32_placeholder(4 /* E */),
@@ -348,6 +670,7 @@ impl X86_64Backend {
                     em.emit_u8(0xC3); // hardware x86_64 RET (RSB predicted)
                 }
                 Terminator::Exit { next_rip, reason } => {
+                    em.emit_remap_exit();
                     em.mov_r_imm64(RAX, next_rip);
                     em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
                     em.mov_r_imm64(RCX, reason as u64);
@@ -481,6 +804,8 @@ impl X86_64Backend {
             licm_consts_hoisted: 0,
             ea_cse_hits: 0,
             arm64_insts_reordered: 0,
+            x64_regs_remapped: remapped_count,
+            vex_insts_emitted: em.vex_insts_emitted,
         })
     }
 }
@@ -490,29 +815,58 @@ struct X64Emitter {
     side_table: Vec<SideTableEntry>,
     patch_sites: Vec<DirectPatchSite>,
     is_arm64: bool,
+    has_avx2: bool,
+    has_fma: bool,
+    gpr_map: [Option<u8>; 32],
+    xmm_map: [Option<u8>; 32],
+    remap: RegRemapPlan,
     tso_plain_loads: usize,
     addr_modes_fused: usize,
     imm_shifts_emitted: usize,
+    vex_insts_emitted: usize,
 }
 
 impl X64Emitter {
     fn pinned_gpr(&self, g: u8) -> Option<u8> {
-        for &(gr, hr) in &PINNED_GPRS {
-            if gr == g {
-                return Some(hr);
-            }
+        if g < 32 {
+            self.gpr_map[g as usize]
+        } else {
+            None
         }
-        if self.is_arm64 && g == 31 {
-            return Some(R15);
-        }
-        if !self.is_arm64 && g == 10 {
-            return Some(R15);
-        }
-        None
     }
 
     fn pinned_xmm(&self, v: u8) -> Option<u8> {
-        if v < 14 { Some(v) } else { None }
+        if v < 32 {
+            self.xmm_map[v as usize]
+        } else {
+            None
+        }
+    }
+
+    fn emit_remap_enter(&mut self) {
+        let gprs = self.remap.gpr_remaps.clone();
+        for (u, h, hr) in gprs {
+            self.mov_store_mr(Width::B64, RBP, arm64_reg_offset(u), hr);
+            self.mov_load_rm(Width::B64, hr, RBP, arm64_reg_offset(h));
+        }
+        let xmms = self.remap.xmm_remaps.clone();
+        for (u, h, hx) in xmms {
+            self.movups_store_mem(RBP, arm64_xmm_offset(u), hx);
+            self.movups_load_mem(hx, RBP, arm64_xmm_offset(h));
+        }
+    }
+
+    fn emit_remap_exit(&mut self) {
+        let gprs = self.remap.gpr_remaps.clone();
+        for (u, h, hr) in gprs {
+            self.mov_store_mr(Width::B64, RBP, arm64_reg_offset(h), hr);
+            self.mov_load_rm(Width::B64, hr, RBP, arm64_reg_offset(u));
+        }
+        let xmms = self.remap.xmm_remaps.clone();
+        for (u, h, hx) in xmms {
+            self.movups_store_mem(RBP, arm64_xmm_offset(h), hx);
+            self.movups_load_mem(hx, RBP, arm64_xmm_offset(u));
+        }
     }
 
     fn load_guest_gpr(&mut self, scratch: u8, g: u8, w: Width) -> u8 {
@@ -1561,6 +1915,198 @@ impl X64Emitter {
                     self.store_xmm(dst, d_hx, SimdElem::Bits128);
                 }
             }
+            IrInst::XmmFpBin3 {
+                op,
+                dst,
+                lhs,
+                rhs,
+                elem,
+                packed,
+            } => {
+                let load_elem = if packed { SimdElem::Bits128 } else { elem };
+                let is_f64 = matches!(elem, SimdElem::F64);
+                let opc = match op {
+                    FpBinOp::Add => 0x58,
+                    FpBinOp::Sub => 0x5C,
+                    FpBinOp::Mul => 0x59,
+                    FpBinOp::Div => 0x5E,
+                };
+                let l_hx = self.load_xmm(XSCR0, lhs, load_elem);
+                let r_hx = self.load_xmm(XSCR1, rhs, load_elem);
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                if self.has_avx2 {
+                    let pp = match (packed, is_f64) {
+                        (true, false) => 0,
+                        (true, true) => 1,
+                        (false, false) => 2,
+                        (false, true) => 3,
+                    };
+                    self.vex3_rr(false, false, 1, pp, d_hx, l_hx, r_hx, opc);
+                    if self.pinned_xmm(dst).is_none() {
+                        self.store_xmm(dst, d_hx, load_elem);
+                    }
+                } else {
+                    let prefix = match (packed, is_f64) {
+                        (false, false) => Some(0xF3),
+                        (false, true) => Some(0xF2),
+                        (true, false) => None,
+                        (true, true) => Some(0x66),
+                    };
+                    let work = if d_hx == r_hx { XSCR0 } else { d_hx };
+                    if work != l_hx {
+                        self.copy_xmm(work, l_hx, load_elem);
+                    }
+                    self.sse_rr(prefix, opc, work, r_hx);
+                    if work != d_hx {
+                        self.copy_xmm(d_hx, work, load_elem);
+                    }
+                    if self.pinned_xmm(dst).is_none() {
+                        self.store_xmm(dst, d_hx, load_elem);
+                    }
+                }
+            }
+            IrInst::XmmIntBin3 {
+                dst,
+                lhs,
+                rhs,
+                elem,
+                is_sub,
+            } => {
+                let opc = match (is_sub, elem) {
+                    (false, SimdElem::I8) => 0xFC,
+                    (false, SimdElem::I16) => 0xFD,
+                    (false, SimdElem::I32) => 0xFE,
+                    (false, _) => 0xD4,
+                    (true, SimdElem::I8) => 0xF8,
+                    (true, SimdElem::I16) => 0xF9,
+                    (true, SimdElem::I32) => 0xFA,
+                    (true, _) => 0xFB,
+                };
+                let l_hx = self.load_xmm(XSCR0, lhs, SimdElem::Bits128);
+                let r_hx = self.load_xmm(XSCR1, rhs, SimdElem::Bits128);
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                if self.has_avx2 {
+                    self.vex3_rr(false, false, 1, 1, d_hx, l_hx, r_hx, opc);
+                    if self.pinned_xmm(dst).is_none() {
+                        self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                    }
+                } else {
+                    let work = if d_hx == r_hx { XSCR0 } else { d_hx };
+                    if work != l_hx {
+                        self.movups_rr(work, l_hx);
+                    }
+                    self.sse_rr(Some(0x66), opc, work, r_hx);
+                    if work != d_hx {
+                        self.movups_rr(d_hx, work);
+                    }
+                    if self.pinned_xmm(dst).is_none() {
+                        self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                    }
+                }
+            }
+            IrInst::XmmBit3 { op, dst, lhs, rhs } => {
+                let opc = match op {
+                    SimdBitOp::And => 0xDB,
+                    SimdBitOp::Or => 0xEB,
+                    SimdBitOp::Xor => 0xEF,
+                    SimdBitOp::AndNot => 0xDF, // (!lhs) & rhs
+                };
+                let l_hx = self.load_xmm(XSCR0, lhs, SimdElem::Bits128);
+                let r_hx = self.load_xmm(XSCR1, rhs, SimdElem::Bits128);
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                if self.has_avx2 {
+                    self.vex3_rr(false, false, 1, 1, d_hx, l_hx, r_hx, opc);
+                    if self.pinned_xmm(dst).is_none() {
+                        self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                    }
+                } else {
+                    let work = if d_hx == r_hx { XSCR0 } else { d_hx };
+                    if work != l_hx {
+                        self.movups_rr(work, l_hx);
+                    }
+                    self.sse_rr(Some(0x66), opc, work, r_hx);
+                    if work != d_hx {
+                        self.movups_rr(d_hx, work);
+                    }
+                    if self.pinned_xmm(dst).is_none() {
+                        self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                    }
+                }
+            }
+            IrInst::XmmFma {
+                dst,
+                acc,
+                lhs,
+                rhs,
+                elem,
+                packed,
+                negate_prod,
+            } => {
+                let load_elem = if packed { SimdElem::Bits128 } else { elem };
+                let is_f64 = matches!(elem, SimdElem::F64);
+                let opc_231 = match (packed, negate_prod) {
+                    (true, false) => 0xB8,  // VFMADD231PS/PD
+                    (true, true) => 0xBC,   // VFNMADD231PS/PD
+                    (false, false) => 0xB9, // VFMADD231SS/SD
+                    (false, true) => 0xBD,  // VFNMADD231SS/SD
+                };
+                if self.has_fma {
+                    if dst == acc {
+                        if let Some(d_hx) = self.pinned_xmm(dst) {
+                            let l_hx = self.load_xmm(XSCR0, lhs, load_elem);
+                            let r_hx = self.load_xmm(XSCR1, rhs, load_elem);
+                            self.vex3_rr(is_f64, false, 2, 1, d_hx, l_hx, r_hx, opc_231);
+                            return Ok(());
+                        }
+                    }
+                    if let (Some(l_hx), Some(r_hx)) = (self.pinned_xmm(lhs), self.pinned_xmm(rhs)) {
+                        let a_hx = self.load_xmm(XSCR0, acc, load_elem);
+                        if a_hx != XSCR0 {
+                            self.copy_xmm(XSCR0, a_hx, load_elem);
+                        }
+                        self.vex3_rr(is_f64, false, 2, 1, XSCR0, l_hx, r_hx, opc_231);
+                        self.store_xmm(dst, XSCR0, load_elem);
+                        return Ok(());
+                    }
+                }
+                if self.has_avx2 {
+                    let pp = match (packed, is_f64) {
+                        (true, false) => 0,
+                        (true, true) => 1,
+                        (false, false) => 2,
+                        (false, true) => 3,
+                    };
+                    let l_hx = self.load_xmm(XSCR0, lhs, load_elem);
+                    let r_hx = self.load_xmm(XSCR1, rhs, load_elem);
+                    self.vex3_rr(false, false, 1, pp, XSCR0, l_hx, r_hx, 0x59); // VMUL*
+                    let a_hx = self.load_xmm(XSCR1, acc, load_elem);
+                    let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR1);
+                    let add_opc = if negate_prod { 0x5C } else { 0x58 };
+                    self.vex3_rr(false, false, 1, pp, d_hx, a_hx, XSCR0, add_opc);
+                    if self.pinned_xmm(dst).is_none() {
+                        self.store_xmm(dst, d_hx, load_elem);
+                    }
+                } else {
+                    let prefix = match (packed, is_f64) {
+                        (false, false) => Some(0xF3),
+                        (false, true) => Some(0xF2),
+                        (true, false) => None,
+                        (true, true) => Some(0x66),
+                    };
+                    let l_hx = self.load_xmm(XSCR0, lhs, load_elem);
+                    if l_hx != XSCR0 {
+                        self.copy_xmm(XSCR0, l_hx, load_elem);
+                    }
+                    let r_hx = self.load_xmm(XSCR1, rhs, load_elem);
+                    self.sse_rr(prefix, 0x59, XSCR0, r_hx); // XSCR0 = lhs * rhs
+                    let a_hx = self.load_xmm(XSCR1, acc, load_elem);
+                    if a_hx != XSCR1 {
+                        self.copy_xmm(XSCR1, a_hx, load_elem);
+                    }
+                    self.sse_rr(prefix, if negate_prod { 0x5C } else { 0x58 }, XSCR1, XSCR0);
+                    self.store_xmm(dst, XSCR1, load_elem);
+                }
+            }
             IrInst::CvtIntToFp {
                 dst_xmm,
                 src_gpr,
@@ -2019,6 +2565,36 @@ impl X64Emitter {
         }
         self.rex(false, dst, src, false);
         self.emit_bytes(&[0x0F, opc, modrm(3, dst, src)]);
+    }
+
+    fn vex3_rr(
+        &mut self,
+        w: bool,
+        l: bool,
+        mmmmm: u8,
+        pp: u8,
+        reg: u8,
+        vvvv: u8,
+        rm: u8,
+        opc: u8,
+    ) {
+        let r_inv = (!(reg >> 3)) & 1;
+        let b_inv = (!(rm >> 3)) & 1;
+        let b1 = (r_inv << 7) | 0x40 | (b_inv << 5) | (mmmmm & 0x1F);
+        let b2 = ((w as u8) << 7) | (((!vvvv) & 0xF) << 3) | ((l as u8) << 2) | (pp & 3);
+        self.emit_bytes(&[0xC4, b1, b2, opc, modrm(3, reg, rm)]);
+        self.vex_insts_emitted += 1;
+    }
+
+    fn copy_xmm(&mut self, dst: u8, src: u8, elem: SimdElem) {
+        if dst == src {
+            return;
+        }
+        match elem {
+            SimdElem::F32 | SimdElem::I32 => self.movss_rr(dst, src),
+            SimdElem::F64 | SimdElem::I64 => self.movsd_rr(dst, src),
+            _ => self.movups_rr(dst, src),
+        }
     }
 
     fn movups_rr(&mut self, dst: u8, src: u8) {

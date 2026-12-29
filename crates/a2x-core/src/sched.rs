@@ -351,6 +351,36 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             e.pipe = Pipe::Fp;
             e.latency = 3;
         }
+        IrInst::XmmFpBin3 { dst, lhs, rhs, .. } => {
+            e.xmm_read |= xmm_bit(lhs) | xmm_bit(rhs);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 3;
+        }
+        IrInst::XmmIntBin3 { dst, lhs, rhs, .. } => {
+            e.xmm_read |= xmm_bit(lhs) | xmm_bit(rhs);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 2;
+        }
+        IrInst::XmmBit3 { dst, lhs, rhs, .. } => {
+            e.xmm_read |= xmm_bit(lhs) | xmm_bit(rhs);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 1;
+        }
+        IrInst::XmmFma {
+            dst,
+            acc,
+            lhs,
+            rhs,
+            ..
+        } => {
+            e.xmm_read |= xmm_bit(acc) | xmm_bit(lhs) | xmm_bit(rhs);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 4;
+        }
         IrInst::ReadSysReg { dst, .. } => {
             e.gpr_write |= gpr_bit(dst);
         }

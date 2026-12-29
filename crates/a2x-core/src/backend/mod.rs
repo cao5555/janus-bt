@@ -27,6 +27,8 @@ pub struct CompiledCode {
     pub licm_consts_hoisted: usize,
     pub ea_cse_hits: usize,
     pub arm64_insts_reordered: usize,
+    pub x64_regs_remapped: usize,
+    pub vex_insts_emitted: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

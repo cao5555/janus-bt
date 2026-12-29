@@ -1713,3 +1713,198 @@ fn test_c_ffi_arm64_to_x86_64_win64_and_sysv() {
         a2x_engine_free(eng);
     }
 }
+
+#[test]
+fn test_x86_64_hot_register_remapping_eliminates_spills_and_preserves_caller_regs() {
+    use a2x_core::backend::x86_64::verify_x86_64_encoding;
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::runtime::X86_64Runtime;
+
+    let mut words = vec![0xD503_201Fu32; 64];
+    // 0x1000: caller saves/restores LR, calls hot_loop(0x1080), then adds preserved X6 + X7
+    words[0] = 0xA9BF_7BFD; // stp x29, x30, [sp, #-16]!
+    words[1] = 0x9400_001F; // bl 0x1080
+    words[2] = 0x8B06_0000; // add x0, x0, x6
+    words[3] = 0x8B07_0000; // add x0, x0, x7
+    words[4] = 0xA8C1_7BFD; // ldp x29, x30, [sp], #16
+    words[5] = 0xD65F_03C0; // ret
+
+    // 0x1080 (word index 32): hot_loop using high regs X19, X20, V20, V21; leaves X6, X7, V12 untouched
+    words[32] = 0xD280_0153; // mov x19, #10
+    words[33] = 0xD280_0094; // mov x20, #4
+    words[34] = 0x4EA1_1C34; // mov.16b v20, v1
+    words[35] = 0x4EA2_1C55; // mov.16b v21, v2
+    words[36] = 0x8B14_0273; // add x19, x19, x20
+    words[37] = 0x4E35_CEB4; // fmla.4s v20, v21, v21
+    words[38] = 0xD100_0694; // sub x20, x20, #1
+    words[39] = 0xB5FF_FFB4; // cbnz x20, loop (word 36)
+    words[40] = 0xAA13_03E0; // mov x0, x19
+    words[41] = 0x1E20_3820; // fsub s0, s1, s0 (non-commutative rd == rm)
+    words[42] = 0xD65F_03C0; // ret
+
+    let image = arm64_words_to_bytes(&words);
+
+    // Check hot-register remap count directly on hot_loop
+    let eng = ExecutionEngine::new(EngineConfig::default());
+    let (compiled_hot, _) = eng
+        .compile_arm64_to_x86_64(&image, 0x1000, 0x1080, X86HostAbi::SysV)
+        .expect("hot_loop compile failed");
+    assert!(
+        compiled_hot.x64_regs_remapped >= 4,
+        "expected X19, X20, V20, V21 remapped, got {}",
+        compiled_hot.x64_regs_remapped
+    );
+    verify_x86_64_encoding(&compiled_hot.code).unwrap();
+
+    // Link & execute BOTH caller + remapped hot_loop in one arena round-trip
+    let mut rt = X86_64Runtime::new(EngineConfig::default(), X86HostAbi::SysV).unwrap();
+    let entry_ptr = rt.compile_and_link(&image, 0x1000, 0x1000).unwrap();
+    assert!(rt.direct_patches_applied >= 1);
+    verify_x86_64_encoding(rt.region_code_slice(0x1000).unwrap()).unwrap();
+    verify_x86_64_encoding(rt.region_code_slice(0x1080).unwrap()).unwrap();
+
+    let f4 = |v: f32| -> [u64; 2] {
+        let b = v.to_bits() as u64;
+        [b | (b << 32), b | (b << 32)]
+    };
+
+    let mut gstack = vec![0u8; 4096];
+    let gsp = unsafe { gstack.as_mut_ptr().add(3840) } as u64;
+    let mut arm_st = CpuState::new(0x1000, false);
+    arm_st.set_arm64_reg(6, 0x1111_2222);
+    arm_st.set_arm64_reg(7, 0x3333_4444);
+    arm_st.set_arm64_reg(30, SENTINEL_RETURN_VA);
+    arm_st.set_arm64_reg(31, gsp);
+    arm_st.set_arm64_v(0, [5.0f32.to_bits() as u64, 0]);
+    arm_st.set_arm64_v(1, f4(1.5));
+    arm_st.set_arm64_v(2, f4(2.0));
+    arm_st.set_arm64_v(12, f4(7.5));
+    arm_st.ibc_ptr = rt.ibc_mut_ptr();
+
+    let (base, used) = rt.arena_base_and_used();
+    run_x86_64_arena_roundtrip(base, used, entry_ptr, &mut arm_st);
+
+    assert_eq!(arm_st.arm64_reg(0), 20 + 0x1111_2222 + 0x3333_4444);
+    assert_eq!(arm_st.arm64_reg(6), 0x1111_2222, "caller X6 clobbered by remap");
+    assert_eq!(arm_st.arm64_reg(7), 0x3333_4444, "caller X7 clobbered by remap");
+    assert_eq!(arm_st.arm64_v(12), f4(7.5), "caller V12 clobbered by remap");
+    assert_eq!(arm_st.arm64_v(20), f4(17.5), "remapped V20 FMLA result mismatch");
+    assert_eq!(f32::from_bits(arm_st.arm64_v(0)[0] as u32), -3.5, "FSUB rd==rm mismatch");
+}
+
+#[test]
+fn test_x86_64_avx2_and_fma3_vex_encoding_and_roundtrip_sse2() {
+    use a2x_core::backend::x86_64::verify_x86_64_encoding;
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::caps::TargetCaps;
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+
+    let code = arm64_words_to_bytes(&[
+        0x1F02_0C20, // fmadd s0, s1, s2, s3
+        0x1F46_9CA4, // fmsub d4, d5, d6, d7
+        0x4E22_CC20, // fmla v0.4s, v1.4s, v2.4s
+        0x4EE5_CC83, // fmls v3.2d, v4.2d, v5.2d
+        0x4E28_D4E6, // fadd v6.4s, v7.4s, v8.4s
+        0x1E29_3949, // fsub s9, s10, s9 (rd == rm)
+        0x4EEC_856A, // add v10.2d, v11.2d, v12.2d
+        0x4E6F_1DCD, // bic v13.16b, v14.16b, v15.16b
+        0xD65F_03C0, // ret
+    ]);
+
+    // 1. Audit AVX2 + FMA3 VEX encoding (SysV and Win64)
+    let avx_caps = TargetCaps {
+        has_avx2: true,
+        has_fma: true,
+        ..TargetCaps::detect_host()
+    };
+    let avx_eng = ExecutionEngine::new(EngineConfig {
+        caps: avx_caps,
+        ..EngineConfig::default()
+    });
+    for abi in [X86HostAbi::SysV, X86HostAbi::Win64] {
+        let (compiled, _) = avx_eng
+            .compile_arm64_to_x86_64(&code, 0x1000, 0x1000, abi)
+            .expect("AVX2/FMA3 compile failed");
+        verify_x86_64_encoding(&compiled.code).expect("invalid AVX2/FMA3 encoding");
+        assert!(
+            compiled.vex_insts_emitted >= 8,
+            "expected >= 8 VEX/FMA3 instructions, got {}",
+            compiled.vex_insts_emitted
+        );
+        let mut mnems = Vec::new();
+        let mut dec = Decoder::with_ip(64, &compiled.code, 0, DecoderOptions::NONE);
+        while dec.can_decode() {
+            mnems.push(dec.decode().mnemonic());
+        }
+        assert!(mnems.contains(&Mnemonic::Vfmadd231ss), "missing Vfmadd231ss: {mnems:?}");
+        assert!(mnems.contains(&Mnemonic::Vfnmadd231sd), "missing Vfnmadd231sd: {mnems:?}");
+        assert!(mnems.contains(&Mnemonic::Vfmadd231ps), "missing Vfmadd231ps: {mnems:?}");
+        assert!(mnems.contains(&Mnemonic::Vfnmadd231pd), "missing Vfnmadd231pd: {mnems:?}");
+        assert!(mnems.contains(&Mnemonic::Vaddps), "missing Vaddps: {mnems:?}");
+        assert!(mnems.contains(&Mnemonic::Vsubss), "missing Vsubss: {mnems:?}");
+        assert!(mnems.contains(&Mnemonic::Vpaddq), "missing Vpaddq: {mnems:?}");
+        assert!(mnems.contains(&Mnemonic::Vpandn), "missing Vpandn: {mnems:?}");
+    }
+
+    // 2. Hardware round-trip execution via SSE2 fallback on Apple M6
+    let sse_caps = TargetCaps {
+        has_avx2: false,
+        has_fma: false,
+        ..TargetCaps::detect_host()
+    };
+    let sse_eng = ExecutionEngine::new(EngineConfig {
+        caps: sse_caps,
+        ..EngineConfig::default()
+    });
+    let (sse_code, _) = sse_eng
+        .compile_arm64_to_x86_64(&code, 0x1000, 0x1000, X86HostAbi::SysV)
+        .expect("SSE2 compile failed");
+    verify_x86_64_encoding(&sse_code.code).unwrap();
+
+    let f4 = |a: f32, b: f32, c: f32, d: f32| -> [u64; 2] {
+        [
+            (a.to_bits() as u64) | ((b.to_bits() as u64) << 32),
+            (c.to_bits() as u64) | ((d.to_bits() as u64) << 32),
+        ]
+    };
+    let d2 = |a: f64, b: f64| -> [u64; 2] { [a.to_bits(), b.to_bits()] };
+
+    let mut st = CpuState::new(0x1000, false);
+    st.set_arm64_reg(30, 0xCAFE_0000);
+    st.set_arm64_v(1, f4(2.0, 3.0, 4.0, 5.0));
+    st.set_arm64_v(2, f4(10.0, 20.0, 30.0, 40.0));
+    st.set_arm64_v(3, d2(100.0, 200.0));
+    st.set_arm64_v(4, d2(3.0, 4.0));
+    st.set_arm64_v(5, d2(5.0, 6.0));
+    st.set_arm64_v(6, d2(7.0, 8.0));
+    st.set_arm64_v(7, f4(1.0, 2.0, 3.0, 4.0));
+    st.set_arm64_v(8, f4(0.5, 1.5, 2.5, 3.5));
+    st.set_arm64_v(9, [3.0f32.to_bits() as u64, 0]);
+    st.set_arm64_v(10, [10.0f32.to_bits() as u64, 0]);
+    st.set_arm64_v(11, [100, 200]);
+    st.set_arm64_v(12, [11, 22]);
+    st.set_arm64_v(14, [0xFFFF_00FF, 0x0F0F_F0F0]);
+    st.set_arm64_v(15, [0x00FF_00FF, 0xFFFF_0000]);
+
+    let s3_val = f32::from_bits(st.arm64_v(3)[0] as u32);
+    let d7_val = f64::from_bits(st.arm64_v(7)[0]);
+    let exp_s0 = 2.0f32 * 10.0f32 + s3_val + 2.0f32 * 10.0f32;
+    let exp_d4 = d7_val - 5.0f64 * 7.0f64;
+
+    run_x86_64_sysv_roundtrip(&sse_code.code, &mut st);
+
+    // fmadd s0 = 2*10 + s3; then fmla v0.4s = [s0,0,0,0] + [20,60,120,200]
+    assert_eq!(st.arm64_v(0), f4(exp_s0, 60.0, 120.0, 200.0));
+    // fmsub d4 = d7 - d5(5)*d6(7)
+    assert_eq!(f64::from_bits(st.arm64_v(4)[0]), exp_d4);
+    // fmls v3.2d = [100,200] - [d4*5, 4*6]
+    assert_eq!(st.arm64_v(3), d2(100.0 - exp_d4 * 5.0, 200.0 - 4.0 * 6.0));
+    // fadd v6.4s = v7 + v8
+    assert_eq!(st.arm64_v(6), f4(1.5, 3.5, 5.5, 7.5));
+    // fsub s9 = s10 - s9 = 10 - 3 = 7
+    assert_eq!(f32::from_bits(st.arm64_v(9)[0] as u32), 7.0);
+    // add v10.2d = v11 + v12
+    assert_eq!(st.arm64_v(10), [111, 222]);
+    // bic v13.16b = v14 & !v15
+    assert_eq!(st.arm64_v(13), [0xFFFF_00FF & !0x00FF_00FF, 0x0F0F_F0F0 & !0xFFFF_0000]);
+}

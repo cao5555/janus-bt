@@ -15,6 +15,7 @@ pub struct TargetCaps {
     pub has_lse: bool,
     pub has_rcpc: bool,
     pub has_avx2: bool,
+    pub has_fma: bool,
     pub has_apx: bool,
     pub page_size: usize,
 }
@@ -47,6 +48,7 @@ impl TargetCaps {
                 has_lse,
                 has_rcpc,
                 has_avx2: false,
+                has_fma: false,
                 has_apx: false,
                 page_size,
             }
@@ -73,6 +75,7 @@ impl TargetCaps {
                 has_lse: has_feat("atomics"),
                 has_rcpc: has_feat("lrcpc"),
                 has_avx2: false,
+                has_fma: false,
                 has_apx: false,
                 page_size,
             }
@@ -87,6 +90,7 @@ impl TargetCaps {
                 has_lse: false,
                 has_rcpc: false,
                 has_avx2: std::is_x86_feature_detected!("avx2"),
+                has_fma: std::is_x86_feature_detected!("fma"),
                 has_apx: false,
                 page_size: 4096,
             }
@@ -105,6 +109,7 @@ impl TargetCaps {
                 has_lse: false,
                 has_rcpc: false,
                 has_avx2: false,
+                has_fma: false,
                 has_apx: false,
                 page_size: 4096,
             }
@@ -121,6 +126,7 @@ impl TargetCaps {
             | ((self.has_rcpc as u32) << 5)
             | ((self.has_avx2 as u32) << 6)
             | ((self.has_apx as u32) << 7)
+            | ((self.has_fma as u32) << 8)
     }
 
     pub fn host_brand() -> String {
@@ -150,6 +156,9 @@ impl fmt::Display for TargetCaps {
         )?;
         if self.has_avx2 {
             write!(f, " AVX2=true")?;
+        }
+        if self.has_fma {
+            write!(f, " FMA=true")?;
         }
         Ok(())
     }
