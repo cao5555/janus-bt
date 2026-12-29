@@ -2,8 +2,10 @@ use a2x_core::cache::AotCache;
 use a2x_core::caps::TargetCaps;
 use a2x_core::ir::GuestArch;
 use a2x_core::runtime::{EngineConfig, ExecutionEngine};
-use a2x_core::state::{CpuState, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI};
-use a2x_os::linux_elf::{parse_static_elf, LinuxSyscallHandler};
+use a2x_core::state::{
+    CpuState, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP, SENTINEL_RETURN_VA,
+};
+use a2x_os::linux_elf::{LinuxSyscallHandler, MappedElf};
 use a2x_thunk::{BuiltinThunk, ThunkRegistry};
 use std::env;
 use std::fs;
@@ -38,11 +40,11 @@ fn main() {
 }
 
 fn print_usage() {
-    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 1)");
+    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 2.1)");
     println!("Usage:");
     println!("  a2x info");
     println!("  a2x bench [--iters N]");
-    println!("  a2x run [--no-dfe] [--no-tso] [--aot-cache <dir>] [--dump-ir] <elf>");
+    println!("  a2x run [--no-dfe] [--no-tso] [--no-ibc] [--aot-cache <dir>] [--dump-ir] <elf>");
 }
 
 fn cmd_info() {
@@ -50,52 +52,57 @@ fn cmd_info() {
     println!("Host CPU  : {}", TargetCaps::host_brand());
     println!("Host Arch : {}", env::consts::ARCH);
     println!("TargetCaps: {caps}");
-    println!("Backends  : arm64 (active), x86_64 (Phase 4 placeholder)");
+    println!("Backends  : arm64 (active + inline IBC), x86_64 (Phase 4 placeholder)");
     println!("Frontends : x86_64 + i386 via iced-x86 (active), arm64 (Phase 4 placeholder)");
 }
 
-/// Real x86_64 machine-code compute loop:
-///   xor rax, rax
-///   loop:
-///     add rax, rcx
-///     xor rax, rdx
-///     add rcx, 1
-///     add rdx, 3
-///     cmp rcx, rdi
-///     jb loop
-///   ret
 fn x86_64_alu_loop() -> Vec<u8> {
     vec![
-        0x48, 0x31, 0xC0,                   // xor rax, rax
-        // loop @ +3:
-        0x48, 0x01, 0xC8,                   // add rax, rcx
-        0x48, 0x31, 0xD0,                   // xor rax, rdx
-        0x48, 0x83, 0xC1, 0x01,             // add rcx, 1
-        0x48, 0x83, 0xC2, 0x03,             // add rdx, 3
-        0x48, 0x39, 0xF9,                   // cmp rcx, rdi
-        0x72, 0xED,                         // jb -19 (-> +3)
-        0xC3,                               // ret
+        0x48, 0x31, 0xC0,       // xor rax, rax
+        0x48, 0x01, 0xC8,       // add rax, rcx
+        0x48, 0x31, 0xD0,       // xor rax, rdx
+        0x48, 0x83, 0xC1, 0x01, // add rcx, 1
+        0x48, 0x83, 0xC2, 0x03, // add rdx, 3
+        0x48, 0x39, 0xF9,       // cmp rcx, rdi
+        0x72, 0xED,             // jb -19 (-> +3)
+        0xC3,                   // ret
     ]
 }
 
-/// Real x86_64 memory-sum loop (tests TSO plain LDR vs weak-memory LDAR):
-///   xor rax, rax
-///   loop:
-///     add rax, [rsi]
-///     add rsi, 8
-///     sub rdi, 1
-///     jne loop
-///   ret
 fn x86_64_mem_sum_loop() -> Vec<u8> {
     vec![
-        0x48, 0x31, 0xC0,                   // xor rax, rax
-        // loop @ +3:
-        0x48, 0x8B, 0x16,                   // mov rdx, [rsi]
-        0x48, 0x01, 0xD0,                   // add rax, rdx
-        0x48, 0x83, 0xC6, 0x08,             // add rsi, 8
-        0x48, 0x83, 0xEF, 0x01,             // sub rdi, 1
-        0x75, 0xF0,                         // jne -16 (-> +3)
-        0xC3,                               // ret
+        0x48, 0x31, 0xC0,       // xor rax, rax
+        0x48, 0x8B, 0x16,       // mov rdx, [rsi]
+        0x48, 0x01, 0xD0,       // add rax, rdx
+        0x48, 0x83, 0xC6, 0x08, // add rsi, 8
+        0x48, 0x83, 0xEF, 0x01, // sub rdi, 1
+        0x75, 0xF0,             // jne -16 (-> +3)
+        0xC3,                   // ret
+    ]
+}
+
+/// Multi-function x86_64 CALL/RET workload for inline IBC benchmark:
+///   caller @ +0:
+///     call +13 (callee @ +16)
+///     sub rdi, 1
+///     jne caller
+///     ret
+///   callee @ +16:
+///     add rax, 7
+///     xor rax, rdi
+///     ret
+fn x86_64_call_ret_code() -> Vec<u8> {
+    vec![
+        // caller @ +0 (11 bytes)
+        0xE8, 0x0B, 0x00, 0x00, 0x00, // call +11 -> +16
+        0x48, 0x83, 0xEF, 0x01,       // sub rdi, 1
+        0x75, 0xF5,                   // jne -11 -> +0
+        0xC3,                         // ret @ +11
+        0x90, 0x90, 0x90, 0x90,       // pad to +16
+        // callee @ +16
+        0x48, 0x83, 0xC0, 0x07,       // add rax, 7
+        0x48, 0x31, 0xF8,             // xor rax, rdi
+        0xC3,                         // ret
     ]
 }
 
@@ -120,9 +127,24 @@ fn native_mem_sum(buf: &[u64]) -> u64 {
     black_box(sum)
 }
 
+#[inline(never)]
+fn native_callee(rax: u64, rdi: u64) -> u64 {
+    black_box(rax.wrapping_add(7) ^ rdi)
+}
+
+fn native_call_ret_loop(iters: u64) -> u64 {
+    let mut rax: u64 = 0;
+    let mut rdi = iters;
+    while rdi > 0 {
+        rax = native_callee(rax, rdi);
+        rdi -= 1;
+    }
+    black_box(rax)
+}
+
 fn cmd_bench(iters: u64) {
     let caps = TargetCaps::detect_host();
-    println!("=== a2x Phase 1 Apple Silicon Benchmark ===");
+    println!("=== a2x Phase 2.1 Apple Silicon Benchmark ===");
     println!("Host: {} | {caps}", TargetCaps::host_brand());
     println!("ALU loop iterations: {iters}");
 
@@ -131,12 +153,12 @@ fn cmd_bench(iters: u64) {
     let expected = native_alu_loop(iters);
     let native_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 1. a2x Optimized (DFE=on, TSO=host, cold + hot .a2xcache)
     let cache_dir = std::env::temp_dir().join("a2x-bench-cache");
     let _ = fs::remove_dir_all(&cache_dir);
     let mut eng_opt = ExecutionEngine::new(EngineConfig {
         caps,
         enable_dfe: true,
+        enable_ibc: true,
         aot_cache: Some(AotCache::new(&cache_dir)),
     });
     let tc = Instant::now();
@@ -160,12 +182,12 @@ fn cmd_bench(iters: u64) {
     let a2x_opt_ms = t1.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(st.regs[REG_RAX as usize], expected, "ALU loop mismatch!");
 
-    // 2. a2x Ablation (DFE=off, TSO=off)
     let mut no_tso = caps;
     no_tso.has_tso = false;
     let mut eng_base = ExecutionEngine::new(EngineConfig {
         caps: no_tso,
         enable_dfe: false,
+        enable_ibc: false,
         aot_cache: None,
     });
     let reg_base = eng_base
@@ -203,7 +225,7 @@ fn cmd_bench(iters: u64) {
         reg_hot.cache_hit
     );
 
-    // 3. Memory-sum loop: TSO plain LDR vs weak-memory LDAR
+    // 2. Memory-sum loop: TSO plain LDR vs weak-memory LDAR
     let mem_len: usize = 16_384;
     let data: Vec<u64> = (0..mem_len as u64).map(|i| i.wrapping_mul(31).wrapping_add(7)).collect();
     let expected_sum = native_mem_sum(&data);
@@ -248,6 +270,66 @@ fn cmd_bench(iters: u64) {
         reg_mem_ldar.ordered_loads
     );
 
+    // 3. Multi-function CALL/RET inline IBC benchmark
+    let call_iters: u64 = 2_000_000;
+    let tc_nat = Instant::now();
+    let expected_call = native_call_ret_loop(call_iters);
+    let call_nat_ms = tc_nat.elapsed().as_secs_f64() * 1000.0;
+
+    let call_code = x86_64_call_ret_code();
+    let mut stack_buf = vec![0u8; 4096];
+    let sp_init = stack_buf.as_ptr() as u64 + 4080;
+    stack_buf[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+
+    let mut eng_ibc = ExecutionEngine::new(EngineConfig {
+        caps,
+        enable_dfe: true,
+        enable_ibc: true,
+        aot_cache: None,
+    });
+    let mut s_ibc = CpuState::new(0x3000, false);
+    s_ibc.regs[REG_RAX as usize] = 0;
+    s_ibc.regs[REG_RDI as usize] = call_iters;
+    s_ibc.regs[REG_RSP as usize] = sp_init;
+    let tc_ibc = Instant::now();
+    eng_ibc
+        .call_guest_fn(&call_code, 0x3000, GuestArch::X86_64, &mut s_ibc)
+        .expect("call/ret ibc on");
+    let call_ibc_ms = tc_ibc.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(s_ibc.regs[REG_RAX as usize], expected_call, "CALL/RET IBC mismatch!");
+
+    stack_buf[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+    let mut eng_noibc = ExecutionEngine::new(EngineConfig {
+        caps,
+        enable_dfe: true,
+        enable_ibc: false,
+        aot_cache: None,
+    });
+    let mut s_noibc = CpuState::new(0x3000, false);
+    s_noibc.regs[REG_RAX as usize] = 0;
+    s_noibc.regs[REG_RDI as usize] = call_iters;
+    s_noibc.regs[REG_RSP as usize] = sp_init;
+    let tc_noibc = Instant::now();
+    eng_noibc
+        .call_guest_fn(&call_code, 0x3000, GuestArch::X86_64, &mut s_noibc)
+        .expect("call/ret ibc off");
+    let call_noibc_ms = tc_noibc.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(s_noibc.regs[REG_RAX as usize], expected_call, "CALL/RET no-IBC mismatch!");
+
+    println!("  [CALL/IBC] ({call_iters} CALL+RET pairs across 2 x86_64 functions)");
+    println!("    Native ARM64 (no-inline) : {:8.2} ms", call_nat_ms);
+    println!(
+        "    a2x Inline IBC ON        : {:8.2} ms ({:.2}x native | ibc_hits={})",
+        call_ibc_ms,
+        call_ibc_ms / call_nat_ms.max(0.001),
+        s_ibc.ibc_hits
+    );
+    println!(
+        "    a2x IBC OFF (dispatcher) : {:8.2} ms ({:.2}x slower than IBC ON)",
+        call_noibc_ms,
+        call_noibc_ms / call_ibc_ms.max(0.001)
+    );
+
     // 4. Native Thunk smoke check
     let mut thunks = ThunkRegistry::new();
     thunks.bind_symbol("memcpy", 0x9000);
@@ -265,6 +347,7 @@ fn cmd_bench(iters: u64) {
 
 fn cmd_run(args: &[String]) {
     let mut enable_dfe = true;
+    let mut enable_ibc = true;
     let mut caps = TargetCaps::detect_host();
     let mut cache_dir: Option<String> = None;
     let mut dump_ir = false;
@@ -275,6 +358,7 @@ fn cmd_run(args: &[String]) {
         match args[i].as_str() {
             "--no-dfe" => enable_dfe = false,
             "--no-tso" => caps.has_tso = false,
+            "--no-ibc" => enable_ibc = false,
             "--dump-ir" => dump_ir = true,
             "--aot-cache" if i + 1 < args.len() => {
                 cache_dir = Some(args[i + 1].clone());
@@ -290,23 +374,36 @@ fn cmd_run(args: &[String]) {
         std::process::exit(2);
     };
     let data = fs::read(&path).expect("failed to read ELF");
-    let elf = parse_static_elf(&data).expect("failed to parse ELF");
+    let mapped = MappedElf::from_bytes(&data).expect("failed to map ELF");
     let mut eng = ExecutionEngine::new(EngineConfig {
         caps,
         enable_dfe,
+        enable_ibc,
         aot_cache: cache_dir.map(AotCache::new),
     });
 
     if dump_ir {
         let ir = eng
-            .lift(&elf.flat_code, elf.base_va, elf.entry_va, elf.arch)
+            .lift(
+                &mapped.image,
+                mapped.guest_base,
+                mapped.initial_rip,
+                mapped.elf.arch,
+            )
             .expect("lift failed");
         println!("{ir}");
     }
 
-    let mut state = CpuState::new(elf.entry_va, elf.arch == GuestArch::I386);
+    let mut state = CpuState::new(mapped.initial_rip, mapped.elf.arch == GuestArch::I386);
+    state.regs[REG_RSP as usize] = mapped.initial_rsp;
     let mut handler = LinuxSyscallHandler::new();
-    eng.run_with_syscalls(&elf.flat_code, elf.base_va, elf.arch, &mut state, &mut handler)
-        .expect("execution failed");
+    eng.run_with_syscalls(
+        &mapped.image,
+        mapped.guest_base,
+        mapped.elf.arch,
+        &mut state,
+        &mut handler,
+    )
+    .expect("execution failed");
     std::process::exit(handler.exit_code.unwrap_or(0));
 }

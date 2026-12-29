@@ -74,10 +74,12 @@ pub enum AluBinOp {
 pub enum Operand {
     Reg(u8),
     Imm(u64),
+    Mem(MemAddr),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MemAddr {
+    pub abs_base: Option<u64>,
     pub base: Option<u8>,
     pub index: Option<u8>,
     pub scale: u8,
@@ -97,6 +99,12 @@ pub enum IrInst {
         src: u8,
         src_width: Width,
     },
+    MovSx {
+        dst: u8,
+        src: u8,
+        src_width: Width,
+        dst_width: Width,
+    },
     Lea {
         dst: u8,
         addr: MemAddr,
@@ -108,6 +116,46 @@ pub enum IrInst {
         src: Operand,
         width: Width,
         set_flags: bool,
+    },
+    AluMem {
+        op: AluBinOp,
+        dst_mem: MemAddr,
+        src: Operand,
+        width: Width,
+        set_flags: bool,
+        order: MemOrder,
+    },
+    Neg {
+        dst: u8,
+        width: Width,
+        set_flags: bool,
+    },
+    Not {
+        dst: u8,
+        width: Width,
+    },
+    CMov {
+        cc: CondCode,
+        dst: u8,
+        src: Operand,
+        width: Width,
+    },
+    SetCc {
+        cc: CondCode,
+        dst: u8,
+    },
+    Div {
+        src: Operand,
+        width: Width,
+        signed: bool,
+    },
+    SignExtendA {
+        width: Width,
+    },
+    Xchg {
+        a: u8,
+        b: u8,
+        width: Width,
     },
     Cmp {
         lhs: u8,
@@ -159,6 +207,12 @@ pub enum Terminator {
         target: usize,
         fallthrough: usize,
     },
+    DirectBranchExt {
+        target_va: u64,
+    },
+    IndirectBranch {
+        reg: u8,
+    },
     Return,
     Exit {
         next_rip: u64,
@@ -197,7 +251,13 @@ impl IrRegion {
 
 impl fmt::Display for IrRegion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "IrRegion {:?} entry=0x{:x} ({} blocks)", self.arch, self.entry_va, self.blocks.len())?;
+        writeln!(
+            f,
+            "IrRegion {:?} entry=0x{:x} ({} blocks)",
+            self.arch,
+            self.entry_va,
+            self.blocks.len()
+        )?;
         for b in &self.blocks {
             writeln!(f, "  bb{} @ 0x{:x}:", b.id, b.start_va)?;
             for inst in &b.insts {

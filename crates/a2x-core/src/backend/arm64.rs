@@ -1,34 +1,46 @@
-//! Hand-crafted ARM64 backend with 1:1 pinned x86 register allocation (zero spill).
+//! Hand-crafted ARM64 backend with 1:1 pinned x86 register allocation (zero spill)
+//! and an inline Indirect Branch Cache (IBC) chaining `CALL`/`RET`/indirect jumps
+//! directly between compiled region bodies with zero prologue/epilogue overhead.
 //!
 //! ABI of emitted entry point:
 //!   `extern "C" fn(state: *mut CpuState)`
 //!
 //! Register assignment:
 //! - `X0..X15` : Guest `RAX..R15` (pinned for the entire region!)
-//! - `X16`     : Scratch 0
-//! - `X17`     : Scratch 1
+//! - `X16`     : Scratch 0 (`target_rip` on exit/IBC)
+//! - `X17`     : Scratch 1 (`exit_reason` on exit)
 //! - `X19`     : `CpuState*` (callee-saved)
-//! - `X20`     : Scratch 2 / `exit_imm` (callee-saved)
+//! - `X20`     : Scratch 2 (`exit_imm` on exit)
+//! - `X21`     : Scratch 3 (for memory-ALU / div / cmov)
 //! - `X29/X30` : Frame pointer / Link register
 
 use crate::backend::{CompiledCode, HostBackend};
 use crate::caps::TargetCaps;
 use crate::ir::{
-    AluBinOp, CondCode, IrInst, IrRegion, MemAddr, MemOrder, Operand, SideTableEntry, Terminator,
-    Width,
+    AluBinOp, CondCode, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand, SideTableEntry,
+    Terminator, Width,
 };
-use crate::state::{EXIT_INT, EXIT_RETURN, EXIT_SYSCALL, OFF_EXIT_IMM, OFF_EXIT_REASON, OFF_RIP, REG_RSP};
+use crate::state::{
+    EXIT_BRANCH, EXIT_INT, EXIT_RETURN, EXIT_SYSCALL, OFF_EXIT_IMM, OFF_EXIT_REASON,
+    OFF_IBC_HITS, OFF_IBC_PTR, OFF_RIP, REG_RAX, REG_RDX, REG_RSP,
+};
 
 const SCR0: u32 = 16;
 const SCR1: u32 = 17;
 const STATE_PTR: u32 = 19;
 const SCR2: u32 = 20;
+const SCR3: u32 = 21;
 const XZR: u32 = 31;
 const SP: u32 = 31;
+
+/// Exact byte offset right after prologue where `X0..X15` and `X19` are already loaded.
+/// IBC entries jump straight to `host_base + BODY_ENTRY_OFFSET`.
+pub const BODY_ENTRY_OFFSET: usize = 12 * 4;
 
 enum FixupKind {
     B,
     BCond(u32),
+    Cbz(u32),
 }
 
 struct Fixup {
@@ -37,8 +49,9 @@ struct Fixup {
     kind: FixupKind,
 }
 
-struct EpilogueFixup {
+struct LabelFixup {
     word_idx: usize,
+    kind: FixupKind,
 }
 
 pub struct Arm64Backend;
@@ -46,24 +59,34 @@ pub struct Arm64Backend;
 impl HostBackend for Arm64Backend {
     fn compile(&self, region: &IrRegion, caps: TargetCaps) -> Result<CompiledCode, String> {
         let mut em = Emitter {
-            words: Vec::with_capacity(256),
+            words: Vec::with_capacity(320),
             side_table: Vec::new(),
             tso_plain_loads: 0,
             ordered_loads: 0,
         };
 
-        // --- Prologue: save X29/X30, X19/X20, move CpuState* to X19, load X0..X15 ---
-        em.emit(stp_pre(29, 30, SP, -32));
+        // --- Prologue (12 words = 48 bytes = BODY_ENTRY_OFFSET) ---
+        em.emit(stp_pre(29, 30, SP, -48));
         em.emit(stp_off(19, 20, SP, 16));
+        em.emit(stp_off(21, 22, SP, 32));
         em.emit(mov_reg(true, STATE_PTR, 0));
         for pair in 0..8 {
             let r = (pair * 2) as u32;
             em.emit(ldp_off(r, r + 1, STATE_PTR, (pair * 16) as i32));
         }
+        debug_assert_eq!(em.words.len() * 4, BODY_ENTRY_OFFSET);
+
+        let ptr_w = if region.arch == GuestArch::I386 {
+            Width::B32
+        } else {
+            Width::B64
+        };
 
         let mut bb_offsets = vec![0usize; region.blocks.len()];
         let mut fixups: Vec<Fixup> = Vec::new();
-        let mut epi_fixups: Vec<EpilogueFixup> = Vec::new();
+        let mut epi_fixups: Vec<LabelFixup> = Vec::new();
+        let mut ibc_fixups: Vec<LabelFixup> = Vec::new();
+        let mut ret_compat_fixups: Vec<LabelFixup> = Vec::new();
 
         for (idx, bb) in region.blocks.iter().enumerate() {
             bb_offsets[idx] = em.words.len();
@@ -83,8 +106,6 @@ impl HostBackend for Arm64Backend {
                         match src {
                             Operand::Reg(s) => {
                                 if width == Width::B8 || width == Width::B16 {
-                                    // Preserve upper bits of wider register for 8/16-bit MOV?
-                                    // Use BFX/mask cleanly for Phase 1.
                                     let mask = if width == Width::B8 { 0xFFu64 } else { 0xFFFFu64 };
                                     em.emit_mov_imm64(SCR0, mask);
                                     em.emit(bic_reg(true, d, d, SCR0));
@@ -107,6 +128,10 @@ impl HostBackend for Arm64Backend {
                                     em.emit(orr_reg(true, d, d, SCR1));
                                 }
                             }
+                            Operand::Mem(addr) => {
+                                em.emit_addr(SCR0, addr);
+                                em.emit_load_from(d, SCR0, width, MemOrder::Tso, caps);
+                            }
                         }
                     }
                     IrInst::MovZx { dst, src, src_width } => {
@@ -115,6 +140,23 @@ impl HostBackend for Arm64Backend {
                         match src_width {
                             Width::B8 => em.emit(ubfm(false, d, s, 0, 7)),
                             Width::B16 => em.emit(ubfm(false, d, s, 0, 15)),
+                            Width::B32 => em.emit(mov_reg(false, d, s)),
+                            Width::B64 => em.emit(mov_reg(true, d, s)),
+                        }
+                    }
+                    IrInst::MovSx {
+                        dst,
+                        src,
+                        src_width,
+                        dst_width,
+                    } => {
+                        let d = dst as u32;
+                        let s = src as u32;
+                        let is64 = dst_width.is_64();
+                        match src_width {
+                            Width::B8 => em.emit(sbfm(is64, d, s, 0, 7)),
+                            Width::B16 => em.emit(sbfm(is64, d, s, 0, 15)),
+                            Width::B32 if is64 => em.emit(sbfm(true, d, s, 0, 31)),
                             Width::B32 => em.emit(mov_reg(false, d, s)),
                             Width::B64 => em.emit(mov_reg(true, d, s)),
                         }
@@ -132,7 +174,6 @@ impl HostBackend for Arm64Backend {
                     } => {
                         let d = dst as u32;
                         let is64 = width.is_64();
-                        // Fast path: ADD/SUB reg, imm12 when imm fits in 0..=4095
                         if let Operand::Imm(imm) = src {
                             if imm <= 0xFFF && matches!(op, AluBinOp::Add | AluBinOp::Sub) {
                                 let ins = match op {
@@ -144,39 +185,86 @@ impl HostBackend for Arm64Backend {
                                 continue;
                             }
                         }
-                        let rhs = match src {
-                            Operand::Reg(r) => r as u32,
-                            Operand::Imm(imm) => {
-                                if is64 {
-                                    em.emit_mov_imm64(SCR0, imm);
-                                } else {
-                                    em.emit_mov_imm32(SCR0, imm as u32);
-                                }
-                                SCR0
-                            }
+                        let rhs = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
+                        em.emit_alu(op, is64, set_flags, d, d, rhs);
+                    }
+                    IrInst::AluMem {
+                        op,
+                        dst_mem,
+                        src,
+                        width,
+                        set_flags,
+                        order,
+                    } => {
+                        let is64 = width.is_64();
+                        em.emit_addr(SCR3, dst_mem);
+                        em.emit_load_from(SCR1, SCR3, width, order, caps);
+                        let rhs = em.load_operand(SCR0, src, width, order, caps);
+                        em.emit_alu(op, is64, set_flags, SCR1, SCR1, rhs);
+                        em.emit_store_to(SCR1, SCR3, width, order, caps);
+                    }
+                    IrInst::Neg {
+                        dst,
+                        width,
+                        set_flags,
+                    } => {
+                        let d = dst as u32;
+                        em.emit(sub_reg(width.is_64(), set_flags, d, XZR, d));
+                    }
+                    IrInst::Not { dst, width } => {
+                        let d = dst as u32;
+                        em.emit(orn_reg(width.is_64(), d, XZR, d));
+                    }
+                    IrInst::CMov {
+                        cc,
+                        dst,
+                        src,
+                        width,
+                    } => {
+                        let d = dst as u32;
+                        let is64 = width.is_64();
+                        let rhs = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
+                        em.emit(csel(is64, d, rhs, d, cc_to_arm64(cc)));
+                    }
+                    IrInst::SetCc { cc, dst } => {
+                        let d = dst as u32;
+                        em.emit(cset(false, SCR0, cc_to_arm64(cc)));
+                        em.emit_mov_imm64(SCR1, 0xFF);
+                        em.emit(bic_reg(true, d, d, SCR1));
+                        em.emit(orr_reg(true, d, d, SCR0));
+                    }
+                    IrInst::Div { src, width, signed } => {
+                        let is64 = width.is_64();
+                        let rax = REG_RAX as u32;
+                        let rdx = REG_RDX as u32;
+                        let divisor = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
+                        let q = if signed {
+                            sdiv_reg(is64, SCR1, rax, divisor)
+                        } else {
+                            udiv_reg(is64, SCR1, rax, divisor)
                         };
-                        let ins = match op {
-                            AluBinOp::Add => add_reg(is64, set_flags, d, d, rhs),
-                            AluBinOp::Sub => sub_reg(is64, set_flags, d, d, rhs),
-                            AluBinOp::Mul => mul_reg(is64, d, d, rhs),
-                            AluBinOp::And => {
-                                if set_flags {
-                                    ands_reg(is64, d, d, rhs)
-                                } else {
-                                    and_reg(is64, d, d, rhs)
-                                }
-                            }
-                            AluBinOp::Or => orr_reg(is64, d, d, rhs),
-                            AluBinOp::Xor => eor_reg(is64, d, d, rhs),
-                            AluBinOp::Shl => lslv_reg(is64, d, d, rhs),
-                            AluBinOp::Shr => lsrv_reg(is64, d, d, rhs),
-                            AluBinOp::Sar => asrv_reg(is64, d, d, rhs),
-                        };
-                        em.emit(ins);
-                        // For XOR/OR on ARM64, update NZ flags if still live after DFE.
-                        if set_flags && matches!(op, AluBinOp::Or | AluBinOp::Xor) {
-                            em.emit(ands_reg(is64, XZR, d, d));
+                        em.emit(q);
+                        // remainder = dividend - quotient * divisor
+                        em.emit(msub_reg(is64, SCR2, SCR1, divisor, rax));
+                        em.emit(mov_reg(is64, rax, SCR1));
+                        em.emit(mov_reg(is64, rdx, SCR2));
+                    }
+                    IrInst::SignExtendA { width } => {
+                        let rax = REG_RAX as u32;
+                        let rdx = REG_RDX as u32;
+                        if width.is_64() {
+                            em.emit_mov_imm32(SCR0, 63);
+                            em.emit(asrv_reg(true, rdx, rax, SCR0));
+                        } else {
+                            em.emit_mov_imm32(SCR0, 31);
+                            em.emit(asrv_reg(false, rdx, rax, SCR0));
                         }
+                    }
+                    IrInst::Xchg { a, b, width } => {
+                        let is64 = width.is_64();
+                        em.emit(mov_reg(is64, SCR0, a as u32));
+                        em.emit(mov_reg(is64, a as u32, b as u32));
+                        em.emit(mov_reg(is64, b as u32, SCR0));
                     }
                     IrInst::Cmp { lhs, rhs, width } => {
                         let is64 = width.is_64();
@@ -187,33 +275,13 @@ impl HostBackend for Arm64Backend {
                                 continue;
                             }
                         }
-                        let r = match rhs {
-                            Operand::Reg(rg) => rg as u32,
-                            Operand::Imm(imm) => {
-                                if is64 {
-                                    em.emit_mov_imm64(SCR0, imm);
-                                } else {
-                                    em.emit_mov_imm32(SCR0, imm as u32);
-                                }
-                                SCR0
-                            }
-                        };
+                        let r = em.load_operand(SCR0, rhs, width, MemOrder::Tso, caps);
                         em.emit(sub_reg(is64, true, XZR, l, r));
                     }
                     IrInst::Test { lhs, rhs, width } => {
                         let is64 = width.is_64();
                         let l = lhs as u32;
-                        let r = match rhs {
-                            Operand::Reg(rg) => rg as u32,
-                            Operand::Imm(imm) => {
-                                if is64 {
-                                    em.emit_mov_imm64(SCR0, imm);
-                                } else {
-                                    em.emit_mov_imm32(SCR0, imm as u32);
-                                }
-                                SCR0
-                            }
-                        };
+                        let r = em.load_operand(SCR0, rhs, width, MemOrder::Tso, caps);
                         em.emit(ands_reg(is64, XZR, l, r));
                     }
                     IrInst::Load {
@@ -223,18 +291,7 @@ impl HostBackend for Arm64Backend {
                         order,
                     } => {
                         em.emit_addr(SCR0, addr);
-                        let use_acquire = match order {
-                            MemOrder::Acquire | MemOrder::SeqCst => true,
-                            MemOrder::Tso => !caps.has_tso,
-                            MemOrder::Relaxed | MemOrder::Release => false,
-                        };
-                        if use_acquire {
-                            em.ordered_loads += 1;
-                            em.emit(ldar(width, dst as u32, SCR0));
-                        } else {
-                            em.tso_plain_loads += 1;
-                            em.emit(ldr_uimm0(width, dst as u32, SCR0));
-                        }
+                        em.emit_load_from(dst as u32, SCR0, width, order, caps);
                     }
                     IrInst::Store {
                         addr,
@@ -243,39 +300,14 @@ impl HostBackend for Arm64Backend {
                         order,
                     } => {
                         em.emit_addr(SCR0, addr);
-                        let val_reg = match src {
-                            Operand::Reg(r) => r as u32,
-                            Operand::Imm(imm) => {
-                                if width.is_64() {
-                                    em.emit_mov_imm64(SCR1, imm);
-                                } else {
-                                    em.emit_mov_imm32(SCR1, imm as u32);
-                                }
-                                SCR1
-                            }
-                        };
-                        let use_release = match order {
-                            MemOrder::Release | MemOrder::SeqCst => true,
-                            MemOrder::Tso => !caps.has_tso,
-                            MemOrder::Relaxed | MemOrder::Acquire => false,
-                        };
-                        if use_release {
-                            em.emit(stlr(width, val_reg, SCR0));
-                        } else {
-                            em.emit(str_uimm0(width, val_reg, SCR0));
-                        }
+                        let val_reg = em.load_operand(SCR1, src, width, order, caps);
+                        em.emit_store_to(val_reg, SCR0, width, order, caps);
                     }
                     IrInst::Push { src, width } => {
                         let rsp = REG_RSP as u32;
                         let sz = width.bytes();
+                        let val_reg = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
                         em.emit(sub_imm12(true, false, rsp, rsp, sz));
-                        let val_reg = match src {
-                            Operand::Reg(r) => r as u32,
-                            Operand::Imm(imm) => {
-                                em.emit_mov_imm64(SCR0, imm);
-                                SCR0
-                            }
-                        };
                         em.emit(str_uimm0(width, val_reg, rsp));
                     }
                     IrInst::Pop { dst, width } => {
@@ -297,7 +329,6 @@ impl HostBackend for Arm64Backend {
                 }
             }
 
-            // Emit block terminator.
             match bb.term {
                 Terminator::Branch { target } => {
                     if target != idx + 1 {
@@ -332,13 +363,40 @@ impl HostBackend for Arm64Backend {
                         });
                     }
                 }
-                Terminator::Return => {
-                    em.emit_mov_imm64(SCR0, 0);
-                    em.emit_mov_imm32(SCR1, EXIT_RETURN);
-                    em.emit_mov_imm32(SCR2, 0);
+                Terminator::DirectBranchExt { target_va } => {
+                    em.emit_mov_imm64(SCR0, target_va);
                     let wi = em.words.len();
                     em.emit(0x1400_0000);
-                    epi_fixups.push(EpilogueFixup { word_idx: wi });
+                    ibc_fixups.push(LabelFixup {
+                        word_idx: wi,
+                        kind: FixupKind::B,
+                    });
+                }
+                Terminator::IndirectBranch { reg } => {
+                    em.emit(mov_reg(true, SCR0, reg as u32));
+                    let wi = em.words.len();
+                    em.emit(0x1400_0000);
+                    ibc_fixups.push(LabelFixup {
+                        word_idx: wi,
+                        kind: FixupKind::B,
+                    });
+                }
+                Terminator::Return => {
+                    // Leaf-return compatibility when RSP == 0 (Phase 1 unit tests).
+                    let wi_cbz = em.words.len();
+                    em.emit(0xB400_0000);
+                    ret_compat_fixups.push(LabelFixup {
+                        word_idx: wi_cbz,
+                        kind: FixupKind::Cbz(REG_RSP as u32),
+                    });
+                    em.emit(ldr_uimm0(ptr_w, SCR0, REG_RSP as u32));
+                    em.emit(add_imm12(true, false, REG_RSP as u32, REG_RSP as u32, ptr_w.bytes()));
+                    let wi = em.words.len();
+                    em.emit(0x1400_0000);
+                    ibc_fixups.push(LabelFixup {
+                        word_idx: wi,
+                        kind: FixupKind::B,
+                    });
                 }
                 Terminator::Exit { next_rip, reason } => {
                     if reason != EXIT_SYSCALL && reason != EXIT_INT {
@@ -348,10 +406,43 @@ impl HostBackend for Arm64Backend {
                     }
                     let wi = em.words.len();
                     em.emit(0x1400_0000);
-                    epi_fixups.push(EpilogueFixup { word_idx: wi });
+                    epi_fixups.push(LabelFixup {
+                        word_idx: wi,
+                        kind: FixupKind::B,
+                    });
                 }
             }
         }
+
+        // --- Inline Indirect Branch Cache (IBC) Lookup Stub ---
+        let ibc_off = em.words.len();
+        em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_IBC_PTR));
+        let wi_null_ibc = em.words.len();
+        em.emit(0xB400_0000); // cbz X17, ibc_miss
+        em.emit(ubfx64(SCR2, SCR0, 2, 12)); // slot = (rip >> 2) & 0xFFF
+        em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4)); // entry = ibc + slot * 16
+        em.emit(ldr_uimm(Width::B64, SCR2, SCR1, 0)); // entry.guest_rip
+        em.emit(sub_reg(true, true, XZR, SCR2, SCR0)); // cmp entry.guest_rip, target
+        let wi_miss_ibc = em.words.len();
+        em.emit(0x5400_0000); // b.ne ibc_miss
+        // IBC hit: increment hit counter and BR directly into target body_entry!
+        em.emit(ldr_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+        em.emit(add_imm12(true, false, SCR2, SCR2, 1));
+        em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+        em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8)); // entry.host_ptr
+        em.emit(br_reg(SCR1));
+
+        let ibc_miss_off = em.words.len();
+        em.emit_mov_imm32(SCR1, EXIT_BRANCH);
+        em.emit_mov_imm32(SCR2, 0);
+        let wi_miss_to_epi = em.words.len();
+        em.emit(0x1400_0000);
+
+        // --- Leaf-return compatibility stub ---
+        let ret_compat_off = em.words.len();
+        em.emit_mov_imm64(SCR0, 0);
+        em.emit_mov_imm32(SCR1, EXIT_RETURN);
+        em.emit_mov_imm32(SCR2, 0);
 
         // --- Shared Epilogue ---
         let epi_off = em.words.len();
@@ -362,23 +453,31 @@ impl HostBackend for Arm64Backend {
         em.emit(str_uimm(Width::B64, SCR0, STATE_PTR, OFF_RIP));
         em.emit(str_uimm(Width::B32, SCR1, STATE_PTR, OFF_EXIT_REASON));
         em.emit(str_uimm(Width::B32, SCR2, STATE_PTR, OFF_EXIT_IMM));
+        em.emit(ldp_off(21, 22, SP, 32));
         em.emit(ldp_off(19, 20, SP, 16));
-        em.emit(ldp_post(29, 30, SP, 32));
+        em.emit(ldp_post(29, 30, SP, 48));
         em.emit(0xD65F_03C0); // RET
 
-        // --- Branch Fixup Pass ---
+        // --- Fixup Pass ---
         for fx in fixups {
-            let dst = bb_offsets[fx.target_bb] as isize;
-            let rel = dst - fx.word_idx as isize;
-            em.words[fx.word_idx] = match fx.kind {
-                FixupKind::B => 0x1400_0000 | ((rel as u32) & 0x03FF_FFFF),
-                FixupKind::BCond(cond) => 0x5400_0000 | (((rel as u32) & 0x0007_FFFF) << 5) | cond,
-            };
+            let rel = bb_offsets[fx.target_bb] as isize - fx.word_idx as isize;
+            em.words[fx.word_idx] = encode_branch(fx.kind, rel);
         }
-        for ef in epi_fixups {
-            let rel = epi_off as isize - ef.word_idx as isize;
-            em.words[ef.word_idx] = 0x1400_0000 | ((rel as u32) & 0x03FF_FFFF);
+        for fx in epi_fixups {
+            let rel = epi_off as isize - fx.word_idx as isize;
+            em.words[fx.word_idx] = encode_branch(fx.kind, rel);
         }
+        for fx in ibc_fixups {
+            let rel = ibc_off as isize - fx.word_idx as isize;
+            em.words[fx.word_idx] = encode_branch(fx.kind, rel);
+        }
+        for fx in ret_compat_fixups {
+            let rel = ret_compat_off as isize - fx.word_idx as isize;
+            em.words[fx.word_idx] = encode_branch(fx.kind, rel);
+        }
+        em.words[wi_null_ibc] = encode_branch(FixupKind::Cbz(SCR1), ibc_miss_off as isize - wi_null_ibc as isize);
+        em.words[wi_miss_ibc] = encode_branch(FixupKind::BCond(1 /* NE */), ibc_miss_off as isize - wi_miss_ibc as isize);
+        em.words[wi_miss_to_epi] = encode_branch(FixupKind::B, epi_off as isize - wi_miss_to_epi as isize);
 
         let mut code = Vec::with_capacity(em.words.len() * 4);
         for w in em.words {
@@ -391,6 +490,14 @@ impl HostBackend for Arm64Backend {
             tso_plain_loads: em.tso_plain_loads,
             ordered_loads: em.ordered_loads,
         })
+    }
+}
+
+fn encode_branch(kind: FixupKind, rel_words: isize) -> u32 {
+    match kind {
+        FixupKind::B => 0x1400_0000 | ((rel_words as u32) & 0x03FF_FFFF),
+        FixupKind::BCond(cond) => 0x5400_0000 | (((rel_words as u32) & 0x0007_FFFF) << 5) | cond,
+        FixupKind::Cbz(rn) => 0xB400_0000 | (((rel_words as u32) & 0x0007_FFFF) << 5) | rn,
     }
 }
 
@@ -426,6 +533,10 @@ impl Emitter {
     }
 
     fn emit_addr(&mut self, dst: u32, addr: MemAddr) {
+        if let Some(abs) = addr.abs_base {
+            self.emit_mov_imm64(dst, abs);
+            return;
+        }
         match addr.base {
             Some(b) => self.emit(mov_reg(true, dst, b as u32)),
             None => self.emit(movz(true, dst, 0, 0)),
@@ -446,6 +557,84 @@ impl Emitter {
         } else if addr.disp != 0 {
             self.emit_mov_imm64(SCR2, addr.disp as i64 as u64);
             self.emit(add_reg(true, false, dst, dst, SCR2));
+        }
+    }
+
+    fn load_operand(
+        &mut self,
+        scratch: u32,
+        op: Operand,
+        width: Width,
+        order: MemOrder,
+        caps: TargetCaps,
+    ) -> u32 {
+        match op {
+            Operand::Reg(r) => r as u32,
+            Operand::Imm(imm) => {
+                if width.is_64() {
+                    self.emit_mov_imm64(scratch, imm);
+                } else {
+                    self.emit_mov_imm32(scratch, imm as u32);
+                }
+                scratch
+            }
+            Operand::Mem(addr) => {
+                self.emit_addr(scratch, addr);
+                self.emit_load_from(scratch, scratch, width, order, caps);
+                scratch
+            }
+        }
+    }
+
+    fn emit_load_from(&mut self, dst: u32, addr_reg: u32, width: Width, order: MemOrder, caps: TargetCaps) {
+        let use_acquire = match order {
+            MemOrder::Acquire | MemOrder::SeqCst => true,
+            MemOrder::Tso => !caps.has_tso,
+            MemOrder::Relaxed | MemOrder::Release => false,
+        };
+        if use_acquire {
+            self.ordered_loads += 1;
+            self.emit(ldar(width, dst, addr_reg));
+        } else {
+            self.tso_plain_loads += 1;
+            self.emit(ldr_uimm0(width, dst, addr_reg));
+        }
+    }
+
+    fn emit_store_to(&mut self, val_reg: u32, addr_reg: u32, width: Width, order: MemOrder, caps: TargetCaps) {
+        let use_release = match order {
+            MemOrder::Release | MemOrder::SeqCst => true,
+            MemOrder::Tso => !caps.has_tso,
+            MemOrder::Relaxed | MemOrder::Acquire => false,
+        };
+        if use_release {
+            self.emit(stlr(width, val_reg, addr_reg));
+        } else {
+            self.emit(str_uimm0(width, val_reg, addr_reg));
+        }
+    }
+
+    fn emit_alu(&mut self, op: AluBinOp, is64: bool, set_flags: bool, d: u32, l: u32, r: u32) {
+        let ins = match op {
+            AluBinOp::Add => add_reg(is64, set_flags, d, l, r),
+            AluBinOp::Sub => sub_reg(is64, set_flags, d, l, r),
+            AluBinOp::Mul => mul_reg(is64, d, l, r),
+            AluBinOp::And => {
+                if set_flags {
+                    ands_reg(is64, d, l, r)
+                } else {
+                    and_reg(is64, d, l, r)
+                }
+            }
+            AluBinOp::Or => orr_reg(is64, d, l, r),
+            AluBinOp::Xor => eor_reg(is64, d, l, r),
+            AluBinOp::Shl => lslv_reg(is64, d, l, r),
+            AluBinOp::Shr => lsrv_reg(is64, d, l, r),
+            AluBinOp::Sar => asrv_reg(is64, d, l, r),
+        };
+        self.emit(ins);
+        if set_flags && matches!(op, AluBinOp::Or | AluBinOp::Xor) {
+            self.emit(ands_reg(is64, XZR, d, d));
         }
     }
 }
@@ -492,6 +681,10 @@ fn mov_reg(is64: bool, rd: u32, rm: u32) -> u32 {
     sf(is64) | 0x2A00_03E0 | (rm << 16) | rd
 }
 
+fn orn_reg(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    sf(is64) | 0x2A20_0000 | (rm << 16) | (rn << 5) | rd
+}
+
 fn add_reg(is64: bool, s: bool, rd: u32, rn: u32, rm: u32) -> u32 {
     sf(is64) | ((s as u32) << 29) | 0x0B00_0000 | (rm << 16) | (rn << 5) | rd
 }
@@ -514,6 +707,26 @@ fn sub_imm12(is64: bool, s: bool, rd: u32, rn: u32, imm12: u32) -> u32 {
 
 fn mul_reg(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
     sf(is64) | 0x1B00_7C00 | (rm << 16) | (rn << 5) | rd
+}
+
+fn msub_reg(is64: bool, rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    sf(is64) | 0x1B00_8000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+
+fn udiv_reg(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    sf(is64) | 0x1AC0_0800 | (rm << 16) | (rn << 5) | rd
+}
+
+fn sdiv_reg(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    sf(is64) | 0x1AC0_0C00 | (rm << 16) | (rn << 5) | rd
+}
+
+fn csel(is64: bool, rd: u32, rn: u32, rm: u32, cond: u32) -> u32 {
+    sf(is64) | 0x1A80_0000 | (rm << 16) | (cond << 12) | (rn << 5) | rd
+}
+
+fn cset(is64: bool, rd: u32, cond: u32) -> u32 {
+    sf(is64) | 0x1A9F_07E0 | ((cond ^ 1) << 12) | rd
 }
 
 fn and_reg(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
@@ -552,8 +765,25 @@ fn ubfm(is64: bool, rd: u32, rn: u32, immr: u32, imms: u32) -> u32 {
     sf(is64) | ((is64 as u32) << 22) | 0x5300_0000 | (immr << 16) | (imms << 10) | (rn << 5) | rd
 }
 
+fn ubfx64(rd: u32, rn: u32, lsb: u32, width: u32) -> u32 {
+    0xD340_0000 | (lsb << 16) | ((lsb + width - 1) << 10) | (rn << 5) | rd
+}
+
+fn sbfm(is64: bool, rd: u32, rn: u32, immr: u32, imms: u32) -> u32 {
+    sf(is64) | ((is64 as u32) << 22) | 0x1300_0000 | (immr << 16) | (imms << 10) | (rn << 5) | rd
+}
+
+fn br_reg(rn: u32) -> u32 {
+    0xD61F_0000 | (rn << 5)
+}
+
 fn ldr_uimm0(w: Width, rt: u32, rn: u32) -> u32 {
     (size_bits(w) << 30) | 0x3940_0000 | (rn << 5) | rt
+}
+
+fn ldr_uimm(w: Width, rt: u32, rn: u32, byte_off: u32) -> u32 {
+    let scaled = byte_off / w.bytes();
+    (size_bits(w) << 30) | 0x3940_0000 | ((scaled & 0xFFF) << 10) | (rn << 5) | rt
 }
 
 fn str_uimm0(w: Width, rt: u32, rn: u32) -> u32 {

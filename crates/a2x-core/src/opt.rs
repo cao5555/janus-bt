@@ -1,7 +1,7 @@
 //! Optimizer passes operating on guest-agnostic `IrRegion`.
 //!
-//! Currently implements Dead Flag Elimination (DFE) using backward CFG liveness
-//! analysis so ALU ops whose condition flags are overwritten before any `CondBranch`
+//! Dead Flag Elimination (DFE) uses backward CFG liveness analysis so ALU ops
+//! whose condition flags are overwritten before any `CondBranch`, `CMov`, `SetCc`,
 //! or region exit stop computing NZCV flags.
 
 use crate::ir::{AluBinOp, IrInst, IrRegion, Terminator};
@@ -17,8 +17,11 @@ pub fn optimize_region(region: &mut IrRegion, enable_dfe: bool) -> OptStats {
         let mut before = 0;
         for b in &region.blocks {
             for inst in &b.insts {
-                if let IrInst::Alu { set_flags: true, .. } = inst {
-                    before += 1;
+                match inst {
+                    IrInst::Alu { set_flags: true, .. }
+                    | IrInst::AluMem { set_flags: true, .. }
+                    | IrInst::Neg { set_flags: true, .. } => before += 1,
+                    _ => {}
                 }
             }
         }
@@ -35,7 +38,6 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
     let mut live_in = vec![false; n];
     let mut live_out = vec![false; n];
 
-    // Fixed-point backward liveness over the CFG for NZCV flags.
     let mut changed = true;
     while changed {
         changed = false;
@@ -44,17 +46,23 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             let mut out = match b.term {
                 Terminator::Branch { target } => live_in[target],
                 Terminator::CondBranch { target, fallthrough, .. } => {
-                    // CondBranch directly reads flags.
                     let _ = (live_in[target], live_in[fallthrough]);
                     true
                 }
-                Terminator::Return | Terminator::Exit { .. } => true,
+                Terminator::DirectBranchExt { .. }
+                | Terminator::IndirectBranch { .. }
+                | Terminator::Return
+                | Terminator::Exit { .. } => true,
             };
             live_out[i] = out;
             for inst in b.insts.iter().rev() {
                 match inst {
+                    IrInst::CMov { .. } | IrInst::SetCc { .. } => out = true,
                     IrInst::Cmp { .. } | IrInst::Test { .. } => out = false,
-                    IrInst::Alu { op, .. } if op_clobbers_flags(*op) => out = false,
+                    IrInst::Neg { .. } => out = false,
+                    IrInst::Alu { op, .. } | IrInst::AluMem { op, .. } if op_clobbers_flags(*op) => {
+                        out = false;
+                    }
                     IrInst::Syscall { .. } | IrInst::Int { .. } => out = true,
                     _ => {}
                 }
@@ -73,15 +81,31 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
         let b = &mut region.blocks[i];
         let mut live = match b.term {
             Terminator::Branch { target } => live_in[target],
-            Terminator::CondBranch { .. } => true,
-            Terminator::Return | Terminator::Exit { .. } => true,
+            Terminator::CondBranch { .. }
+            | Terminator::DirectBranchExt { .. }
+            | Terminator::IndirectBranch { .. }
+            | Terminator::Return
+            | Terminator::Exit { .. } => true,
         };
         for inst in b.insts.iter_mut().rev() {
             match inst {
+                IrInst::CMov { .. } | IrInst::SetCc { .. } => {
+                    live = true;
+                }
                 IrInst::Cmp { .. } | IrInst::Test { .. } => {
                     live = false;
                 }
-                IrInst::Alu { op, set_flags, .. } => {
+                IrInst::Neg { set_flags, .. } => {
+                    if *set_flags {
+                        before += 1;
+                        if !live {
+                            *set_flags = false;
+                            eliminated += 1;
+                        }
+                    }
+                    live = false;
+                }
+                IrInst::Alu { op, set_flags, .. } | IrInst::AluMem { op, set_flags, .. } => {
                     if *set_flags {
                         before += 1;
                         if !live {

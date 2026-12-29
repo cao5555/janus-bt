@@ -1,5 +1,7 @@
 //! Unified guest CPU state passed across the host-to-translated-code boundary.
 
+use std::ptr;
+
 pub const REG_RAX: u8 = 0;
 pub const REG_RCX: u8 = 1;
 pub const REG_RDX: u8 = 2;
@@ -22,6 +24,33 @@ pub const EXIT_SYSCALL: u32 = 1;
 pub const EXIT_INT: u32 = 2;
 pub const EXIT_HALT: u32 = 3;
 pub const EXIT_UNIMPL: u32 = 4;
+pub const EXIT_BRANCH: u32 = 5;
+
+pub const SENTINEL_RETURN_VA: u64 = 0xDEAD_0000_0000_0000;
+pub const SENTINEL_RETURN_VA_32: u64 = 0xDEAD_0000;
+
+pub const IBC_SIZE: usize = 4096;
+pub const IBC_MASK: usize = IBC_SIZE - 1;
+
+/// 16-byte entry in the inline Indirect Branch Cache (IBC).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IbcEntry {
+    pub guest_rip: u64,
+    pub host_ptr: *const u8,
+}
+
+unsafe impl Send for IbcEntry {}
+unsafe impl Sync for IbcEntry {}
+
+impl Default for IbcEntry {
+    fn default() -> Self {
+        Self {
+            guest_rip: u64::MAX,
+            host_ptr: ptr::null(),
+        }
+    }
+}
 
 /// Fixed-layout register state shared with the ARM64 backend.
 ///
@@ -32,6 +61,9 @@ pub const EXIT_UNIMPL: u32 = 4;
 /// - `144..148` : `exit_reason`
 /// - `148..152` : `exit_imm`
 /// - `152..156` : `is_32bit`
+/// - `156..160` : `_pad`
+/// - `160..168` : `ibc_ptr`
+/// - `168..176` : `ibc_hits`
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct CpuState {
@@ -42,6 +74,8 @@ pub struct CpuState {
     pub exit_imm: u32,
     pub is_32bit: u32,
     pub _pad: u32,
+    pub ibc_ptr: *mut IbcEntry,
+    pub ibc_hits: u64,
 }
 
 impl Default for CpuState {
@@ -54,6 +88,8 @@ impl Default for CpuState {
             exit_imm: 0,
             is_32bit: 0,
             _pad: 0,
+            ibc_ptr: ptr::null_mut(),
+            ibc_hits: 0,
         }
     }
 }
@@ -73,3 +109,5 @@ pub const OFF_RIP: u32 = 128;
 pub const OFF_RFLAGS: u32 = 136;
 pub const OFF_EXIT_REASON: u32 = 144;
 pub const OFF_EXIT_IMM: u32 = 148;
+pub const OFF_IBC_PTR: u32 = 160;
+pub const OFF_IBC_HITS: u32 = 168;

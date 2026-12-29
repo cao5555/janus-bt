@@ -2,20 +2,28 @@
 //!
 //! Performs BFS discovery of reachable basic blocks inside the code buffer so
 //! forward and backward branches (hot loops) stay inside one multi-block `IrRegion`.
+//! External `CALL`/`JMP` and indirect branches exit via `DirectBranchExt` /
+//! `IndirectBranch` and chain cleanly through the inline ARM64 IBC.
 
 use crate::frontend::GuestFrontend;
 use crate::ir::{
     AluBinOp, BasicBlock, CondCode, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand,
     Terminator, Width,
 };
-use crate::state::{EXIT_HALT, EXIT_INT, EXIT_SYSCALL, EXIT_UNIMPL, REG_RSP};
+use crate::state::{EXIT_HALT, EXIT_INT, EXIT_SYSCALL, EXIT_UNIMPL, REG_RAX, REG_RBP, REG_RSP};
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub struct X86Frontend;
 
 impl GuestFrontend for X86Frontend {
-    fn lift_region(&self, code: &[u8], base_va: u64, entry_va: u64, arch: GuestArch) -> Result<IrRegion, String> {
+    fn lift_region(
+        &self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+        arch: GuestArch,
+    ) -> Result<IrRegion, String> {
         let bitness = match arch {
             GuestArch::X86_64 => 64,
             GuestArch::I386 => 32,
@@ -53,7 +61,7 @@ impl GuestFrontend for X86Frontend {
                 let mnemonic = inst.mnemonic();
                 decoded_at.insert(va, inst);
 
-                if let Some(_cc) = mnemonic_to_cc(mnemonic) {
+                if mnemonic_to_cc(mnemonic).is_some() {
                     let target = inst.near_branch_target();
                     if target >= base_va && target < end_va && leaders.insert(target) {
                         work.push_back(target);
@@ -65,10 +73,7 @@ impl GuestFrontend for X86Frontend {
                 }
                 match mnemonic {
                     Mnemonic::Jmp => {
-                        if inst.op_kind(0) == OpKind::NearBranch64
-                            || inst.op_kind(0) == OpKind::NearBranch32
-                            || inst.op_kind(0) == OpKind::NearBranch16
-                        {
+                        if is_near_branch(inst.op_kind(0)) {
                             let target = inst.near_branch_target();
                             if target >= base_va && target < end_va && leaders.insert(target) {
                                 work.push_back(target);
@@ -76,7 +81,9 @@ impl GuestFrontend for X86Frontend {
                         }
                         break;
                     }
-                    Mnemonic::Ret
+                    // Keep CALL targets as separate regions so they chain cleanly through IBC.
+                    Mnemonic::Call
+                    | Mnemonic::Ret
                     | Mnemonic::Syscall
                     | Mnemonic::Int
                     | Mnemonic::Hlt
@@ -104,6 +111,7 @@ impl GuestFrontend for X86Frontend {
             sorted.iter().enumerate().map(|(i, &va)| (va, i)).collect();
 
         // Pass 2: Lift each discovered basic block into IrInst + Terminator.
+        let ptr_w = if bitness == 64 { Width::B64 } else { Width::B32 };
         let mut blocks = Vec::with_capacity(sorted.len());
         for (id, &start_va) in sorted.iter().enumerate() {
             let mut insts = Vec::new();
@@ -146,15 +154,70 @@ impl GuestFrontend for X86Frontend {
                     break;
                 }
 
+                if let Some(cc) = cmov_to_cc(m) {
+                    let dst = reg_index(inst.op_register(0))?;
+                    let width = reg_width(inst.op_register(0));
+                    let src = extract_operand_or_mem(inst, 1, width)?;
+                    insts.push(IrInst::CMov {
+                        cc,
+                        dst,
+                        src,
+                        width,
+                    });
+                    va = next_va;
+                    if let Some(&next_bb) = va_to_id.get(&va) {
+                        term = Terminator::Branch { target: next_bb };
+                        break;
+                    }
+                    continue;
+                }
+
+                if let Some(cc) = setcc_to_cc(m) {
+                    let dst = reg_index(inst.op_register(0))?;
+                    insts.push(IrInst::SetCc { cc, dst });
+                    va = next_va;
+                    if let Some(&next_bb) = va_to_id.get(&va) {
+                        term = Terminator::Branch { target: next_bb };
+                        break;
+                    }
+                    continue;
+                }
+
                 match m {
                     Mnemonic::Nop => insts.push(IrInst::Nop),
-                    Mnemonic::Mov => lift_mov(inst, &mut insts, bitness)?,
+                    Mnemonic::Mov => lift_mov(inst, &mut insts)?,
                     Mnemonic::Movzx => {
                         let dst = reg_index(inst.op_register(0))?;
                         let src = reg_index(inst.op_register(1))?;
                         let src_width = reg_width(inst.op_register(1));
-                        insts.push(IrInst::MovZx { dst, src, src_width });
+                        insts.push(IrInst::MovZx {
+                            dst,
+                            src,
+                            src_width,
+                        });
                     }
+                    Mnemonic::Movsx | Mnemonic::Movsxd => {
+                        let dst = reg_index(inst.op_register(0))?;
+                        let dst_width = reg_width(inst.op_register(0));
+                        let src = reg_index(inst.op_register(1))?;
+                        let src_width = reg_width(inst.op_register(1));
+                        insts.push(IrInst::MovSx {
+                            dst,
+                            src,
+                            src_width,
+                            dst_width,
+                        });
+                    }
+                    Mnemonic::Cdqe => {
+                        insts.push(IrInst::MovSx {
+                            dst: REG_RAX,
+                            src: REG_RAX,
+                            src_width: Width::B32,
+                            dst_width: Width::B64,
+                        });
+                    }
+                    Mnemonic::Cdq => insts.push(IrInst::SignExtendA { width: Width::B32 }),
+                    Mnemonic::Cqo => insts.push(IrInst::SignExtendA { width: Width::B64 }),
                     Mnemonic::Lea => {
                         let dst = reg_index(inst.op_register(0))?;
                         let width = reg_width(inst.op_register(0));
@@ -163,87 +226,183 @@ impl GuestFrontend for X86Frontend {
                     }
                     Mnemonic::Add => lift_alu(inst, AluBinOp::Add, &mut insts, true)?,
                     Mnemonic::Sub => lift_alu(inst, AluBinOp::Sub, &mut insts, true)?,
-                    Mnemonic::Imul if inst.op_count() == 2 => {
-                        lift_alu(inst, AluBinOp::Mul, &mut insts, true)?
-                    }
+                    Mnemonic::Imul => lift_imul(inst, &mut insts)?,
                     Mnemonic::And => lift_alu(inst, AluBinOp::And, &mut insts, true)?,
                     Mnemonic::Or => lift_alu(inst, AluBinOp::Or, &mut insts, true)?,
                     Mnemonic::Xor => lift_alu(inst, AluBinOp::Xor, &mut insts, true)?,
                     Mnemonic::Shl | Mnemonic::Sal => lift_alu(inst, AluBinOp::Shl, &mut insts, true)?,
                     Mnemonic::Shr => lift_alu(inst, AluBinOp::Shr, &mut insts, true)?,
                     Mnemonic::Sar => lift_alu(inst, AluBinOp::Sar, &mut insts, true)?,
-                    Mnemonic::Inc => {
+                    Mnemonic::Neg => {
                         let dst = reg_index(inst.op_register(0))?;
                         let width = reg_width(inst.op_register(0));
-                        insts.push(IrInst::Alu {
-                            op: AluBinOp::Add,
+                        insts.push(IrInst::Neg {
                             dst,
-                            src: Operand::Imm(1),
                             width,
                             set_flags: true,
                         });
+                    }
+                    Mnemonic::Not => {
+                        let dst = reg_index(inst.op_register(0))?;
+                        let width = reg_width(inst.op_register(0));
+                        insts.push(IrInst::Not { dst, width });
+                    }
+                    Mnemonic::Div | Mnemonic::Idiv => {
+                        let width = match inst.op_kind(0) {
+                            OpKind::Register => reg_width(inst.op_register(0)),
+                            OpKind::Memory => mem_width(inst),
+                            _ => ptr_w,
+                        };
+                        let src = extract_operand_or_mem(inst, 0, width)?;
+                        insts.push(IrInst::Div {
+                            src,
+                            width,
+                            signed: m == Mnemonic::Idiv,
+                        });
+                    }
+                    Mnemonic::Xchg => {
+                        let a = reg_index(inst.op_register(0))?;
+                        let b = reg_index(inst.op_register(1))?;
+                        let width = reg_width(inst.op_register(0));
+                        insts.push(IrInst::Xchg { a, b, width });
+                    }
+                    Mnemonic::Inc => {
+                        if inst.op_kind(0) == OpKind::Memory {
+                            let dst_mem = extract_mem_addr(inst)?;
+                            let width = mem_width(inst);
+                            insts.push(IrInst::AluMem {
+                                op: AluBinOp::Add,
+                                dst_mem,
+                                src: Operand::Imm(1),
+                                width,
+                                set_flags: true,
+                                order: MemOrder::Tso,
+                            });
+                        } else {
+                            let dst = reg_index(inst.op_register(0))?;
+                            let width = reg_width(inst.op_register(0));
+                            insts.push(IrInst::Alu {
+                                op: AluBinOp::Add,
+                                dst,
+                                src: Operand::Imm(1),
+                                width,
+                                set_flags: true,
+                            });
+                        }
                     }
                     Mnemonic::Dec => {
-                        let dst = reg_index(inst.op_register(0))?;
-                        let width = reg_width(inst.op_register(0));
-                        insts.push(IrInst::Alu {
-                            op: AluBinOp::Sub,
-                            dst,
-                            src: Operand::Imm(1),
-                            width,
-                            set_flags: true,
-                        });
+                        if inst.op_kind(0) == OpKind::Memory {
+                            let dst_mem = extract_mem_addr(inst)?;
+                            let width = mem_width(inst);
+                            insts.push(IrInst::AluMem {
+                                op: AluBinOp::Sub,
+                                dst_mem,
+                                src: Operand::Imm(1),
+                                width,
+                                set_flags: true,
+                                order: MemOrder::Tso,
+                            });
+                        } else {
+                            let dst = reg_index(inst.op_register(0))?;
+                            let width = reg_width(inst.op_register(0));
+                            insts.push(IrInst::Alu {
+                                op: AluBinOp::Sub,
+                                dst,
+                                src: Operand::Imm(1),
+                                width,
+                                set_flags: true,
+                            });
+                        }
                     }
                     Mnemonic::Cmp => {
-                        let (lhs, width) = match inst.op_kind(0) {
-                            OpKind::Register => {
-                                (reg_index(inst.op_register(0))?, reg_width(inst.op_register(0)))
-                            }
+                        let width = match inst.op_kind(0) {
+                            OpKind::Register => reg_width(inst.op_register(0)),
+                            OpKind::Memory => mem_width(inst),
                             _ => return Err(format!("unsupported CMP lhs at 0x{va:x}")),
                         };
-                        let rhs = extract_operand(inst, 1, width)?;
-                        insts.push(IrInst::Cmp { lhs, rhs, width });
+                        match inst.op_kind(0) {
+                            OpKind::Register => {
+                                let lhs = reg_index(inst.op_register(0))?;
+                                let rhs = extract_operand_or_mem(inst, 1, width)?;
+                                insts.push(IrInst::Cmp { lhs, rhs, width });
+                            }
+                            OpKind::Memory => {
+                                let lhs_mem = extract_mem_addr(inst)?;
+                                let rhs = extract_operand(inst, 1, width)?;
+                                insts.push(IrInst::AluMem {
+                                    op: AluBinOp::Sub,
+                                    dst_mem: lhs_mem,
+                                    src: rhs,
+                                    width,
+                                    set_flags: true,
+                                    order: MemOrder::Tso,
+                                });
+                            }
+                            _ => unreachable!(),
+                        }
                     }
                     Mnemonic::Test => {
                         let lhs = reg_index(inst.op_register(0))?;
                         let width = reg_width(inst.op_register(0));
-                        let rhs = extract_operand(inst, 1, width)?;
+                        let rhs = extract_operand_or_mem(inst, 1, width)?;
                         insts.push(IrInst::Test { lhs, rhs, width });
                     }
                     Mnemonic::Push => {
-                        let w = if bitness == 64 { Width::B64 } else { Width::B32 };
-                        let src = extract_operand(inst, 0, w)?;
-                        insts.push(IrInst::Push { src, width: w });
+                        let src = extract_operand_or_mem(inst, 0, ptr_w)?;
+                        insts.push(IrInst::Push { src, width: ptr_w });
                     }
                     Mnemonic::Pop => {
-                        let w = if bitness == 64 { Width::B64 } else { Width::B32 };
                         let dst = reg_index(inst.op_register(0))?;
-                        insts.push(IrInst::Pop { dst, width: w });
+                        insts.push(IrInst::Pop { dst, width: ptr_w });
+                    }
+                    Mnemonic::Leave => {
+                        insts.push(IrInst::Mov {
+                            dst: REG_RSP,
+                            src: Operand::Reg(REG_RBP),
+                            width: ptr_w,
+                        });
+                        insts.push(IrInst::Pop {
+                            dst: REG_RBP,
+                            width: ptr_w,
+                        });
                     }
                     Mnemonic::Jmp => {
-                        let target_va = inst.near_branch_target();
-                        if let Some(&tbb) = va_to_id.get(&target_va) {
-                            term = Terminator::Branch { target: tbb };
+                        if is_near_branch(inst.op_kind(0)) {
+                            let target_va = inst.near_branch_target();
+                            if let Some(&tbb) = va_to_id.get(&target_va) {
+                                term = Terminator::Branch { target: tbb };
+                            } else {
+                                term = Terminator::DirectBranchExt { target_va };
+                            }
+                        } else if inst.op_kind(0) == OpKind::Register {
+                            let reg = reg_index(inst.op_register(0))?;
+                            term = Terminator::IndirectBranch { reg };
                         } else {
                             term = Terminator::Exit {
-                                next_rip: target_va,
+                                next_rip: va,
                                 reason: EXIT_UNIMPL,
                             };
                         }
                         break;
                     }
                     Mnemonic::Call => {
-                        let w = if bitness == 64 { Width::B64 } else { Width::B32 };
                         insts.push(IrInst::Push {
                             src: Operand::Imm(next_va),
-                            width: w,
+                            width: ptr_w,
                         });
-                        // Direct call exits region for Phase 1 runtime dispatch.
-                        let _ = REG_RSP;
-                        term = Terminator::Exit {
-                            next_rip: inst.near_branch_target(),
-                            reason: EXIT_UNIMPL,
-                        };
+                        if is_near_branch(inst.op_kind(0)) {
+                            term = Terminator::DirectBranchExt {
+                                target_va: inst.near_branch_target(),
+                            };
+                        } else if inst.op_kind(0) == OpKind::Register {
+                            let reg = reg_index(inst.op_register(0))?;
+                            term = Terminator::IndirectBranch { reg };
+                        } else {
+                            term = Terminator::Exit {
+                                next_rip: va,
+                                reason: EXIT_UNIMPL,
+                            };
+                        }
                         break;
                     }
                     Mnemonic::Ret => {
@@ -305,7 +464,14 @@ impl GuestFrontend for X86Frontend {
     }
 }
 
-fn lift_mov(inst: &Instruction, insts: &mut Vec<IrInst>, _bitness: u32) -> Result<(), String> {
+fn is_near_branch(k: OpKind) -> bool {
+    matches!(
+        k,
+        OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
+    )
+}
+
+fn lift_mov(inst: &Instruction, insts: &mut Vec<IrInst>) -> Result<(), String> {
     let k0 = inst.op_kind(0);
     let k1 = inst.op_kind(1);
     match (k0, k1) {
@@ -319,12 +485,6 @@ fn lift_mov(inst: &Instruction, insts: &mut Vec<IrInst>, _bitness: u32) -> Resul
                 width,
             });
         }
-        (OpKind::Register, _) if k1 != OpKind::Memory => {
-            let dst = reg_index(inst.op_register(0))?;
-            let width = reg_width(inst.op_register(0));
-            let src = extract_operand(inst, 1, width)?;
-            insts.push(IrInst::Mov { dst, src, width });
-        }
         (OpKind::Register, OpKind::Memory) => {
             let dst = reg_index(inst.op_register(0))?;
             let width = reg_width(inst.op_register(0));
@@ -335,6 +495,12 @@ fn lift_mov(inst: &Instruction, insts: &mut Vec<IrInst>, _bitness: u32) -> Resul
                 width,
                 order: MemOrder::Tso,
             });
+        }
+        (OpKind::Register, _) => {
+            let dst = reg_index(inst.op_register(0))?;
+            let width = reg_width(inst.op_register(0));
+            let src = extract_operand(inst, 1, width)?;
+            insts.push(IrInst::Mov { dst, src, width });
         }
         (OpKind::Memory, _) => {
             let addr = extract_mem_addr(inst)?;
@@ -358,9 +524,23 @@ fn lift_alu(
     insts: &mut Vec<IrInst>,
     set_flags: bool,
 ) -> Result<(), String> {
+    if inst.op_kind(0) == OpKind::Memory {
+        let dst_mem = extract_mem_addr(inst)?;
+        let width = mem_width(inst);
+        let src = extract_operand(inst, 1, width)?;
+        insts.push(IrInst::AluMem {
+            op,
+            dst_mem,
+            src,
+            width,
+            set_flags,
+            order: MemOrder::Tso,
+        });
+        return Ok(());
+    }
     let dst = reg_index(inst.op_register(0))?;
     let width = reg_width(inst.op_register(0));
-    let src = extract_operand(inst, 1, width)?;
+    let src = extract_operand_or_mem(inst, 1, width)?;
     insts.push(IrInst::Alu {
         op,
         dst,
@@ -371,7 +551,39 @@ fn lift_alu(
     Ok(())
 }
 
+fn lift_imul(inst: &Instruction, insts: &mut Vec<IrInst>) -> Result<(), String> {
+    match inst.op_count() {
+        2 => lift_alu(inst, AluBinOp::Mul, insts, true),
+        3 => {
+            // imul dst, src, imm
+            let dst = reg_index(inst.op_register(0))?;
+            let width = reg_width(inst.op_register(0));
+            let src = extract_operand_or_mem(inst, 1, width)?;
+            let imm = extract_operand(inst, 2, width)?;
+            insts.push(IrInst::Mov { dst, src, width });
+            insts.push(IrInst::Alu {
+                op: AluBinOp::Mul,
+                dst,
+                src: imm,
+                width,
+                set_flags: true,
+            });
+            Ok(())
+        }
+        c => Err(format!("unsupported IMUL operand count {c}")),
+    }
+}
+
 fn extract_mem_addr(inst: &Instruction) -> Result<MemAddr, String> {
+    if inst.memory_base() == Register::RIP || inst.memory_base() == Register::EIP {
+        return Ok(MemAddr {
+            abs_base: Some(inst.ip_rel_memory_address()),
+            base: None,
+            index: None,
+            scale: 1,
+            disp: 0,
+        });
+    }
     let base = if inst.memory_base() == Register::None {
         None
     } else {
@@ -385,11 +597,20 @@ fn extract_mem_addr(inst: &Instruction) -> Result<MemAddr, String> {
     let scale = inst.memory_index_scale() as u8;
     let disp = inst.memory_displacement64() as i32;
     Ok(MemAddr {
+        abs_base: None,
         base,
         index,
         scale,
         disp,
     })
+}
+
+fn extract_operand_or_mem(inst: &Instruction, idx: u32, width: Width) -> Result<Operand, String> {
+    if inst.op_kind(idx) == OpKind::Memory {
+        Ok(Operand::Mem(extract_mem_addr(inst)?))
+    } else {
+        extract_operand(inst, idx, width)
+    }
 }
 
 fn extract_operand(inst: &Instruction, idx: u32, width: Width) -> Result<Operand, String> {
@@ -429,6 +650,38 @@ fn mnemonic_to_cc(m: Mnemonic) -> Option<CondCode> {
         Mnemonic::Jbe => Some(CondCode::Be),
         Mnemonic::Ja => Some(CondCode::A),
         Mnemonic::Jae => Some(CondCode::Ae),
+        _ => None,
+    }
+}
+
+fn cmov_to_cc(m: Mnemonic) -> Option<CondCode> {
+    match m {
+        Mnemonic::Cmove => Some(CondCode::E),
+        Mnemonic::Cmovne => Some(CondCode::Ne),
+        Mnemonic::Cmovl => Some(CondCode::L),
+        Mnemonic::Cmovle => Some(CondCode::Le),
+        Mnemonic::Cmovg => Some(CondCode::G),
+        Mnemonic::Cmovge => Some(CondCode::Ge),
+        Mnemonic::Cmovb => Some(CondCode::B),
+        Mnemonic::Cmovbe => Some(CondCode::Be),
+        Mnemonic::Cmova => Some(CondCode::A),
+        Mnemonic::Cmovae => Some(CondCode::Ae),
+        _ => None,
+    }
+}
+
+fn setcc_to_cc(m: Mnemonic) -> Option<CondCode> {
+    match m {
+        Mnemonic::Sete => Some(CondCode::E),
+        Mnemonic::Setne => Some(CondCode::Ne),
+        Mnemonic::Setl => Some(CondCode::L),
+        Mnemonic::Setle => Some(CondCode::Le),
+        Mnemonic::Setg => Some(CondCode::G),
+        Mnemonic::Setge => Some(CondCode::Ge),
+        Mnemonic::Setb => Some(CondCode::B),
+        Mnemonic::Setbe => Some(CondCode::Be),
+        Mnemonic::Seta => Some(CondCode::A),
+        Mnemonic::Setae => Some(CondCode::Ae),
         _ => None,
     }
 }

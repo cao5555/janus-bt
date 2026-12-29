@@ -1,8 +1,11 @@
-//! Minimal static ELF64 (`EM_X86_64`) and ELF32 (`EM_386`) loader + Linux syscall handler.
+//! Static ELF64 (`EM_X86_64`) and ELF32 (`EM_386`) loader + mapped guest memory + Linux syscall handler.
 
 use a2x_core::ir::GuestArch;
 use a2x_core::runtime::SyscallHandler;
-use a2x_core::state::{CpuState, REG_RAX, REG_RBX, REG_RCX, REG_RDI, REG_RDX, REG_RSI};
+use a2x_core::state::{
+    CpuState, REG_RAX, REG_RBX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, SENTINEL_RETURN_VA,
+    SENTINEL_RETURN_VA_32,
+};
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELFCLASS32: u8 = 1;
@@ -25,6 +28,61 @@ pub struct LoadedElf {
     pub base_va: u64,
     pub flat_code: Vec<u8>,
     pub segments: Vec<ElfSegment>,
+}
+
+/// Real contiguous guest memory image with an allocated 1 MiB guest stack.
+pub struct MappedElf {
+    pub elf: LoadedElf,
+    pub guest_base: u64,
+    pub image: Vec<u8>,
+    pub stack: Vec<u8>,
+    pub initial_rsp: u64,
+    pub initial_rip: u64,
+}
+
+impl MappedElf {
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        let elf = parse_static_elf(data)?;
+        let min_va = elf.segments.iter().map(|s| s.vaddr).min().unwrap();
+        let max_va = elf
+            .segments
+            .iter()
+            .map(|s| s.vaddr + s.memsz)
+            .max()
+            .unwrap();
+        let total = (max_va - min_va) as usize;
+        let mut image = vec![0u8; total.max(4096)];
+        for seg in &elf.segments {
+            let off = (seg.vaddr - min_va) as usize;
+            let len = seg.data.len();
+            image[off..off + len].copy_from_slice(&seg.data);
+        }
+        let guest_base = image.as_ptr() as u64;
+        let stack_len = 1024 * 1024;
+        let mut stack = vec![0u8; stack_len];
+        let is_32 = elf.arch == GuestArch::I386;
+        let sentinel = if is_32 {
+            SENTINEL_RETURN_VA_32
+        } else {
+            SENTINEL_RETURN_VA
+        };
+        let sp_off = stack_len - 16;
+        if is_32 {
+            stack[sp_off..sp_off + 4].copy_from_slice(&(sentinel as u32).to_le_bytes());
+        } else {
+            stack[sp_off..sp_off + 8].copy_from_slice(&sentinel.to_le_bytes());
+        }
+        let initial_rsp = stack.as_ptr() as u64 + sp_off as u64;
+        let initial_rip = guest_base + (elf.entry_va - min_va);
+        Ok(Self {
+            elf,
+            guest_base,
+            image,
+            stack,
+            initial_rsp,
+            initial_rip,
+        })
+    }
 }
 
 pub fn parse_static_elf(data: &[u8]) -> Result<LoadedElf, String> {
@@ -115,7 +173,11 @@ fn parse_elf32(data: &[u8]) -> Result<LoadedElf, String> {
     build_loaded(GuestArch::I386, entry_va, segments)
 }
 
-fn build_loaded(arch: GuestArch, entry_va: u64, segments: Vec<ElfSegment>) -> Result<LoadedElf, String> {
+fn build_loaded(
+    arch: GuestArch,
+    entry_va: u64,
+    segments: Vec<ElfSegment>,
+) -> Result<LoadedElf, String> {
     if segments.is_empty() {
         return Err("ELF has no PT_LOAD segments".to_string());
     }
@@ -135,6 +197,7 @@ fn build_loaded(arch: GuestArch, entry_va: u64, segments: Vec<ElfSegment>) -> Re
 pub struct LinuxSyscallHandler {
     pub exit_code: Option<i32>,
     pub stdout_capture: Vec<u8>,
+    pub brk_cur: u64,
 }
 
 impl Default for LinuxSyscallHandler {
@@ -148,6 +211,7 @@ impl LinuxSyscallHandler {
         Self {
             exit_code: None,
             stdout_capture: Vec::new(),
+            brk_cur: 0,
         }
     }
 }
@@ -156,6 +220,21 @@ impl SyscallHandler for LinuxSyscallHandler {
     fn handle_syscall(&mut self, state: &mut CpuState) -> Result<bool, String> {
         let nr = state.regs[REG_RAX as usize];
         match nr {
+            0 => {
+                // read(fd, buf, count)
+                let fd = state.regs[REG_RDI as usize] as i32;
+                let buf = state.regs[REG_RSI as usize] as *mut u8;
+                let len = state.regs[REG_RDX as usize] as usize;
+                if fd == 0 {
+                    use std::io::Read;
+                    let slice = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+                    let n = std::io::stdin().read(slice).unwrap_or(0);
+                    state.regs[REG_RAX as usize] = n as u64;
+                } else {
+                    state.regs[REG_RAX as usize] = 0;
+                }
+                Ok(true)
+            }
             1 => {
                 // write(fd, buf, count)
                 let fd = state.regs[REG_RDI as usize] as i32;
@@ -174,6 +253,15 @@ impl SyscallHandler for LinuxSyscallHandler {
                 state.regs[REG_RAX as usize] = len as u64;
                 Ok(true)
             }
+            12 => {
+                // brk(addr)
+                let req = state.regs[REG_RDI as usize];
+                if req != 0 {
+                    self.brk_cur = req;
+                }
+                state.regs[REG_RAX as usize] = self.brk_cur;
+                Ok(true)
+            }
             39 => {
                 // getpid
                 state.regs[REG_RAX as usize] = std::process::id() as u64;
@@ -183,6 +271,21 @@ impl SyscallHandler for LinuxSyscallHandler {
                 // exit / exit_group
                 self.exit_code = Some(state.regs[REG_RDI as usize] as i32);
                 Ok(false)
+            }
+            228 => {
+                // clock_gettime(clk_id, tp)
+                let tp = state.regs[REG_RSI as usize] as *mut u64;
+                if !tp.is_null() {
+                    let dur = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    unsafe {
+                        tp.write(dur.as_secs());
+                        tp.add(1).write(dur.subsec_nanos() as u64);
+                    }
+                }
+                state.regs[REG_RAX as usize] = 0;
+                Ok(true)
             }
             other => Err(format!("unimplemented Linux x86_64 syscall {other}")),
         }
@@ -224,29 +327,91 @@ impl SyscallHandler for LinuxSyscallHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
 
     #[test]
     fn parses_minimal_elf64_x86_64() {
         let mut buf = vec![0u8; 64 + 56 + 16];
         buf[0..4].copy_from_slice(ELF_MAGIC);
         buf[4] = ELFCLASS64;
-        buf[5] = 1; // little endian
+        buf[5] = 1;
         buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
-        buf[24..32].copy_from_slice(&0x400000u64.to_le_bytes()); // e_entry
-        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
-        // PT_LOAD
+        buf[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
         let ph = 64;
         buf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
-        buf[ph + 8..ph + 16].copy_from_slice(&120u64.to_le_bytes()); // p_offset
-        buf[ph + 16..ph + 24].copy_from_slice(&0x400000u64.to_le_bytes()); // p_vaddr
-        buf[ph + 32..ph + 40].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
-        buf[ph + 40..ph + 48].copy_from_slice(&16u64.to_le_bytes()); // p_memsz
-        buf[120] = 0xC3; // ret
+        buf[ph + 8..ph + 16].copy_from_slice(&120u64.to_le_bytes());
+        buf[ph + 16..ph + 24].copy_from_slice(&0x400000u64.to_le_bytes());
+        buf[ph + 32..ph + 40].copy_from_slice(&16u64.to_le_bytes());
+        buf[ph + 40..ph + 48].copy_from_slice(&16u64.to_le_bytes());
+        buf[120] = 0xC3;
         let elf = parse_static_elf(&buf).expect("valid elf64");
         assert_eq!(elf.arch, GuestArch::X86_64);
         assert_eq!(elf.entry_va, 0x400000);
         assert_eq!(elf.flat_code[0], 0xC3);
+    }
+
+    #[test]
+    fn runs_end_to_end_elf64_write_and_exit() {
+        // Code @ 0x0:
+        //   mov eax, 1            (B8 01 00 00 00)
+        //   mov edi, 1            (BF 01 00 00 00)
+        //   lea rsi, [rip + 14]   (48 8D 35 0E 00 00 00) -> points to +30
+        //   mov edx, 20           (BA 14 00 00 00)
+        //   syscall               (0F 05)
+        //   mov eax, 60           (B8 3C 00 00 00)
+        //   xor edi, edi          (31 FF)
+        //   syscall               (0F 05)
+        //   "Hello from a2x ELF!\n" @ +32 (offset: next_ip after lea is 17; disp=15 -> 32)
+        let msg = b"Hello from a2x ELF!\n";
+        let mut payload = vec![
+            0xB8, 0x01, 0x00, 0x00, 0x00,
+            0xBF, 0x01, 0x00, 0x00, 0x00,
+            0x48, 0x8D, 0x35, 0x0F, 0x00, 0x00, 0x00,
+            0xBA, 0x14, 0x00, 0x00, 0x00,
+            0x0F, 0x05,
+            0xB8, 0x3C, 0x00, 0x00, 0x00,
+            0x31, 0xFF,
+            0x0F, 0x05,
+        ];
+        // Adjust lea disp: next_ip after lea is 17, message starts at payload.len() = 33 -> disp = 16
+        payload[13] = (payload.len() - 17) as u8;
+        payload.extend_from_slice(msg);
+
+        let mut buf = vec![0u8; 64 + 56 + payload.len()];
+        buf[0..4].copy_from_slice(ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = 1;
+        buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let ph = 64;
+        buf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[ph + 8..ph + 16].copy_from_slice(&120u64.to_le_bytes());
+        buf[ph + 16..ph + 24].copy_from_slice(&0x400000u64.to_le_bytes());
+        let sz = payload.len() as u64;
+        buf[ph + 32..ph + 40].copy_from_slice(&sz.to_le_bytes());
+        buf[ph + 40..ph + 48].copy_from_slice(&sz.to_le_bytes());
+        buf[120..120 + payload.len()].copy_from_slice(&payload);
+
+        let mapped = MappedElf::from_bytes(&buf).expect("map elf64");
+        let mut eng = ExecutionEngine::new(EngineConfig::default());
+        let mut st = CpuState::new(mapped.initial_rip, false);
+        st.regs[a2x_core::state::REG_RSP as usize] = mapped.initial_rsp;
+        let mut handler = LinuxSyscallHandler::new();
+        eng.run_with_syscalls(
+            &mapped.image,
+            mapped.guest_base,
+            mapped.elf.arch,
+            &mut st,
+            &mut handler,
+        )
+        .expect("run elf64");
+        assert_eq!(handler.exit_code, Some(0));
+        assert_eq!(handler.stdout_capture, msg);
     }
 }

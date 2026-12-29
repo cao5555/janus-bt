@@ -1,6 +1,7 @@
-//! Execution engine combining frontend, optimizer, backend, `.a2xcache`, `MAP_JIT`, and `Side-Table`.
+//! Execution engine combining frontend, optimizer, backend, `.a2xcache`, `MAP_JIT`,
+//! persistent region registry, inline ARM64 IBC, and `Side-Table`.
 
-use crate::backend::arm64::Arm64Backend;
+use crate::backend::arm64::{Arm64Backend, BODY_ENTRY_OFFSET};
 use crate::backend::HostBackend;
 use crate::cache::{AotCache, CachedArtifact};
 use crate::caps::TargetCaps;
@@ -9,7 +10,12 @@ use crate::frontend::GuestFrontend;
 use crate::ir::{GuestArch, IrRegion, SideTableEntry};
 use crate::jit_mem::JitMemory;
 use crate::opt::{optimize_region, OptStats};
-use crate::state::{CpuState, EXIT_INT, EXIT_RETURN, EXIT_SYSCALL};
+use crate::state::{
+    CpuState, IbcEntry, EXIT_BRANCH, EXIT_INT, EXIT_RETURN, EXIT_SYSCALL, IBC_MASK, IBC_SIZE,
+    SENTINEL_RETURN_VA, SENTINEL_RETURN_VA_32,
+};
+use std::collections::HashMap;
+use std::ptr;
 
 pub trait SyscallHandler {
     fn handle_syscall(&mut self, state: &mut CpuState) -> Result<bool, String>;
@@ -40,6 +46,11 @@ impl CompiledRegion {
         best
     }
 
+    /// Direct pointer right after the prologue for inline IBC chaining.
+    pub fn body_ptr(&self) -> *const u8 {
+        unsafe { self.mem.as_ptr().add(BODY_ENTRY_OFFSET) }
+    }
+
     pub fn execute_once(&self, state: &mut CpuState) {
         let f = self.mem.as_fn();
         f(state as *mut CpuState);
@@ -49,6 +60,7 @@ impl CompiledRegion {
 pub struct EngineConfig {
     pub caps: TargetCaps,
     pub enable_dfe: bool,
+    pub enable_ibc: bool,
     pub aot_cache: Option<AotCache>,
 }
 
@@ -57,6 +69,7 @@ impl Default for EngineConfig {
         Self {
             caps: TargetCaps::detect_host(),
             enable_dfe: true,
+            enable_ibc: true,
             aot_cache: None,
         }
     }
@@ -64,14 +77,34 @@ impl Default for EngineConfig {
 
 pub struct ExecutionEngine {
     pub config: EngineConfig,
+    regions: HashMap<u64, CompiledRegion>,
+    ibc: Box<[IbcEntry; IBC_SIZE]>,
 }
 
 impl ExecutionEngine {
     pub fn new(config: EngineConfig) -> Self {
-        Self { config }
+        let ibc = Box::new([IbcEntry::default(); IBC_SIZE]);
+        Self {
+            config,
+            regions: HashMap::new(),
+            ibc,
+        }
     }
 
-    pub fn lift(&self, code: &[u8], base_va: u64, entry_va: u64, arch: GuestArch) -> Result<IrRegion, String> {
+    pub fn reset_ibc(&mut self) {
+        for e in self.ibc.iter_mut() {
+            *e = IbcEntry::default();
+        }
+        self.regions.clear();
+    }
+
+    pub fn lift(
+        &self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+        arch: GuestArch,
+    ) -> Result<IrRegion, String> {
         X86Frontend.lift_region(code, base_va, entry_va, arch)
     }
 
@@ -127,6 +160,48 @@ impl ExecutionEngine {
         })
     }
 
+    fn ensure_region_and_ibc(
+        &mut self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+        arch: GuestArch,
+    ) -> Result<&CompiledRegion, String> {
+        if !self.regions.contains_key(&entry_va) {
+            let reg = self.compile_region(code, base_va, entry_va, arch)?;
+            if self.config.enable_ibc {
+                let slot = ((entry_va >> 2) as usize) & IBC_MASK;
+                self.ibc[slot] = IbcEntry {
+                    guest_rip: entry_va,
+                    host_ptr: reg.body_ptr(),
+                };
+            }
+            self.regions.insert(entry_va, reg);
+        }
+        Ok(self.regions.get(&entry_va).unwrap())
+    }
+
+    /// Execute a multi-function guest call until it returns to `SENTINEL_RETURN_VA`.
+    pub fn call_guest_fn(
+        &mut self,
+        code: &[u8],
+        base_va: u64,
+        arch: GuestArch,
+        state: &mut CpuState,
+    ) -> Result<(), String> {
+        struct NoopSyscall;
+        impl SyscallHandler for NoopSyscall {
+            fn handle_syscall(&mut self, _state: &mut CpuState) -> Result<bool, String> {
+                Err("unexpected syscall in call_guest_fn".to_string())
+            }
+            fn handle_int(&mut self, vec: u8, _state: &mut CpuState) -> Result<bool, String> {
+                Err(format!("unexpected int 0x{vec:02x} in call_guest_fn"))
+            }
+        }
+        let mut h = NoopSyscall;
+        self.run_with_syscalls(code, base_va, arch, state, &mut h)
+    }
+
     pub fn run_with_syscalls(
         &mut self,
         code: &[u8],
@@ -135,13 +210,41 @@ impl ExecutionEngine {
         state: &mut CpuState,
         handler: &mut dyn SyscallHandler,
     ) -> Result<(), String> {
+        let sentinel = if arch == GuestArch::I386 {
+            SENTINEL_RETURN_VA_32
+        } else {
+            SENTINEL_RETURN_VA
+        };
+        state.ibc_ptr = if self.config.enable_ibc {
+            self.ibc.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        };
+
+        let max_steps = if self.config.enable_ibc {
+            100_000usize
+        } else {
+            20_000_000usize
+        };
         let mut steps = 0usize;
-        while steps < 1024 {
+        while steps < max_steps {
             steps += 1;
-            let region = self.compile_region(code, base_va, state.rip, arch)?;
-            region.execute_once(state);
+            let cur_rip = state.rip;
+            if cur_rip == sentinel {
+                return Ok(());
+            }
+            let reg = self.ensure_region_and_ibc(code, base_va, cur_rip, arch)?;
+            let f = reg.mem.as_fn();
+            f(state as *mut CpuState);
+
             match state.exit_reason {
                 EXIT_RETURN => return Ok(()),
+                EXIT_BRANCH => {
+                    if state.rip == sentinel {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 EXIT_SYSCALL => {
                     let keep_going = handler.handle_syscall(state)?;
                     if !keep_going {
