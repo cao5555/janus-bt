@@ -1848,49 +1848,157 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         insts.push(IrInst::XmmPairAddU64 { dst: rd, src: rn });
         return Ok(());
     }
-    // MOVI Vd.2D/4S, #0 (0x6F00_E400 / 0x2F00_E400 / 0x4F00_0400 / 0x0F00_0400)
-    if (w & 0xBFFF_FC00) == 0x2F00_E400 || (w & 0xBFFF_FC00) == 0x0F00_0400 {
-        insts.push(IrInst::XmmBit {
-            op: SimdBitOp::Xor,
+    // MOVI / MVNI / FMOV modified immediate (immh == 0)
+    if (w & 0x9FF8_0400) == 0x0F00_0400 {
+        let q = ((w >> 30) & 1) != 0;
+        let op = ((w >> 29) & 1) != 0;
+        let cmode = (w >> 12) & 0xF;
+        let imm8 = ((((w >> 16) & 7) << 5) | ((w >> 5) & 0x1F)) as u8;
+        let (lo, hi) = expand_advsimd_imm(q, op, cmode, imm8)
+            .ok_or_else(|| format!("unsupported NEON MOVI/MVNI/FMOV 0x{w:08x} at 0x{va:x}"))?;
+        insts.push(IrInst::XmmConst { dst: rd, lo, hi });
+        return Ok(());
+    }
+    // USHR / SSHR / SHL vector shift by immediate (immh != 0)
+    if (w & 0x9F80_0400) == 0x0F00_0400 {
+        let immh = (w >> 19) & 0xF;
+        if immh != 0 {
+            let u = ((w >> 29) & 1) != 0;
+            let opc5 = (w >> 11) & 0x1F;
+            let imm7 = ((immh << 3) | ((w >> 16) & 7)) as u8;
+            let (elem_size, bits) = if (immh & 8) != 0 {
+                (Width::B64, 64u8)
+            } else if (immh & 4) != 0 {
+                (Width::B32, 32u8)
+            } else if (immh & 2) != 0 {
+                (Width::B16, 16u8)
+            } else {
+                return Err(format!("unsupported NEON 8-bit shift 0x{w:08x} at 0x{va:x}"));
+            };
+            let (shift, left, arithmetic) = if opc5 == 0 {
+                (bits.saturating_mul(2).saturating_sub(imm7), false, !u)
+            } else if opc5 == 10 && !u {
+                (imm7.saturating_sub(bits), true, false)
+            } else {
+                return Err(format!("unsupported NEON shift opc5={opc5} u={u} 0x{w:08x} at 0x{va:x}"));
+            };
+            if rd != rn {
+                insts.push(IrInst::XmmMov {
+                    dst: rd,
+                    src: XmmSrc::Reg(rn),
+                    elem: SimdElem::Bits128,
+                });
+            }
+            insts.push(IrInst::XmmShiftImm {
+                dst: rd,
+                elem_size,
+                shift,
+                left,
+                arithmetic,
+            });
+            return Ok(());
+        }
+    }
+    // DUP Vd.T, Wn/Xn (both Q=0 and Q=1)
+    if (w & 0xBFE0_FC00) == 0x0E00_0C00 {
+        let q = ((w >> 30) & 1) != 0;
+        let imm5 = (w >> 16) & 0x1F;
+        let elem = match imm5.trailing_zeros() {
+            0 => Width::B8,
+            1 => Width::B16,
+            2 => Width::B32,
+            3 => Width::B64,
+            _ => return Err(format!("unsupported DUP imm5={imm5} at 0x{va:x}")),
+        };
+        insts.push(IrInst::XmmDupGpr {
             dst: rd,
-            src: XmmSrc::Reg(rd),
+            src: rn,
+            elem,
+            q,
         });
         return Ok(());
     }
-    // DUP Vd.4S, Wn / DUP Vd.2D, Xn
-    if (w & 0xFFE0_FC00) == 0x4E00_0C00 {
-        let imm5 = (w >> 16) & 0x1F;
-        match imm5 {
-            4 => {
-                // DUP Vd.4S, Wn
-                insts.push(IrInst::GprToXmm {
-                    dst_xmm: rd,
-                    src_gpr: rn,
-                    width: Width::B32,
-                });
-                insts.push(IrInst::XmmPshufd {
-                    dst: rd,
-                    src: XmmSrc::Reg(rd),
-                    imm8: 0x00,
-                });
-                return Ok(());
-            }
-            8 => {
-                // DUP Vd.2D, Xn
-                insts.push(IrInst::GprToXmm {
-                    dst_xmm: rd,
-                    src_gpr: rn,
-                    width: Width::B64,
-                });
-                insts.push(IrInst::XmmPshufd {
-                    dst: rd,
-                    src: XmmSrc::Reg(rd),
-                    imm8: 0x44,
-                });
-                return Ok(());
-            }
-            _ => return Err(format!("unsupported NEON DUP imm5={imm5} at 0x{va:x}")),
+    // MLA / MLS integer (.4H/.8H/.4S)
+    if (w & 0x9F20_FC00) == 0x0E20_9400 {
+        let is_sub = ((w >> 29) & 1) != 0;
+        let sz = (w >> 22) & 3;
+        let elem = match sz {
+            1 => Width::B16,
+            2 => Width::B32,
+            _ => return Err(format!("unsupported MLA/MLS sz={sz} at 0x{va:x}")),
+        };
+        insts.push(IrInst::XmmIntMla {
+            dst: rd,
+            lhs: rn,
+            rhs: rm,
+            elem,
+            is_sub,
+        });
+        return Ok(());
+    }
+    // UMULL.4S (u=1, sz=1)
+    if (w & 0x9F20_FC00) == 0x0E20_C000 {
+        let u = ((w >> 29) & 1) != 0;
+        let sz = (w >> 22) & 3;
+        if u && sz == 1 {
+            insts.push(IrInst::XmmMulWidenU16 {
+                dst: rd,
+                lhs: rn,
+                rhs: rm,
+            });
+            return Ok(());
         }
+    }
+    // XTN.4H (sz=1)
+    if (w & 0xBF3F_FC00) == 0x0E21_2800 {
+        let sz = (w >> 22) & 3;
+        if sz == 1 {
+            insts.push(IrInst::XmmNarrowU32ToU16 { dst: rd, src: rn });
+            return Ok(());
+        }
+    }
+    // UADDW.4S (u=1, sz=1)
+    if (w & 0x9F20_FC00) == 0x0E20_1000 {
+        let u = ((w >> 29) & 1) != 0;
+        let sz = (w >> 22) & 3;
+        if u && sz == 1 {
+            insts.push(IrInst::XmmAddWidenU16 {
+                dst: rd,
+                lhs: rn,
+                rhs: rm,
+            });
+            return Ok(());
+        }
+    }
+    // SCVTF.4S/.2S (sz=0)
+    if (w & 0xBFBF_FC00) == 0x0E21_D800 {
+        let sz = (w >> 22) & 1;
+        if sz == 0 {
+            insts.push(IrInst::XmmCvtIntToFpPacked {
+                dst: rd,
+                src: XmmSrc::Reg(rn),
+            });
+            return Ok(());
+        }
+    }
+    // REV64.16B (sz=0)
+    if (w & 0xBF3F_FC00) == 0x0E20_0800 {
+        let sz = (w >> 22) & 3;
+        if sz == 0 {
+            insts.push(IrInst::XmmRev64Bytes { dst: rd, src: rn });
+            return Ok(());
+        }
+    }
+    // TBL.16B (1..=4 regs)
+    if (w & 0xBFE0_9C00) == 0x0E00_0000 {
+        let nregs = (((w >> 13) & 3) + 1) as u8;
+        insts.push(IrInst::XmmTbl {
+            dst: rd,
+            base_reg: rn,
+            nregs,
+            idx_reg: rm,
+        });
+        return Ok(());
     }
     // CMEQ Vd, Vn, #0 (Q=0 or Q=1: .8B, .16B, .4S, etc.)
     if (w & 0xBF3F_FC00) == 0x0E20_9800 {
@@ -1970,7 +2078,8 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
         });
         return Ok(());
     }
-    if (w & 0xDF20_FC00) == 0x4E20_8400 {
+    if (w & 0x9F20_FC00) == 0x0E20_8400 {
+        let q = ((w >> 30) & 1) != 0;
         let is_sub = ((w >> 29) & 1) != 0;
         let sz = (w >> 22) & 3;
         let elem = match sz {
@@ -1985,6 +2094,7 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
             rhs: rm,
             elem,
             is_sub,
+            q,
         });
         return Ok(());
     }
@@ -2026,6 +2136,82 @@ fn lift_one(va: u64, w: u32, insts: &mut Vec<IrInst>) -> Result<(), String> {
     }
 
     Err(format!("unsupported ARM64 instruction 0x{w:08x} at 0x{va:x}"))
+}
+
+fn expand_advsimd_imm(q: bool, op: bool, cmode: u32, imm8: u8) -> Option<(u64, u64)> {
+    let i = imm8 as u64;
+    let (lo, hi) = match (op, cmode) {
+        (false, 0 | 2 | 4 | 6) => {
+            let v = (imm8 as u32) << (cmode * 4);
+            let p = (v as u64) | ((v as u64) << 32);
+            (p, if q { p } else { 0 })
+        }
+        (false, 8 | 10) => {
+            let h = (imm8 as u16) << ((cmode - 8) * 4);
+            let p = (h as u64) | ((h as u64) << 16) | ((h as u64) << 32) | ((h as u64) << 48);
+            (p, if q { p } else { 0 })
+        }
+        (false, 12 | 13) => {
+            let fill = if cmode == 12 { 0xFFu32 } else { 0xFFFFu32 };
+            let sh = if cmode == 12 { 8 } else { 16 };
+            let v = ((imm8 as u32) << sh) | fill;
+            let p = (v as u64) | ((v as u64) << 32);
+            (p, if q { p } else { 0 })
+        }
+        (false, 14) => {
+            let p = i * 0x0101_0101_0101_0101;
+            (p, if q { p } else { 0 })
+        }
+        (true, 0 | 2 | 4 | 6) => {
+            let v = !((imm8 as u32) << (cmode * 4));
+            let p = (v as u64) | ((v as u64) << 32);
+            (p, if q { p } else { 0 })
+        }
+        (true, 8 | 10) => {
+            let h = !((imm8 as u16) << ((cmode - 8) * 4));
+            let p = (h as u64) | ((h as u64) << 16) | ((h as u64) << 32) | ((h as u64) << 48);
+            (p, if q { p } else { 0 })
+        }
+        (true, 12 | 13) => {
+            let fill = if cmode == 12 { 0xFFu32 } else { 0xFFFFu32 };
+            let sh = if cmode == 12 { 8 } else { 16 };
+            let v = !(((imm8 as u32) << sh) | fill);
+            let p = (v as u64) | ((v as u64) << 32);
+            (p, if q { p } else { 0 })
+        }
+        (true, 14) => {
+            let mut v = 0u64;
+            for b in 0..8 {
+                if ((imm8 >> b) & 1) != 0 {
+                    v |= 0xFFu64 << (b * 8);
+                }
+            }
+            (v, if q { v } else { 0 })
+        }
+        (false, 15) => {
+            // FMOV .2S/.4S 8-bit FP immediate
+            let a = (imm8 >> 7) as u32;
+            let b = ((imm8 >> 6) & 1) as u32;
+            let cd = ((imm8 >> 4) & 3) as u32;
+            let efgh = (imm8 & 0xF) as u32;
+            let exp = ((1 - b) << 7) | ((if b != 0 { 0x1F } else { 0 }) << 2) | cd;
+            let f = (a << 31) | (exp << 23) | (efgh << 19);
+            let p = (f as u64) | ((f as u64) << 32);
+            (p, if q { p } else { 0 })
+        }
+        (true, 15) => {
+            // FMOV .2D 8-bit FP immediate
+            let a = (imm8 >> 7) as u64;
+            let b = ((imm8 >> 6) & 1) as u64;
+            let cd = ((imm8 >> 4) & 3) as u64;
+            let efgh = (imm8 & 0xF) as u64;
+            let exp = ((1 - b) << 10) | ((if b != 0 { 0xFF } else { 0 }) << 2) | cd;
+            let d = (a << 63) | (exp << 52) | (efgh << 48);
+            (d, if q { d } else { 0 })
+        }
+        _ => return None,
+    };
+    Some((lo, hi))
 }
 
 fn size_to_width(size: u32) -> Width {

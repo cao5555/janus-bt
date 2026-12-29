@@ -1908,3 +1908,121 @@ fn test_x86_64_avx2_and_fma3_vex_encoding_and_roundtrip_sse2() {
     // bic v13.16b = v14 & !v15
     assert_eq!(st.arm64_v(13), [0xFFFF_00FF & !0x00FF_00FF, 0x0F0F_F0F0 & !0xFFFF_0000]);
 }
+
+#[test]
+fn test_arm64_to_x86_64_neon_movi_ushr_mla_umull_xtn_uaddw_scvtf_rev64_ext_tbl_roundtrip() {
+    use a2x_core::backend::x86_64::verify_x86_64_encoding;
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::caps::TargetCaps;
+
+    let code = arm64_words_to_bytes(&[
+        0x4F00_07E4, // movi.4s v4, #0x1f
+        0x6F00_04E2, // mvni.4s v2, #0x7
+        0x4F02_F610, // fmov.4s v16, #0.25
+        0x0E02_0D20, // dup.4h v0, w9
+        0x6F3B_0407, // ushr.4s v7, v0, #5
+        0x4EA4_9413, // mla.4s v19, v0, v4
+        0x2E63_9441, // mls.4h v1, v2, v3
+        0x2E60_C092, // umull.4s v18, v4, v0
+        0x0E61_2A52, // xtn.4h v18, v18
+        0x2E73_1052, // uaddw.4s v18, v2, v19 (keep tested below via separate check? no, we assert v18 after!)
+        0x4E21_DA52, // scvtf.4s v18, v18
+        0x4E20_0800, // rev64.16b v0, v0
+        0x6E02_4043, // ext.16b v3, v2, v2, #8
+        0x4E05_62C7, // tbl.16b v7, {v22, v23, v24, v25}, v5
+        0x0E71_8493, // add.4h v19, v4, v17
+        0xD65F_03C0, // ret
+    ]);
+
+    // 1. Audit Win64 AVX2+FMA3 encoding
+    let avx_eng = ExecutionEngine::new(EngineConfig {
+        caps: TargetCaps {
+            has_avx2: true,
+            has_fma: true,
+            ..TargetCaps::detect_host()
+        },
+        ..EngineConfig::default()
+    });
+    let (avx_c, _) = avx_eng
+        .compile_arm64_to_x86_64(&code, 0x1000, 0x1000, X86HostAbi::Win64)
+        .expect("Win64 AVX2 NEON compile failed");
+    verify_x86_64_encoding(&avx_c.code).expect("invalid Win64 AVX2 NEON encoding");
+
+    // 2. Hardware SysV SSE2 round-trip execution on Apple M6
+    let sse_eng = ExecutionEngine::new(EngineConfig {
+        caps: TargetCaps {
+            has_avx2: false,
+            has_fma: false,
+            ..TargetCaps::detect_host()
+        },
+        ..EngineConfig::default()
+    });
+    let (sse_c, _) = sse_eng
+        .compile_arm64_to_x86_64(&code, 0x1000, 0x1000, X86HostAbi::SysV)
+        .expect("SysV SSE2 NEON compile failed");
+    verify_x86_64_encoding(&sse_c.code).expect("invalid SysV SSE2 NEON encoding");
+
+    let mut st = CpuState::new(0x1000, false);
+    st.set_arm64_reg(30, 0xCAFE_0000);
+    st.set_arm64_reg(9, 0x0040);
+    st.set_arm64_v(19, [10 | (20u64 << 32), 30 | (40u64 << 32)]);
+    st.set_arm64_v(1, [0x0100_0100_0100_0100, 0]);
+    st.set_arm64_v(3, [0x0002_0002_0002_0002, 0]);
+    st.set_arm64_v(17, [0x0001_0002_0003_0004, 0]);
+    // 4-register 64-byte TBL table: byte[i] = i
+    let mk_seq = |base: u8| -> [u64; 2] {
+        let mut b = [0u8; 16];
+        for i in 0..16 {
+            b[i] = base + i as u8;
+        }
+        [
+            u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        ]
+    };
+    st.set_arm64_v(22, mk_seq(0));
+    st.set_arm64_v(23, mk_seq(16));
+    st.set_arm64_v(24, mk_seq(32));
+    st.set_arm64_v(25, mk_seq(48));
+    // Index vector with in-range and out-of-range indices (64, 255 -> 0)
+    st.set_arm64_v(5, [u64::from_le_bytes([0, 17, 34, 63, 64, 255, 1, 15]), 0]);
+
+    run_x86_64_sysv_roundtrip(&sse_c.code, &mut st);
+
+    let f025 = 0.25f32.to_bits() as u64;
+    assert_eq!(st.arm64_v(4), [0x1F | (0x1Fu64 << 32), 0x1F | (0x1Fu64 << 32)]);
+    assert_eq!(st.arm64_v(2), [0xFFFF_FFF8 | (0xFFFF_FFF8u64 << 32), 0xFFFF_FFF8 | (0xFFFF_FFF8u64 << 32)]);
+    assert_eq!(st.arm64_v(16), [f025 | (f025 << 32), f025 | (f025 << 32)]);
+    assert_eq!(st.arm64_v(0), [0x0040_0040_0040_0040u64.swap_bytes(), 0]);
+    assert_eq!(st.arm64_v(7), [u64::from_le_bytes([0, 17, 34, 63, 0, 0, 1, 15]), 0]);
+    assert_eq!(st.arm64_v(3), st.arm64_v(2)); // ext #8 of identical halves
+    // v19 after mla.4s: [10 + 0x400040*31, 20 + 0x400040*31, 30, 40]
+    let mla0 = 10u32.wrapping_add(0x0040_0040u32.wrapping_mul(31));
+    let mla1 = 20u32.wrapping_add(0x0040_0040u32.wrapping_mul(31));
+    // uaddw.4s v18 = v2(-8) + zext(v19.4h) -> then scvtf.4s
+    let exp_f = |x: i32| (x as f32).to_bits();
+    let e0 = (-8i32).wrapping_add((mla0 & 0xFFFF) as i32);
+    let e1 = (-8i32).wrapping_add((mla0 >> 16) as i32);
+    let e2 = (-8i32).wrapping_add((mla1 & 0xFFFF) as i32);
+    let e3 = (-8i32).wrapping_add((mla1 >> 16) as i32);
+    assert_eq!(
+        st.arm64_v(18),
+        [
+            (exp_f(e0) as u64) | ((exp_f(e1) as u64) << 32),
+            (exp_f(e2) as u64) | ((exp_f(e3) as u64) << 32),
+        ]
+    );
+    // add.4h v19 = v4(0x1f,0,0x1f,0) + v17(4,3,2,1)
+    assert_eq!(
+        st.arm64_v(19),
+        [
+            ((0x1Fu16 + 4) as u64)
+                | (((0u16 + 3) as u64) << 16)
+                | (((0x1Fu16 + 2) as u64) << 32)
+                | (((0u16 + 1) as u64) << 48),
+            0
+        ]
+    );
+    // mls.4h v1 = 0x0100 - ([0xFFF8, 0xFFFF, 0xFFF8, 0xFFFF] * 2) = [0x0110, 0x0102, 0x0110, 0x0102]
+    assert_eq!(st.arm64_v(1), [0x0102_0110_0102_0110, 0]);
+}

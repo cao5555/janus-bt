@@ -281,6 +281,7 @@ pub enum IrInst {
         rhs: u8,
         elem: SimdElem,
         is_sub: bool,
+        q: bool,
     },
     /// 3-operand bitwise SIMD (`AndNot`: `dst = (!lhs) & rhs`, matches `VPANDN` and `BIC`).
     XmmBit3 {
@@ -298,6 +299,63 @@ pub enum IrInst {
         elem: SimdElem,
         packed: bool,
         negate_prod: bool,
+    },
+    /// 128-bit vector constant load (`MOVI`/`MVNI`/`FMOV`).
+    XmmConst {
+        dst: u8,
+        lo: u64,
+        hi: u64,
+    },
+    /// Broadcast scalar GPR into all lanes (`DUP Vd.T, Wn/Xn`).
+    XmmDupGpr {
+        dst: u8,
+        src: u8,
+        elem: Width,
+        q: bool,
+    },
+    /// Vector integer multiply-accumulate/subtract (`MLA`/`MLS` `.4H`/`.8H`/`.4S`).
+    XmmIntMla {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        elem: Width,
+        is_sub: bool,
+    },
+    /// ARM64 `UMULL.4S`: widening unsigned 16-bit × 16-bit -> 32-bit multiply.
+    XmmMulWidenU16 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    /// ARM64 `XTN.4H`: narrow 4× u32 to 4× u16 in low 64 bits (upper 64 bits zeroed).
+    XmmNarrowU32ToU16 {
+        dst: u8,
+        src: u8,
+    },
+    /// ARM64 `UADDW.4S`: add 4× u32 with zero-extended 4× u16.
+    XmmAddWidenU16 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    /// ARM64 `REV64.16B`: reverse byte order inside each 64-bit lane.
+    XmmRev64Bytes {
+        dst: u8,
+        src: u8,
+    },
+    /// ARM64 `EXT.16B`: extract 16 bytes from `lhs:rhs` starting at byte offset `imm`.
+    XmmExt {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        imm: u8,
+    },
+    /// ARM64 `TBL.16B`: 1..=4 register 16-byte vector table lookup.
+    XmmTbl {
+        dst: u8,
+        base_reg: u8,
+        nregs: u8,
+        idx_reg: u8,
     },
     ReadSysReg {
         dst: u8,

@@ -901,4 +901,51 @@ mod tests {
         }
         assert_eq!(got, expected, "linked-arena _qsort_u64 mismatch!");
     }
+
+    #[test]
+    fn test_real_macho_all_9_functions_audit_win64_avx2_and_print_ms_roundtrip() {
+        let real_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/real_c_native");
+        if !real_path.exists() {
+            return;
+        }
+        let bytes = fs::read(&real_path).unwrap();
+        let mapped = MappedMachO::from_bytes(&bytes).unwrap();
+        let funcs = mapped.text_function_symbols();
+        assert_eq!(funcs.len(), 9, "expected 9 __text functions in real_c_native");
+
+        let avx_eng = ExecutionEngine::new(EngineConfig {
+            caps: a2x_core::caps::TargetCaps {
+                has_avx2: true,
+                has_fma: true,
+                ..a2x_core::caps::TargetCaps::detect_host()
+            },
+            ..EngineConfig::default()
+        });
+        let sse_eng = ExecutionEngine::new(EngineConfig::default());
+
+        for (name, va) in &funcs {
+            let (win_avx, _) = avx_eng
+                .compile_arm64_to_x86_64(mapped.image(), mapped.guest_base, *va, X86HostAbi::Win64)
+                .unwrap_or_else(|e| panic!("Win64 AVX2 compile {name} failed: {e}"));
+            verify_x86_64_encoding(&win_avx.code)
+                .unwrap_or_else(|e| panic!("Win64 AVX2 bad encoding in {name}: {e}"));
+
+            let (sysv_sse, _) = sse_eng
+                .compile_arm64_to_x86_64(mapped.image(), mapped.guest_base, *va, X86HostAbi::SysV)
+                .unwrap_or_else(|e| panic!("SysV SSE2 compile {name} failed: {e}"));
+            verify_x86_64_encoding(&sysv_sse.code)
+                .unwrap_or_else(|e| panic!("SysV SSE2 bad encoding in {name}: {e}"));
+        }
+
+        // Execute _print_ms(12_345_678) with auto-bound _fwrite + ___stdoutp + ___stack_chk_guard!
+        let print_ms_va = mapped.lookup_symbol("_print_ms").expect("_print_ms missing");
+        let thunks = a2x_thunk::darwin_arm64::collect_darwin_stub_thunks(&mapped.mapped_stubs());
+        let mut cache = HashMap::new();
+        let mut st = CpuState::new(print_ms_va, false);
+        st.set_arm64_reg(0, 12_345_678);
+        st.set_arm64_reg(30, 0xDEAD_BEEF_7777);
+        st.set_arm64_reg(31, mapped.initial_sp);
+        run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, print_ms_va, &mut st, &thunks, &mut cache);
+        assert_eq!(st.rip, 0xDEAD_BEEF_7777);
+    }
 }

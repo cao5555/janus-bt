@@ -638,8 +638,17 @@ impl Arm64Backend {
                     IrInst::XmmFpBin3 { .. }
                     | IrInst::XmmIntBin3 { .. }
                     | IrInst::XmmBit3 { .. }
-                    | IrInst::XmmFma { .. } => {
-                        return Err("3-op SIMD/FMA IR is handled by X86_64Backend".to_string());
+                    | IrInst::XmmFma { .. }
+                    | IrInst::XmmConst { .. }
+                    | IrInst::XmmDupGpr { .. }
+                    | IrInst::XmmIntMla { .. }
+                    | IrInst::XmmMulWidenU16 { .. }
+                    | IrInst::XmmNarrowU32ToU16 { .. }
+                    | IrInst::XmmAddWidenU16 { .. }
+                    | IrInst::XmmRev64Bytes { .. }
+                    | IrInst::XmmExt { .. }
+                    | IrInst::XmmTbl { .. } => {
+                        return Err("ARM64-frontend SIMD IR is handled by X86_64Backend".to_string());
                     }
                     IrInst::ReadSysReg { dst, sys } => {
                         let off = match sys {

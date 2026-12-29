@@ -381,6 +381,58 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             e.pipe = Pipe::Fp;
             e.latency = 4;
         }
+        IrInst::XmmConst { dst, .. } => {
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 1;
+        }
+        IrInst::XmmDupGpr { dst, src, .. } => {
+            e.gpr_read |= gpr_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 2;
+        }
+        IrInst::XmmIntMla { dst, lhs, rhs, .. } => {
+            e.xmm_read |= xmm_bit(dst) | xmm_bit(lhs) | xmm_bit(rhs);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 4;
+        }
+        IrInst::XmmMulWidenU16 { dst, lhs, rhs }
+        | IrInst::XmmAddWidenU16 { dst, lhs, rhs } => {
+            e.xmm_read |= xmm_bit(lhs) | xmm_bit(rhs);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 3;
+        }
+        IrInst::XmmNarrowU32ToU16 { dst, src }
+        | IrInst::XmmRev64Bytes { dst, src } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 2;
+        }
+        IrInst::XmmExt { dst, lhs, rhs, .. } => {
+            e.xmm_read |= xmm_bit(lhs) | xmm_bit(rhs);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 2;
+        }
+        IrInst::XmmTbl {
+            dst,
+            base_reg,
+            nregs,
+            idx_reg,
+        } => {
+            let mut r = xmm_bit(idx_reg);
+            for k in 0..nregs {
+                r |= xmm_bit((base_reg + k) & 31);
+            }
+            e.xmm_read |= r;
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+            e.latency = 6;
+        }
         IrInst::ReadSysReg { dst, .. } => {
             e.gpr_write |= gpr_bit(dst);
         }

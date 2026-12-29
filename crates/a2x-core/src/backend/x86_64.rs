@@ -329,6 +329,46 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
                     ug(lhs, &mut xmm_uses, &mut xmm_score, w);
                     ug(rhs, &mut xmm_uses, &mut xmm_score, w);
                 }
+                IrInst::XmmConst { dst, .. } | IrInst::XmmShiftImm { dst, .. } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmDupGpr { dst, src, .. } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    ug(src, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::XmmCvtIntToFpPacked { dst, src } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    tally_xsrc(src, &mut gpr_uses, &mut gpr_score, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmIntMla { dst, lhs, rhs, .. } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    ug(lhs, &mut xmm_uses, &mut xmm_score, w);
+                    ug(rhs, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmMulWidenU16 { dst, lhs, rhs }
+                | IrInst::XmmAddWidenU16 { dst, lhs, rhs }
+                | IrInst::XmmExt { dst, lhs, rhs, .. } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    ug(lhs, &mut xmm_uses, &mut xmm_score, w);
+                    ug(rhs, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmNarrowU32ToU16 { dst, src }
+                | IrInst::XmmRev64Bytes { dst, src } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    ug(src, &mut xmm_uses, &mut xmm_score, w);
+                }
+                IrInst::XmmTbl {
+                    dst,
+                    base_reg,
+                    nregs,
+                    idx_reg,
+                } => {
+                    ug(dst, &mut xmm_uses, &mut xmm_score, w);
+                    ug(idx_reg, &mut xmm_uses, &mut xmm_score, w);
+                    for k in 0..nregs {
+                        ug((base_reg + k) & 31, &mut xmm_uses, &mut xmm_score, w);
+                    }
+                }
                 IrInst::CvtIntToFp { dst_xmm, src_gpr, .. }
                 | IrInst::GprToXmm { dst_xmm, src_gpr, .. } => {
                     ug(dst_xmm, &mut xmm_uses, &mut xmm_score, w);
@@ -1971,6 +2011,7 @@ impl X64Emitter {
                 rhs,
                 elem,
                 is_sub,
+                q,
             } => {
                 let opc = match (is_sub, elem) {
                     (false, SimdElem::I8) => 0xFC,
@@ -1987,6 +2028,9 @@ impl X64Emitter {
                 let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
                 if self.has_avx2 {
                     self.vex3_rr(false, false, 1, 1, d_hx, l_hx, r_hx, opc);
+                    if !q {
+                        self.zero_hi64(d_hx); // zero upper 64b for Q=0
+                    }
                     if self.pinned_xmm(dst).is_none() {
                         self.store_xmm(dst, d_hx, SimdElem::Bits128);
                     }
@@ -1996,6 +2040,9 @@ impl X64Emitter {
                         self.movups_rr(work, l_hx);
                     }
                     self.sse_rr(Some(0x66), opc, work, r_hx);
+                    if !q {
+                        self.zero_hi64(work); // zero upper 64b for Q=0
+                    }
                     if work != d_hx {
                         self.movups_rr(d_hx, work);
                     }
@@ -2105,6 +2152,314 @@ impl X64Emitter {
                     }
                     self.sse_rr(prefix, if negate_prod { 0x5C } else { 0x58 }, XSCR1, XSCR0);
                     self.store_xmm(dst, XSCR1, load_elem);
+                }
+            }
+            IrInst::XmmConst { dst, lo, hi } => {
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                if lo == 0 && hi == 0 {
+                    self.sse_rr(Some(0x66), 0xEF, d_hx, d_hx); // PXOR
+                } else {
+                    self.mov_r_imm64(RAX, lo);
+                    self.movq_xmm_gpr(d_hx, RAX);
+                    if hi == lo {
+                        self.sse_rr(Some(0x66), 0x6C, d_hx, d_hx); // PUNPCKLQDQ
+                    } else if hi != 0 {
+                        self.mov_r_imm64(RCX, hi);
+                        self.movq_xmm_gpr(XSCR1, RCX);
+                        self.sse_rr(Some(0x66), 0x6C, d_hx, XSCR1);
+                    }
+                }
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::XmmDupGpr { dst, src, elem, q } => {
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                match elem {
+                    Width::B8 => {
+                        let s_hr = self.load_guest_gpr(RAX, src, Width::B64);
+                        self.movzx_rr(true, false, RAX, s_hr);
+                        self.mov_r_imm64(RCX, 0x0101_0101_0101_0101);
+                        self.alu_rr(true, AluBinOp::Mul, RAX, RCX);
+                        self.movq_xmm_gpr(d_hx, RAX);
+                        if q {
+                            self.sse_rr(Some(0x66), 0x6C, d_hx, d_hx);
+                        }
+                    }
+                    Width::B16 => {
+                        let s_hr = self.load_guest_gpr(RAX, src, Width::B32);
+                        self.movd_xmm_gpr(d_hx, s_hr);
+                        self.sse_rr(Some(0xF2), 0x70, d_hx, d_hx); // PSHUFLW d_hx, d_hx, 0
+                        self.emit_u8(0x00);
+                        if q {
+                            self.sse_rr(Some(0x66), 0x6C, d_hx, d_hx);
+                        } else {
+                            self.zero_hi64(d_hx);
+                        }
+                    }
+                    Width::B32 => {
+                        let s_hr = self.load_guest_gpr(RAX, src, Width::B32);
+                        self.movd_xmm_gpr(d_hx, s_hr);
+                        self.sse_rr(Some(0x66), 0x70, d_hx, d_hx); // PSHUFD d_hx, d_hx, 0
+                        self.emit_u8(0x00);
+                        if !q {
+                            self.zero_hi64(d_hx);
+                        }
+                    }
+                    Width::B64 => {
+                        let s_hr = self.load_guest_gpr(RAX, src, Width::B64);
+                        self.movq_xmm_gpr(d_hx, s_hr);
+                        if q {
+                            self.sse_rr(Some(0x66), 0x6C, d_hx, d_hx);
+                        }
+                    }
+                }
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::XmmShiftImm {
+                dst,
+                elem_size,
+                shift,
+                left,
+                arithmetic,
+            } => {
+                let d_hx = self.load_xmm(XSCR0, dst, SimdElem::Bits128);
+                let opc = match elem_size {
+                    Width::B16 => 0x71,
+                    Width::B32 => 0x72,
+                    _ => 0x73,
+                };
+                let sub = if left {
+                    6
+                } else if arithmetic {
+                    4
+                } else {
+                    2
+                };
+                self.emit_u8(0x66);
+                self.rex(false, sub, d_hx, false);
+                self.emit_bytes(&[0x0F, opc, modrm(3, sub, d_hx), shift]);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::XmmCvtIntToFpPacked { dst, src } => {
+                let s_hx = self.load_xmm_src(XSCR1, src, SimdElem::Bits128);
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                if self.has_avx2 {
+                    self.vex3_rr(false, false, 1, 0, d_hx, 0, s_hx, 0x5B); // VCVTDQ2PS
+                } else {
+                    self.sse_rr(None, 0x5B, d_hx, s_hx); // CVTDQ2PS
+                }
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::XmmIntMla {
+                dst,
+                lhs,
+                rhs,
+                elem,
+                is_sub,
+            } => {
+                match elem {
+                    Width::B16 => {
+                        let l_hx = self.load_xmm(XSCR0, lhs, SimdElem::Bits128);
+                        if l_hx != XSCR0 {
+                            self.movups_rr(XSCR0, l_hx);
+                        }
+                        let r_hx = self.load_xmm(XSCR1, rhs, SimdElem::Bits128);
+                        self.sse_rr(Some(0x66), 0xD5, XSCR0, r_hx); // PMULLW
+                        let d_hx = self.load_xmm(XSCR1, dst, SimdElem::Bits128);
+                        self.sse_rr(Some(0x66), if is_sub { 0xF9 } else { 0xFD }, d_hx, XSCR0);
+                        if self.pinned_xmm(dst).is_none() {
+                            self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                        }
+                    }
+                    _ => {
+                        if self.has_avx2 {
+                            let l_hx = self.load_xmm(XSCR0, lhs, SimdElem::Bits128);
+                            let r_hx = self.load_xmm(XSCR1, rhs, SimdElem::Bits128);
+                            self.vex3_rr(false, false, 2, 1, XSCR0, l_hx, r_hx, 0x40); // VPMULLD
+                            let d_hx = self.load_xmm(XSCR1, dst, SimdElem::Bits128);
+                            let opc = if is_sub { 0xFA } else { 0xFE };
+                            self.vex3_rr(false, false, 1, 1, d_hx, d_hx, XSCR0, opc);
+                            if self.pinned_xmm(dst).is_none() {
+                                self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                            }
+                        } else {
+                            self.sub_r64_imm32(RSP, 48);
+                            let l_hx = self.load_xmm(XSCR0, lhs, SimdElem::Bits128);
+                            self.movups_store_mem(RSP, 0, l_hx);
+                            let r_hx = self.load_xmm(XSCR0, rhs, SimdElem::Bits128);
+                            self.movups_store_mem(RSP, 16, r_hx);
+                            let d_hx = self.load_xmm(XSCR0, dst, SimdElem::Bits128);
+                            self.movups_store_mem(RSP, 32, d_hx);
+                            for k in 0..4i32 {
+                                self.mov_load_rm(Width::B32, RAX, RSP, k * 4);
+                                self.mov_load_rm(Width::B32, RCX, RSP, 16 + k * 4);
+                                self.alu_rr(false, AluBinOp::Mul, RAX, RCX);
+                                self.mov_load_rm(Width::B32, RDX, RSP, 32 + k * 4);
+                                self.alu_rr(
+                                    false,
+                                    if is_sub { AluBinOp::Sub } else { AluBinOp::Add },
+                                    RDX,
+                                    RAX,
+                                );
+                                self.mov_store_mr(Width::B32, RSP, 32 + k * 4, RDX);
+                            }
+                            let d_dst = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                            self.movups_load_mem(d_dst, RSP, 32);
+                            self.add_r64_imm32(RSP, 48);
+                            if self.pinned_xmm(dst).is_none() {
+                                self.store_xmm(dst, d_dst, SimdElem::Bits128);
+                            }
+                        }
+                    }
+                }
+            }
+            IrInst::XmmMulWidenU16 { dst, lhs, rhs } => {
+                if let (Some(p_l), Some(p_r)) = (self.pinned_xmm(lhs), self.pinned_xmm(rhs)) {
+                    self.movups_rr(XSCR0, p_l);
+                    self.sse_rr(Some(0x66), 0xD5, XSCR0, p_r); // PMULLW
+                    self.movups_rr(XSCR1, p_l);
+                    self.sse_rr(Some(0x66), 0xE4, XSCR1, p_r); // PMULHUW
+                    self.sse_rr(Some(0x66), 0x61, XSCR0, XSCR1); // PUNPCKLWD
+                } else {
+                    self.sub_r64_imm32(RSP, 32);
+                    let l_hx = self.load_xmm(XSCR0, lhs, SimdElem::Bits128);
+                    self.movups_store_mem(RSP, 0, l_hx);
+                    let r_hx = self.load_xmm(XSCR0, rhs, SimdElem::Bits128);
+                    self.movups_store_mem(RSP, 16, r_hx);
+                    self.movups_load_mem(XSCR0, RSP, 0);
+                    self.movups_load_mem(XSCR1, RSP, 16);
+                    self.sse_rr(Some(0x66), 0xD5, XSCR0, XSCR1); // PMULLW
+                    self.movups_store_mem(RSP, 0, XSCR0); // wait: save lo, reload original lhs below
+                    let l_hx2 = self.load_xmm(XSCR0, lhs, SimdElem::Bits128);
+                    if l_hx2 != XSCR0 {
+                        self.movups_rr(XSCR0, l_hx2);
+                    }
+                    self.movups_load_mem(XSCR1, RSP, 16);
+                    self.sse_rr(Some(0x66), 0xE4, XSCR0, XSCR1); // PMULHUW
+                    self.movups_load_mem(XSCR1, RSP, 0); // lo
+                    self.sse_rr(Some(0x66), 0x61, XSCR1, XSCR0); // PUNPCKLWD
+                    self.movups_rr(XSCR0, XSCR1);
+                    self.add_r64_imm32(RSP, 32);
+                }
+                self.store_xmm(dst, XSCR0, SimdElem::Bits128);
+            }
+            IrInst::XmmNarrowU32ToU16 { dst, src } => {
+                let s_hx = self.load_xmm(XSCR0, src, SimdElem::Bits128);
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                if d_hx != s_hx {
+                    self.movups_rr(d_hx, s_hx);
+                }
+                self.sse_rr(Some(0xF2), 0x70, d_hx, d_hx); // PSHUFLW 0x08
+                self.emit_u8(0x08);
+                self.sse_rr(Some(0xF3), 0x70, d_hx, d_hx); // PSHUFHW 0x08
+                self.emit_u8(0x08);
+                self.sse_rr(Some(0x66), 0x70, d_hx, d_hx); // PSHUFD 0x08
+                self.emit_u8(0x08);
+                self.zero_hi64(d_hx);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::XmmAddWidenU16 { dst, lhs, rhs } => {
+                let r_hx = self.load_xmm(XSCR0, rhs, SimdElem::Bits128);
+                if r_hx != XSCR0 {
+                    self.movups_rr(XSCR0, r_hx);
+                }
+                self.sse_rr(Some(0x66), 0xEF, XSCR1, XSCR1); // PXOR XSCR1, XSCR1
+                self.sse_rr(Some(0x66), 0x61, XSCR0, XSCR1); // PUNPCKLWD
+                let l_hx = self.load_xmm(XSCR1, lhs, SimdElem::Bits128);
+                self.sse_rr(Some(0x66), 0xFE, XSCR0, l_hx); // PADDD
+                self.store_xmm(dst, XSCR0, SimdElem::Bits128);
+            }
+            IrInst::XmmRev64Bytes { dst, src } => {
+                let s_hx = self.load_xmm(XSCR0, src, SimdElem::Bits128);
+                self.movq_gpr_xmm(RAX, s_hx);
+                self.bswap_r(true, RAX);
+                self.sse_rr(Some(0x66), 0x70, XSCR1, s_hx); // PSHUFD 0x4E
+                self.emit_u8(0x4E);
+                self.movq_gpr_xmm(RCX, XSCR1);
+                self.bswap_r(true, RCX);
+                self.movq_xmm_gpr(XSCR0, RAX);
+                self.movq_xmm_gpr(XSCR1, RCX);
+                self.sse_rr(Some(0x66), 0x6C, XSCR0, XSCR1); // PUNPCKLQDQ
+                self.store_xmm(dst, XSCR0, SimdElem::Bits128);
+            }
+            IrInst::XmmExt { dst, lhs, rhs, imm } => {
+                if imm == 8 && lhs == rhs {
+                    let s_hx = self.load_xmm(XSCR0, lhs, SimdElem::Bits128);
+                    let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                    self.sse_rr(Some(0x66), 0x70, d_hx, s_hx);
+                    self.emit_u8(0x4E);
+                    if self.pinned_xmm(dst).is_none() {
+                        self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                    }
+                } else {
+                    self.sub_r64_imm32(RSP, 32);
+                    let l_hx = self.load_xmm(XSCR0, lhs, SimdElem::Bits128);
+                    self.movups_store_mem(RSP, 0, l_hx);
+                    let r_hx = self.load_xmm(XSCR0, rhs, SimdElem::Bits128);
+                    self.movups_store_mem(RSP, 16, r_hx);
+                    let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                    self.movups_load_mem(d_hx, RSP, imm as i32);
+                    self.add_r64_imm32(RSP, 32);
+                    if self.pinned_xmm(dst).is_none() {
+                        self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                    }
+                }
+            }
+            IrInst::XmmTbl {
+                dst,
+                base_reg,
+                nregs,
+                idx_reg,
+            } => {
+                self.sub_r64_imm32(RSP, 112);
+                for k in 0..nregs {
+                    let t_hx = self.load_xmm(XSCR0, (base_reg + k) & 31, SimdElem::Bits128);
+                    self.movups_store_mem(RSP, (k as i32) * 16, t_hx);
+                }
+                let i_hx = self.load_xmm(XSCR0, idx_reg, SimdElem::Bits128);
+                self.movups_store_mem(RSP, 64, i_hx);
+                self.mov_r_imm32(RAX, 0);
+                self.mov_store_mr(Width::B64, RSP, 96, RAX);
+
+                let loop_off = self.code.len();
+                self.mov_load_rm(Width::B64, RCX, RSP, 96);
+                self.lea_disp(RDX, RSP, 64);
+                self.alu_rr(true, AluBinOp::Add, RDX, RCX);
+                self.movzx_rm(true, false, RAX, RDX, 0);
+                self.mov_r_imm32(RDX, 0);
+                self.cmp_r64_imm32(RAX, (nregs as u32) * 16);
+                let jae_disp = self.jcc_rel32_placeholder(3 /* AE */);
+                self.mov_rr(true, RDX, RSP);
+                self.alu_rr(true, AluBinOp::Add, RDX, RAX);
+                self.movzx_rm(true, false, RDX, RDX, 0);
+                let skip_off = self.code.len();
+                let rel_skip = (skip_off as isize - (jae_disp as isize + 4)) as i32;
+                self.code[jae_disp..jae_disp + 4].copy_from_slice(&rel_skip.to_le_bytes());
+
+                self.lea_disp(RAX, RSP, 80);
+                self.alu_rr(true, AluBinOp::Add, RAX, RCX);
+                self.mov_store_mr(Width::B8, RAX, 0, RDX);
+                self.lea_disp(RCX, RCX, 1);
+                self.mov_store_mr(Width::B64, RSP, 96, RCX);
+                self.cmp_r64_imm32(RCX, 16);
+                let jb_disp = self.jcc_rel32_placeholder(2 /* B */);
+                let rel_loop = (loop_off as isize - (jb_disp as isize + 4)) as i32;
+                self.code[jb_disp..jb_disp + 4].copy_from_slice(&rel_loop.to_le_bytes());
+
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                self.movups_load_mem(d_hx, RSP, 80);
+                self.add_r64_imm32(RSP, 112);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
                 }
             }
             IrInst::CvtIntToFp {
@@ -2647,6 +3002,30 @@ impl X64Emitter {
         self.rex(false, src, base, false);
         self.emit_bytes(&[0x0F, 0x11]);
         self.emit_mem(src, base, disp);
+    }
+
+    fn movd_xmm_gpr(&mut self, xmm: u8, gpr: u8) {
+        self.emit_u8(0x66);
+        self.rex(false, xmm, gpr, false);
+        self.emit_bytes(&[0x0F, 0x6E, modrm(3, xmm, gpr)]);
+    }
+
+    fn movq_xmm_gpr(&mut self, xmm: u8, gpr: u8) {
+        self.emit_u8(0x66);
+        self.rex(true, xmm, gpr, false);
+        self.emit_bytes(&[0x0F, 0x6E, modrm(3, xmm, gpr)]);
+    }
+
+    fn movq_gpr_xmm(&mut self, gpr: u8, xmm: u8) {
+        self.emit_u8(0x66);
+        self.rex(true, xmm, gpr, false);
+        self.emit_bytes(&[0x0F, 0x7E, modrm(3, xmm, gpr)]);
+    }
+
+    fn zero_hi64(&mut self, d_hx: u8) {
+        let z = if d_hx == XSCR1 { XSCR0 } else { XSCR1 };
+        self.sse_rr(Some(0x66), 0xEF, z, z); // PXOR z, z
+        self.sse_rr(Some(0x66), 0x6C, d_hx, z); // PUNPCKLQDQ d_hx, z
     }
 }
 
