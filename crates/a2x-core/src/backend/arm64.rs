@@ -228,8 +228,44 @@ impl Arm64Backend {
                         }
                     }
                     IrInst::Lea { dst, addr, width } => {
+                        let is64 = width.is_64();
+                        let d = dst as u32;
+                        if addr.seg == SegBase::None && addr.abs_base.is_none() {
+                            let sh = match addr.scale {
+                                2 => 1,
+                                4 => 2,
+                                8 => 3,
+                                _ => 0,
+                            };
+                            match (addr.base, addr.index, addr.disp) {
+                                (Some(b), Some(idx), 0) => {
+                                    em.emit(add_reg_lsl(is64, d, b as u32, idx as u32, sh));
+                                    continue;
+                                }
+                                (Some(b), Some(idx), disp) if (-0xFFF..=0xFFF).contains(&disp) => {
+                                    em.emit(add_reg_lsl(is64, d, b as u32, idx as u32, sh));
+                                    if disp > 0 {
+                                        em.emit(add_imm12(is64, false, d, d, disp as u32));
+                                    } else {
+                                        em.emit(sub_imm12(is64, false, d, d, (-disp) as u32));
+                                    }
+                                    continue;
+                                }
+                                (Some(b), None, disp) if (-0xFFF..=0xFFF).contains(&disp) => {
+                                    if disp > 0 {
+                                        em.emit(add_imm12(is64, false, d, b as u32, disp as u32));
+                                    } else if disp < 0 {
+                                        em.emit(sub_imm12(is64, false, d, b as u32, (-disp) as u32));
+                                    } else {
+                                        em.emit(mov_reg(is64, d, b as u32));
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         em.emit_addr(SCR0, addr);
-                        em.emit(mov_reg(width.is_64(), dst as u32, SCR0));
+                        em.emit(mov_reg(is64, d, SCR0));
                     }
                     IrInst::Alu {
                         op,
@@ -1508,26 +1544,50 @@ impl Emitter {
         if let Some(abs) = addr.abs_base {
             self.emit_mov_imm64(dst, abs);
         } else {
-            match addr.base {
-                Some(b) => self.emit(mov_reg(true, dst, b as u32)),
-                None => self.emit(movz(true, dst, 0, 0)),
+            let sh = match addr.scale {
+                2 => 1,
+                4 => 2,
+                8 => 3,
+                _ => 0,
+            };
+            let mut disp_applied = false;
+            match (addr.base, addr.index) {
+                (Some(b), Some(idx)) => {
+                    self.emit(add_reg_lsl(true, dst, b as u32, idx as u32, sh));
+                }
+                (Some(b), None) => {
+                    if addr.disp > 0 && addr.disp <= 0xFFF {
+                        self.emit(add_imm12(true, false, dst, b as u32, addr.disp as u32));
+                        disp_applied = true;
+                    } else if addr.disp < 0 && (-addr.disp) <= 0xFFF {
+                        self.emit(sub_imm12(true, false, dst, b as u32, (-addr.disp) as u32));
+                        disp_applied = true;
+                    } else if dst != b as u32 {
+                        self.emit(mov_reg(true, dst, b as u32));
+                    }
+                }
+                (None, Some(idx)) => {
+                    if sh == 0 {
+                        if dst != idx as u32 {
+                            self.emit(mov_reg(true, dst, idx as u32));
+                        }
+                    } else {
+                        self.emit(ubfm(true, dst, idx as u32, 64 - sh, 63 - sh));
+                    }
+                }
+                (None, None) => {
+                    self.emit(movz(true, dst, 0, 0));
+                }
             }
-            if let Some(idx) = addr.index {
-                let sh = match addr.scale {
-                    2 => 1,
-                    4 => 2,
-                    8 => 3,
-                    _ => 0,
-                };
-                self.emit(add_reg_lsl(true, dst, dst, idx as u32, sh));
-            }
-            if addr.disp > 0 && addr.disp <= 0xFFF {
-                self.emit(add_imm12(true, false, dst, dst, addr.disp as u32));
-            } else if addr.disp < 0 && (-addr.disp) <= 0xFFF {
-                self.emit(sub_imm12(true, false, dst, dst, (-addr.disp) as u32));
-            } else if addr.disp != 0 {
-                self.emit_mov_imm64(SCR2, addr.disp as i64 as u64);
-                self.emit(add_reg(true, false, dst, dst, SCR2));
+            if !disp_applied && addr.disp != 0 {
+                if addr.disp > 0 && addr.disp <= 0xFFF {
+                    self.emit(add_imm12(true, false, dst, dst, addr.disp as u32));
+                } else if addr.disp < 0 && (-addr.disp) <= 0xFFF {
+                    self.emit(sub_imm12(true, false, dst, dst, (-addr.disp) as u32));
+                } else {
+                    self.emit_mov_imm64(SCR2, addr.disp as i64 as u64);
+                    self.emit(add_reg(true, false, dst, dst, SCR2));
+                }
             }
         }
         match addr.seg {
@@ -1562,8 +1622,7 @@ impl Emitter {
                 scratch
             }
             Operand::Mem(addr) => {
-                self.emit_addr(scratch, addr);
-                self.emit_load_from(scratch, scratch, width, order, caps);
+                self.emit_load_mem(scratch, addr, width, order, caps);
                 scratch
             }
         }
@@ -1576,8 +1635,8 @@ impl Emitter {
             MemOrder::Relaxed | MemOrder::Release => false,
         };
         if !use_acquire && addr.seg == SegBase::None && addr.abs_base.is_none() {
+            let bytes = width.bytes() as i32;
             if let (Some(base), None) = (addr.base, addr.index) {
-                let bytes = width.bytes() as i32;
                 if addr.disp >= 0 && addr.disp % bytes == 0 && (addr.disp / bytes) <= 4095 {
                     self.tso_plain_loads += 1;
                     self.addr_modes_fused += 1;
@@ -1600,6 +1659,28 @@ impl Emitter {
                     return;
                 }
             }
+            if let (Some(base), Some(idx)) = (addr.base, addr.index) {
+                let sh = match addr.scale {
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    _ => 0,
+                };
+                if addr.disp >= 0 && addr.disp % bytes == 0 && (addr.disp / bytes) <= 4095 {
+                    self.tso_plain_loads += 1;
+                    self.addr_modes_fused += 1;
+                    self.emit(add_reg_lsl(true, SCR0, base as u32, idx as u32, sh));
+                    self.emit(ldr_uimm(width, dst, SCR0, addr.disp as u32));
+                    return;
+                }
+                if (-256..=255).contains(&addr.disp) {
+                    self.tso_plain_loads += 1;
+                    self.addr_modes_fused += 1;
+                    self.emit(add_reg_lsl(true, SCR0, base as u32, idx as u32, sh));
+                    self.emit(ldur(width, dst, SCR0, addr.disp));
+                    return;
+                }
+            }
         }
         self.emit_addr(SCR0, addr);
         self.emit_load_from(dst, SCR0, width, order, caps);
@@ -1612,8 +1693,8 @@ impl Emitter {
             MemOrder::Relaxed | MemOrder::Acquire => false,
         };
         if !use_release && addr.seg == SegBase::None && addr.abs_base.is_none() {
+            let bytes = width.bytes() as i32;
             if let (Some(base), None) = (addr.base, addr.index) {
-                let bytes = width.bytes() as i32;
                 if addr.disp >= 0 && addr.disp % bytes == 0 && (addr.disp / bytes) <= 4095 {
                     self.addr_modes_fused += 1;
                     self.emit(str_uimm(width, val_reg, base as u32, addr.disp as u32));
@@ -1630,6 +1711,26 @@ impl Emitter {
                     let s_bit = addr.scale > 1 && addr.scale as u32 == width.bytes();
                     self.addr_modes_fused += 1;
                     self.emit(str_reg_idx(width, val_reg, base as u32, idx as u32, s_bit));
+                    return;
+                }
+            }
+            if let (Some(base), Some(idx)) = (addr.base, addr.index) {
+                let sh = match addr.scale {
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    _ => 0,
+                };
+                if addr.disp >= 0 && addr.disp % bytes == 0 && (addr.disp / bytes) <= 4095 {
+                    self.addr_modes_fused += 1;
+                    self.emit(add_reg_lsl(true, SCR0, base as u32, idx as u32, sh));
+                    self.emit(str_uimm(width, val_reg, SCR0, addr.disp as u32));
+                    return;
+                }
+                if (-256..=255).contains(&addr.disp) {
+                    self.addr_modes_fused += 1;
+                    self.emit(add_reg_lsl(true, SCR0, base as u32, idx as u32, sh));
+                    self.emit(stur(width, val_reg, SCR0, addr.disp));
                     return;
                 }
             }
@@ -1725,16 +1826,21 @@ impl Emitter {
             SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 16i32,
         };
         if addr.seg == SegBase::None && addr.abs_base.is_none() {
+            let op_uimm = match elem {
+                SimdElem::F32 | SimdElem::I32 => 0xBD40_0000,
+                SimdElem::F64 | SimdElem::I64 => 0xFD40_0000,
+                SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 0x3DC0_0000,
+            };
             if let (Some(base), None) = (addr.base, addr.index) {
                 if addr.disp >= 0 && addr.disp % bytes == 0 && (addr.disp / bytes) <= 4095 {
                     let scaled = (addr.disp / bytes) as u32;
-                    let op = match elem {
-                        SimdElem::F32 | SimdElem::I32 => 0xBD40_0000,
-                        SimdElem::F64 | SimdElem::I64 => 0xFD40_0000,
-                        SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 0x3DC0_0000,
-                    };
                     self.addr_modes_fused += 1;
-                    self.emit(op | (scaled << 10) | ((base as u32) << 5) | vt);
+                    self.emit(op_uimm | (scaled << 10) | ((base as u32) << 5) | vt);
+                    return;
+                }
+                if (-256..=255).contains(&addr.disp) {
+                    self.addr_modes_fused += 1;
+                    self.emit(ldur_fp(elem, vt, base as u32, addr.disp));
                     return;
                 }
             }
@@ -1753,6 +1859,27 @@ impl Emitter {
                     return;
                 }
             }
+            if let (Some(base), Some(idx)) = (addr.base, addr.index) {
+                let sh = match addr.scale {
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    _ => 0,
+                };
+                if addr.disp >= 0 && addr.disp % bytes == 0 && (addr.disp / bytes) <= 4095 {
+                    let scaled = (addr.disp / bytes) as u32;
+                    self.addr_modes_fused += 1;
+                    self.emit(add_reg_lsl(true, SCR0, base as u32, idx as u32, sh));
+                    self.emit(op_uimm | (scaled << 10) | (SCR0 << 5) | vt);
+                    return;
+                }
+                if (-256..=255).contains(&addr.disp) {
+                    self.addr_modes_fused += 1;
+                    self.emit(add_reg_lsl(true, SCR0, base as u32, idx as u32, sh));
+                    self.emit(ldur_fp(elem, vt, SCR0, addr.disp));
+                    return;
+                }
+            }
         }
         self.emit_addr(SCR0, addr);
         self.emit(ldr_fp(elem, vt, SCR0));
@@ -1765,16 +1892,21 @@ impl Emitter {
             SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 16i32,
         };
         if addr.seg == SegBase::None && addr.abs_base.is_none() {
+            let op_uimm = match elem {
+                SimdElem::F32 | SimdElem::I32 => 0xBD00_0000,
+                SimdElem::F64 | SimdElem::I64 => 0xFD00_0000,
+                SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 0x3D80_0000,
+            };
             if let (Some(base), None) = (addr.base, addr.index) {
                 if addr.disp >= 0 && addr.disp % bytes == 0 && (addr.disp / bytes) <= 4095 {
                     let scaled = (addr.disp / bytes) as u32;
-                    let op = match elem {
-                        SimdElem::F32 | SimdElem::I32 => 0xBD00_0000,
-                        SimdElem::F64 | SimdElem::I64 => 0xFD00_0000,
-                        SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 0x3D80_0000,
-                    };
                     self.addr_modes_fused += 1;
-                    self.emit(op | (scaled << 10) | ((base as u32) << 5) | vt);
+                    self.emit(op_uimm | (scaled << 10) | ((base as u32) << 5) | vt);
+                    return;
+                }
+                if (-256..=255).contains(&addr.disp) {
+                    self.addr_modes_fused += 1;
+                    self.emit(stur_fp(elem, vt, base as u32, addr.disp));
                     return;
                 }
             }
@@ -1790,6 +1922,27 @@ impl Emitter {
                     self.emit(
                         op | ((idx as u32) << 16) | ((s_bit as u32) << 12) | ((base as u32) << 5) | vt,
                     );
+                    return;
+                }
+            }
+            if let (Some(base), Some(idx)) = (addr.base, addr.index) {
+                let sh = match addr.scale {
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    _ => 0,
+                };
+                if addr.disp >= 0 && addr.disp % bytes == 0 && (addr.disp / bytes) <= 4095 {
+                    let scaled = (addr.disp / bytes) as u32;
+                    self.addr_modes_fused += 1;
+                    self.emit(add_reg_lsl(true, SCR0, base as u32, idx as u32, sh));
+                    self.emit(op_uimm | (scaled << 10) | (SCR0 << 5) | vt);
+                    return;
+                }
+                if (-256..=255).contains(&addr.disp) {
+                    self.addr_modes_fused += 1;
+                    self.emit(add_reg_lsl(true, SCR0, base as u32, idx as u32, sh));
+                    self.emit(stur_fp(elem, vt, SCR0, addr.disp));
                     return;
                 }
             }
@@ -2017,6 +2170,24 @@ fn str_fp(elem: SimdElem, vt: u32, rn: u32) -> u32 {
         SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 0x3D80_0000,
     };
     base | (rn << 5) | vt
+}
+
+fn ldur_fp(elem: SimdElem, vt: u32, rn: u32, simm9: i32) -> u32 {
+    let base = match elem {
+        SimdElem::F32 | SimdElem::I32 => 0xBC40_0000,
+        SimdElem::F64 | SimdElem::I64 => 0xFC40_0000,
+        SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 0x3CC0_0000,
+    };
+    base | (((simm9 as u32) & 0x1FF) << 12) | (rn << 5) | vt
+}
+
+fn stur_fp(elem: SimdElem, vt: u32, rn: u32, simm9: i32) -> u32 {
+    let base = match elem {
+        SimdElem::F32 | SimdElem::I32 => 0xBC00_0000,
+        SimdElem::F64 | SimdElem::I64 => 0xFC00_0000,
+        SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 0x3C80_0000,
+    };
+    base | (((simm9 as u32) & 0x1FF) << 12) | (rn << 5) | vt
 }
 
 fn ins_d0(vd: u32, vn: u32) -> u32 {

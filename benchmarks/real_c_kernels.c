@@ -243,8 +243,12 @@ static void qsort_u64(uint64_t *a, int64_t lo, int64_t hi) {
     if (i < hi) qsort_u64(a, i, hi);
 }
 
-static int run_all(void) {
-    /* Deterministic inputs */
+static int run_pass(const char *tag) {
+    print_cstr("--- [");
+    print_cstr(tag);
+    print_cstr("] ---\n");
+
+    /* Deterministic inputs (re-seeded identically before each pass) */
     for (uint32_t i = 0; i < CRC_LEN; i++) {
         crc_buf[i] = (uint8_t)((i * 31u + 17u) ^ (i >> 5));
         sha_buf[i] = crc_buf[i];
@@ -311,6 +315,12 @@ static int run_all(void) {
     }
     print_line_hex("QSORT100K", sort_ck, t9 - t8);
     return (primes == 78498ull) ? 0 : 2;
+}
+
+static int run_all(void) {
+    int rc = run_pass("COLD");
+    if (rc != 0) return rc;
+    return run_pass("WARM");
 }
 
 #ifdef HOST_NATIVE

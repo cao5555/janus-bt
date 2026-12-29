@@ -171,9 +171,23 @@ impl ExecutionEngine {
         entry_va: u64,
         arch: GuestArch,
     ) -> Result<CompiledBytes, String> {
-        let key =
-            AotCache::compute_key(code, entry_va, arch, self.config.caps, self.config.enable_dfe);
-        if let Some(cache) = self.config.aot_cache.as_mut() {
+        let cache_key = if self.config.aot_cache.is_some() {
+            // Hash only a bounded <= 4 KiB code window starting at entry_va
+            // (never the full mapped image including mutable .bss!).
+            let off = entry_va.saturating_sub(base_va) as usize;
+            let end = code.len().min(off.saturating_add(4096));
+            let window = if off < end { &code[off..end] } else { code };
+            Some(AotCache::compute_key(
+                window,
+                entry_va,
+                arch,
+                self.config.caps,
+                self.config.enable_dfe,
+            ))
+        } else {
+            None
+        };
+        if let (Some(key), Some(cache)) = (cache_key, self.config.aot_cache.as_mut()) {
             if let Some(hit) = cache.get(key) {
                 return Ok(CompiledBytes {
                     code: hit.code,
@@ -215,7 +229,7 @@ impl ExecutionEngine {
         )?;
         opt_stats.addr_modes_fused = compiled.addr_modes_fused;
 
-        if let Some(cache) = self.config.aot_cache.as_mut() {
+        if let (Some(key), Some(cache)) = (cache_key, self.config.aot_cache.as_mut()) {
             let art = CachedArtifact {
                 code: compiled.code.clone(),
                 side_table: compiled.side_table.clone(),
