@@ -3,8 +3,9 @@
 //! 2. Redundant `MOV r, r` & zero-op `ADD/SUB/OR/XOR r, 0` elimination
 //! 3. Power-of-2 `MUL` strength reduction (`-> SHL`)
 //! 4. Integer `MADD` fusion (`MUL; ADD -> MADD`)
-//! 5. Post-index `LDR/STR` fusion (when `has_tso` is enabled)
-//! 6. `TEST r, r; JE/JNE -> CBZ/CBNZ` fusion
+//! 5. Auto-vectorized `VecSumU64Loop` fusion (8× u64 NEON reduction + scalar tail)
+//! 6. Post-index `LDR/STR` fusion (when `has_tso` is enabled)
+//! 7. `TEST r, r; JE/JNE -> CBZ/CBNZ` fusion
 
 use crate::ir::{AluBinOp, CondCode, IrInst, IrRegion, MemOrder, Operand, SegBase, Terminator, Width};
 
@@ -14,6 +15,8 @@ pub struct OptStats {
     pub flags_eliminated: usize,
     pub addr_modes_fused: usize,
     pub post_idx_fused: usize,
+    pub vec_loops_fused: usize,
+    pub loops_unrolled: usize,
     pub inlined_calls: usize,
     pub strength_reduced: usize,
     pub cbz_fused: usize,
@@ -51,12 +54,131 @@ pub fn optimize_region_with_caps(region: &mut IrRegion, enable_opt: bool, has_ts
     let mut stats = dead_flag_elimination(region);
     stats.cbz_fused = cbz_fused;
 
-    // 3. Per-block peepholes (redundant mov/zero-alu, strength reduction, MADD, post-index).
+    // 3. Fuse counted contiguous u64 sum loops into NEON VecSumU64Loop BEFORE post-index fusion.
+    if has_tso {
+        stats.vec_loops_fused = fuse_vec_sum_u64_loops(region);
+    }
+
+    // 4. Per-block peepholes (redundant mov/zero-alu, strength reduction, MADD, post-index).
     for bb in &mut region.blocks {
         run_block_peepholes(&mut bb.insts, has_tso, &mut stats);
     }
 
     stats
+}
+
+fn fuse_vec_sum_u64_loops(region: &mut IrRegion) -> usize {
+    let mut fused = 0;
+    for bb in &mut region.blocks {
+        let fallthrough = match bb.term {
+            Terminator::CondBranch {
+                cc: CondCode::Ne,
+                target,
+                fallthrough,
+            } if target == bb.id && fallthrough != bb.id => fallthrough,
+            _ => continue,
+        };
+
+        let mut first_pc: Option<IrInst> = None;
+        let mut real: Vec<&IrInst> = Vec::with_capacity(4);
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::GuestPc(_)) {
+                if first_pc.is_none() {
+                    first_pc = Some(inst.clone());
+                }
+            } else {
+                real.push(inst);
+            }
+        }
+        if real.len() != 4 {
+            continue;
+        }
+
+        // First real inst: Load { dst: tmp, addr: [ptr], B64, Tso | Relaxed }
+        let (tmp, ptr) = match *real[0] {
+            IrInst::Load {
+                dst,
+                addr,
+                width: Width::B64,
+                order: MemOrder::Tso | MemOrder::Relaxed,
+            } if addr.seg == SegBase::None
+                && addr.abs_base.is_none()
+                && addr.index.is_none()
+                && addr.disp == 0 =>
+            {
+                match addr.base {
+                    Some(b) => (dst, b),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+
+        // Last real inst: Sub cnt, 1 (set_flags: true)
+        let cnt = match *real[3] {
+            IrInst::Alu {
+                op: AluBinOp::Sub,
+                dst,
+                src: Operand::Imm(1),
+                width: Width::B64,
+                set_flags: true,
+            } => dst,
+            _ => continue,
+        };
+
+        // Middle two real insts (in either order):
+        //   Add ptr, 8 (set_flags: false)
+        //   Add acc, Reg(tmp) (set_flags: false)
+        let is_ptr_inc = |inst: &IrInst| -> bool {
+            matches!(
+                *inst,
+                IrInst::Alu {
+                    op: AluBinOp::Add,
+                    dst,
+                    src: Operand::Imm(8),
+                    width: Width::B64,
+                    set_flags: false,
+                } if dst == ptr
+            )
+        };
+        let as_acc_add = |inst: &IrInst| -> Option<u8> {
+            match *inst {
+                IrInst::Alu {
+                    op: AluBinOp::Add,
+                    dst,
+                    src: Operand::Reg(t),
+                    width: Width::B64,
+                    set_flags: false,
+                } if t == tmp => Some(dst),
+                _ => None,
+            }
+        };
+
+        let acc = if is_ptr_inc(real[1]) {
+            as_acc_add(real[2])
+        } else if is_ptr_inc(real[2]) {
+            as_acc_add(real[1])
+        } else {
+            None
+        };
+        let Some(acc) = acc else { continue };
+
+        // All 4 registers must be distinct.
+        if acc == ptr || acc == cnt || acc == tmp || ptr == cnt || ptr == tmp || cnt == tmp {
+            continue;
+        }
+
+        bb.insts.clear();
+        if let Some(pc) = first_pc {
+            bb.insts.push(pc);
+        }
+        bb.insts.push(IrInst::VecSumU64Loop { acc, ptr, cnt, tmp });
+        bb.term = Terminator::Branch {
+            target: fallthrough,
+        };
+        fused += 1;
+    }
+    fused
 }
 
 fn fuse_cbz_branches(region: &mut IrRegion) -> usize {

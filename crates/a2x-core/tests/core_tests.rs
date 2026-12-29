@@ -92,7 +92,15 @@ fn test_multi_function_call_ret_and_ibc_hits() {
         expected = expected.wrapping_add(7) ^ rdi;
     }
     assert_eq!(st.regs[REG_RAX as usize], expected);
-    assert!(st.ibc_hits > 100, "expected inline IBC hits, got {}", st.ibc_hits);
+    assert!(
+        eng.direct_patches_applied >= 1,
+        "expected direct branch patch for caller->callee"
+    );
+    assert!(
+        st.ibc_hits >= 99,
+        "expected inline IBC hits on RET path, got {}",
+        st.ibc_hits
+    );
 }
 
 #[test]
@@ -412,17 +420,8 @@ fn test_fs_tls_bitscan_rotate_and_indirect_mem_jmp() {
 fn test_addr_mode_fusion_and_post_index_ldr() {
     let data: [u64; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
     let mut frame: [u64; 4] = [0; 4];
-    // Test post-index LDR [rsi], #8 + negative LDUR/STUR [rbp - 8]
-    //   mov [rbp - 8], rcx
-    //   mov rdx, [rbp - 8]
-    //   xor rax, rax
-    // loop:
-    //   mov rbx, [rsi]
-    //   add rsi, 8
-    //   add rax, rbx
-    //   sub rdi, 1
-    //   jne loop
-    //   ret
+    // Test post-index LDR [rsi], #8 + negative LDUR/STUR [rbp - 8].
+    // Uses `xor rax, rbx` so VecSumU64Loop does not consume the loop before post-index fusion.
     let code = vec![
         0x48, 0x89, 0x4D, 0xF8, // mov [rbp-8], rcx (4B)
         0x48, 0x8B, 0x55, 0xF8, // mov rdx, [rbp-8] (4B)
@@ -430,13 +429,14 @@ fn test_addr_mode_fusion_and_post_index_ldr() {
         // loop @ +11:
         0x48, 0x8B, 0x1E,       // mov rbx, [rsi] (3B)
         0x48, 0x83, 0xC6, 0x08, // add rsi, 8 (4B)
-        0x48, 0x01, 0xD8,       // add rax, rbx (3B)
+        0x48, 0x31, 0xD8,       // xor rax, rbx (3B)
         0x48, 0x83, 0xEF, 0x01, // sub rdi, 1 (4B)
         0x75, 0xF0,             // jne -16 (-> +11)
         0xC3,                   // ret
     ];
     let mut eng = ExecutionEngine::new(EngineConfig::default());
     let reg = eng.compile_region(&code, 0xC000, 0xC000, GuestArch::X86_64).unwrap();
+    assert_eq!(reg.opt_stats.vec_loops_fused, 0, "xor loop should not fuse as VecSumU64");
     assert!(reg.opt_stats.post_idx_fused >= 1, "expected post-index LDR fusion");
     assert!(reg.addr_modes_fused >= 3, "expected LDUR/STUR + post-index fusion, got {}", reg.addr_modes_fused);
 
@@ -446,7 +446,8 @@ fn test_addr_mode_fusion_and_post_index_ldr() {
     st.regs[REG_RCX as usize] = 0x1234_5678_9ABC_DEF0;
     st.regs[a2x_core::state::REG_RBP as usize] = frame.as_mut_ptr() as u64 + 16;
     reg.execute_once(&mut st);
-    assert_eq!(st.regs[REG_RAX as usize], 360);
+    let expected = data.iter().fold(0u64, |acc, &x| acc ^ x);
+    assert_eq!(st.regs[REG_RAX as usize], expected);
     assert_eq!(st.regs[REG_RDX as usize], 0x1234_5678_9ABC_DEF0);
 }
 
@@ -530,4 +531,95 @@ fn test_imm_shift_encoding() {
     assert_eq!(st.regs[REG_RAX as usize], 0x123 << 3);
     assert_eq!(st.regs[REG_RBX as usize], 0xF000 >> 5);
     assert_eq!(st.regs[REG_RCX as usize] as i32, -20);
+}
+
+#[test]
+fn test_vec_sum_u64_exact_odd_and_large_lengths() {
+    let code = vec![
+        0x48, 0x31, 0xC0,       // xor rax, rax
+        // loop @ +3:
+        0x48, 0x8B, 0x16,       // mov rdx, [rsi]
+        0x48, 0x83, 0xC6, 0x08, // add rsi, 8
+        0x48, 0x01, 0xD0,       // add rax, rdx
+        0x48, 0x83, 0xEF, 0x01, // sub rdi, 1
+        0x75, 0xF0,             // jne -16 (-> +3)
+        0xC3,                   // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0xF000, 0xF000, GuestArch::X86_64).unwrap();
+    assert_eq!(reg.opt_stats.vec_loops_fused, 1, "expected VecSumU64Loop fusion");
+
+    for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 1003] {
+        let data: Vec<u64> = (0..len)
+            .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(13))
+            .collect();
+        let expected = data.iter().fold(0u64, |acc, &x| acc.wrapping_add(x));
+        let sentinel_xmm = [0x1122_3344_5566_7788u64, 0x99AA_BBCC_DDEE_FF00];
+        let mut st = CpuState::new(0xF000, false);
+        st.regs[REG_RSI as usize] = data.as_ptr() as u64;
+        st.regs[REG_RDI as usize] = len as u64;
+        st.regs[REG_RDX as usize] = 0x5555;
+        st.xmm[0] = sentinel_xmm;
+        st.xmm[15] = sentinel_xmm;
+        reg.execute_once(&mut st);
+
+        assert_eq!(st.regs[REG_RAX as usize], expected, "sum mismatch for len={len}");
+        assert_eq!(st.regs[REG_RDI as usize], 0, "cnt not 0 for len={len}");
+        assert_eq!(
+            st.regs[REG_RSI as usize],
+            data.as_ptr() as u64 + (len as u64) * 8,
+            "ptr mismatch for len={len}"
+        );
+        if len > 0 {
+            assert_eq!(
+                st.regs[REG_RDX as usize],
+                data[len - 1],
+                "tmp last-loaded mismatch for len={len}"
+            );
+        } else {
+            assert_eq!(st.regs[REG_RDX as usize], 0x5555);
+        }
+        assert_eq!(st.xmm[0], sentinel_xmm, "guest xmm0 clobbered");
+        assert_eq!(st.xmm[15], sentinel_xmm, "guest xmm15 clobbered");
+    }
+}
+
+#[test]
+fn test_direct_branch_patching_in_jit_arena() {
+    let code = vec![
+        // caller @ 0x4000
+        0xE8, 0x0B, 0x00, 0x00, 0x00, // call 0x4010
+        0x48, 0x83, 0xEF, 0x01,       // sub rdi, 1
+        0x75, 0xF5,                   // jne 0x4000
+        0xC3,                         // ret
+        0x90, 0x90, 0x90, 0x90,
+        // callee @ 0x4010
+        0x48, 0x83, 0xC0, 0x07,       // add rax, 7
+        0x48, 0x31, 0xF8,             // xor rax, rdi
+        0xC3,                         // ret
+    ];
+    let mut stack = vec![0u8; 4096];
+    stack[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+
+    let mut eng = ExecutionEngine::new(EngineConfig {
+        enable_inline: false,
+        count_ibc_hits: false,
+        ..EngineConfig::default()
+    });
+    let mut st = CpuState::new(0x4000, false);
+    st.regs[REG_RAX as usize] = 0;
+    st.regs[REG_RDI as usize] = 1000;
+    st.regs[REG_RSP as usize] = stack.as_ptr() as u64 + 4080;
+    eng.call_guest_fn(&code, 0x4000, GuestArch::X86_64, &mut st).unwrap();
+
+    let mut expected = 0u64;
+    for rdi in (1..=1000u64).rev() {
+        expected = expected.wrapping_add(7) ^ rdi;
+    }
+    assert_eq!(st.regs[REG_RAX as usize], expected);
+    assert!(
+        eng.direct_patches_applied >= 1,
+        "expected >= 1 direct branch patch in JitArena, got {}",
+        eng.direct_patches_applied
+    );
 }

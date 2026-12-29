@@ -14,7 +14,7 @@
 //! - `X21`     : Scratch 3 (for memory-ALU / div / cmov)
 //! - `X29/X30` : Frame pointer / Link register
 
-use crate::backend::{CompileOpts, CompiledCode, HostBackend};
+use crate::backend::{CompileOpts, CompiledCode, DirectPatchSite, HostBackend};
 use crate::caps::TargetCaps;
 use crate::ir::{
     AluBinOp, CondCode, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand,
@@ -70,6 +70,7 @@ impl Arm64Backend {
         let mut em = Emitter {
             words: Vec::with_capacity(320),
             side_table: Vec::new(),
+            patch_sites: Vec::new(),
             tso_plain_loads: 0,
             ordered_loads: 0,
             addr_modes_fused: 0,
@@ -369,6 +370,78 @@ impl Arm64Backend {
                             mul_rhs as u32,
                             addend as u32,
                         ));
+                    }
+                    IrInst::VecSumU64Loop { acc, ptr, cnt, tmp } => {
+                        // Auto-vectorized 8x u64 (64B/iter) NEON reduction using scratch V16..V23
+                        // (never touching guest XMM registers V0..V15) + exact scalar tail.
+                        let acc_r = acc as u32;
+                        let ptr_r = ptr as u32;
+                        let cnt_r = cnt as u32;
+                        let tmp_r = tmp as u32;
+
+                        em.tso_plain_loads += 4;
+
+                        // Skip straight to scalar tail if cnt < 8.
+                        em.emit(sub_imm12(true, true, XZR, cnt_r, 8)); // cmp cnt, #8
+                        let wi_skip_vec = em.words.len();
+                        em.emit(0x5400_0000); // b.lo scalar_tail
+
+                        // Zero 4 independent 128-bit accumulators V18..V21 (8 x u64 lanes).
+                        em.emit(neon_eor_16b(18, 18, 18));
+                        em.emit(neon_eor_16b(19, 19, 19));
+                        em.emit(neon_eor_16b(20, 20, 20));
+                        em.emit(neon_eor_16b(21, 21, 21));
+
+                        let vec_loop_off = em.words.len();
+                        em.emit(ldp_q_off(16, 17, ptr_r, 0));
+                        em.emit(ldp_q_off(22, 23, ptr_r, 32));
+                        em.emit(neon_add_int(3, 18, 18, 16));
+                        em.emit(neon_add_int(3, 19, 19, 17));
+                        em.emit(neon_add_int(3, 20, 20, 22));
+                        em.emit(neon_add_int(3, 21, 21, 23));
+                        em.emit(add_imm12(true, false, ptr_r, ptr_r, 64));
+                        em.emit(sub_imm12(true, false, cnt_r, cnt_r, 8));
+                        em.emit(sub_imm12(true, true, XZR, cnt_r, 8)); // cmp cnt, #8
+                        let wi_vec_back = em.words.len();
+                        em.emit(encode_branch(
+                            FixupKind::BCond(2 /* HS */),
+                            vec_loop_off as isize - wi_vec_back as isize,
+                        ));
+
+                        // Horizontal reduce: V18 += V19; V20 += V21; V18 += V20
+                        em.emit(neon_add_int(3, 18, 18, 19));
+                        em.emit(neon_add_int(3, 20, 20, 21));
+                        em.emit(neon_add_int(3, 18, 18, 20));
+                        em.emit(fmov_fp_to_gpr(true, SCR0, 18));
+                        em.emit(umov_d1(SCR1, 18));
+                        em.emit(add_reg(true, false, acc_r, acc_r, SCR0));
+                        em.emit(add_reg(true, false, acc_r, acc_r, SCR1));
+                        // Preserve architectural value of `tmp` (last loaded u64) and flags (Z=1 if cnt==0).
+                        em.emit(ldur(Width::B64, tmp_r, ptr_r, -8));
+                        em.emit(sub_imm12(true, true, XZR, cnt_r, 0));
+
+                        let scalar_tail_off = em.words.len();
+                        let wi_cbz_done = em.words.len();
+                        em.emit(0xB400_0000); // cbz cnt, done
+                        let tail_loop_off = em.words.len();
+                        em.emit(ldr_post_idx(Width::B64, tmp_r, ptr_r, 8));
+                        em.emit(add_reg(true, false, acc_r, acc_r, tmp_r));
+                        em.emit(sub_imm12(true, true, cnt_r, cnt_r, 1));
+                        let wi_tail_back = em.words.len();
+                        em.emit(encode_branch(
+                            FixupKind::BCond(1 /* NE */),
+                            tail_loop_off as isize - wi_tail_back as isize,
+                        ));
+
+                        let done_off = em.words.len();
+                        em.words[wi_skip_vec] = encode_branch(
+                            FixupKind::BCond(3 /* LO */),
+                            scalar_tail_off as isize - wi_skip_vec as isize,
+                        );
+                        em.words[wi_cbz_done] = encode_branch(
+                            FixupKind::Cbz(cnt_r),
+                            done_off as isize - wi_cbz_done as isize,
+                        );
                     }
                     IrInst::Push { src, width } => {
                         let rsp = REG_RSP as u32;
@@ -684,6 +757,13 @@ impl Arm64Backend {
                     }
                 }
                 Terminator::DirectBranchExt { target_va } => {
+                    // Patchable NOP slot: JitArena replaces this with `B target_body` in-place!
+                    let patch_off = (em.words.len() * 4) as u32;
+                    em.emit(0xD503_201F); // NOP
+                    em.patch_sites.push(DirectPatchSite {
+                        host_offset: patch_off,
+                        target_va,
+                    });
                     em.emit_mov_imm64(SCR0, target_va);
                     let wi = em.words.len();
                     em.emit(0x1400_0000);
@@ -825,6 +905,7 @@ impl Arm64Backend {
         Ok(CompiledCode {
             code,
             side_table: em.side_table,
+            patch_sites: em.patch_sites,
             tso_plain_loads: em.tso_plain_loads,
             ordered_loads: em.ordered_loads,
             addr_modes_fused: em.addr_modes_fused,
@@ -854,6 +935,7 @@ fn encode_branch(kind: FixupKind, rel_words: isize) -> u32 {
 struct Emitter {
     words: Vec<u32>,
     side_table: Vec<SideTableEntry>,
+    patch_sites: Vec<DirectPatchSite>,
     tso_plain_loads: usize,
     ordered_loads: usize,
     addr_modes_fused: usize,
@@ -1356,6 +1438,10 @@ fn neon_orr_16b(vd: u32, vn: u32, vm: u32) -> u32 {
 
 fn neon_eor_16b(vd: u32, vn: u32, vm: u32) -> u32 {
     0x6E20_1C00 | (vm << 16) | (vn << 5) | vd
+}
+
+fn umov_d1(rd: u32, vn: u32) -> u32 {
+    0x4E18_3C00 | (vn << 5) | rd
 }
 
 fn scvtf(is64_int: bool, is_f64: bool, vd: u32, rn: u32) -> u32 {

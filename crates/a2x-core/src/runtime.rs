@@ -1,14 +1,15 @@
-//! Execution engine combining frontend, optimizer, backend, `.a2xcache`, `MAP_JIT`,
-//! persistent region registry, inline ARM64 IBC, and `Side-Table`.
+//! Execution engine combining frontend, optimizer, backend, `.a2xcache`, `MAP_JIT`
+//! (both standalone `JitMemory` and contiguous 16 MiB `JitArena` for single-instruction
+//! `B #imm26` direct-branch patching), persistent region registry, inline ARM64 IBC, and `Side-Table`.
 
 use crate::backend::arm64::{Arm64Backend, BODY_ENTRY_OFFSET};
-use crate::backend::CompileOpts;
+use crate::backend::{CompileOpts, DirectPatchSite};
 use crate::cache::{AotCache, CachedArtifact};
 use crate::caps::TargetCaps;
 use crate::frontend::x86::X86Frontend;
 use crate::frontend::GuestFrontend;
 use crate::ir::{GuestArch, IrRegion, SideTableEntry};
-use crate::jit_mem::JitMemory;
+use crate::jit_mem::{JitArena, JitMemory};
 use crate::opt::{optimize_region_with_caps, OptStats};
 use crate::state::{
     CpuState, IbcEntry, EXIT_BRANCH, EXIT_INT, EXIT_RETURN, EXIT_SYSCALL, IBC_MASK, IBC_SIZE,
@@ -22,10 +23,32 @@ pub trait SyscallHandler {
     fn handle_int(&mut self, vec: u8, state: &mut CpuState) -> Result<bool, String>;
 }
 
+enum CodeBacking {
+    Owned(JitMemory),
+    Arena(*const u8),
+}
+
+unsafe impl Send for CodeBacking {}
+unsafe impl Sync for CodeBacking {}
+
+impl CodeBacking {
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            CodeBacking::Owned(m) => m.as_ptr(),
+            CodeBacking::Arena(p) => *p,
+        }
+    }
+
+    fn as_fn(&self) -> extern "C" fn(*mut CpuState) {
+        unsafe { std::mem::transmute(self.as_ptr()) }
+    }
+}
+
 pub struct CompiledRegion {
-    pub mem: JitMemory,
+    backing: CodeBacking,
     pub code_len: usize,
     pub side_table: Vec<SideTableEntry>,
+    pub patch_sites: Vec<DirectPatchSite>,
     pub opt_stats: OptStats,
     pub cache_hit: bool,
     pub tso_plain_loads: usize,
@@ -48,15 +71,31 @@ impl CompiledRegion {
         best
     }
 
-    /// Direct pointer right after the prologue for inline IBC chaining.
+    pub fn host_ptr(&self) -> *const u8 {
+        self.backing.as_ptr()
+    }
+
+    /// Direct pointer right after the prologue for inline IBC chaining & direct-branch patching.
     pub fn body_ptr(&self) -> *const u8 {
-        unsafe { self.mem.as_ptr().add(BODY_ENTRY_OFFSET) }
+        unsafe { self.backing.as_ptr().add(BODY_ENTRY_OFFSET) }
     }
 
     pub fn execute_once(&self, state: &mut CpuState) {
-        let f = self.mem.as_fn();
+        let f = self.backing.as_fn();
         f(state as *mut CpuState);
     }
+}
+
+struct CompiledBytes {
+    code: Vec<u8>,
+    side_table: Vec<SideTableEntry>,
+    patch_sites: Vec<DirectPatchSite>,
+    opt_stats: OptStats,
+    cache_hit: bool,
+    tso_plain_loads: usize,
+    ordered_loads: usize,
+    addr_modes_fused: usize,
+    imm_shifts_emitted: usize,
 }
 
 pub struct EngineConfig {
@@ -83,8 +122,11 @@ impl Default for EngineConfig {
 
 pub struct ExecutionEngine {
     pub config: EngineConfig,
+    arena: Option<JitArena>,
     regions: HashMap<u64, CompiledRegion>,
+    pending_patches: HashMap<u64, Vec<*const u8>>,
     ibc: Box<[IbcEntry; IBC_SIZE]>,
+    pub direct_patches_applied: usize,
 }
 
 impl ExecutionEngine {
@@ -92,8 +134,11 @@ impl ExecutionEngine {
         let ibc = Box::new([IbcEntry::default(); IBC_SIZE]);
         Self {
             config,
+            arena: None,
             regions: HashMap::new(),
+            pending_patches: HashMap::new(),
             ibc,
+            direct_patches_applied: 0,
         }
     }
 
@@ -102,6 +147,11 @@ impl ExecutionEngine {
             *e = IbcEntry::default();
         }
         self.regions.clear();
+        self.pending_patches.clear();
+        if let Some(arena) = self.arena.as_mut() {
+            arena.reset();
+        }
+        self.direct_patches_applied = 0;
     }
 
     pub fn lift(
@@ -114,21 +164,21 @@ impl ExecutionEngine {
         X86Frontend.lift_region(code, base_va, entry_va, arch)
     }
 
-    pub fn compile_region(
+    fn compile_to_bytes(
         &mut self,
         code: &[u8],
         base_va: u64,
         entry_va: u64,
         arch: GuestArch,
-    ) -> Result<CompiledRegion, String> {
-        let key = AotCache::compute_key(code, entry_va, arch, self.config.caps, self.config.enable_dfe);
+    ) -> Result<CompiledBytes, String> {
+        let key =
+            AotCache::compute_key(code, entry_va, arch, self.config.caps, self.config.enable_dfe);
         if let Some(cache) = self.config.aot_cache.as_mut() {
             if let Some(hit) = cache.get(key) {
-                let mem = JitMemory::from_code(&hit.code)?;
-                return Ok(CompiledRegion {
-                    mem,
-                    code_len: hit.code.len(),
+                return Ok(CompiledBytes {
+                    code: hit.code,
                     side_table: hit.side_table,
+                    patch_sites: hit.patch_sites,
                     opt_stats: OptStats {
                         flags_before: hit.flags_before as usize,
                         flags_eliminated: hit.flags_eliminated as usize,
@@ -169,17 +219,17 @@ impl ExecutionEngine {
             let art = CachedArtifact {
                 code: compiled.code.clone(),
                 side_table: compiled.side_table.clone(),
+                patch_sites: compiled.patch_sites.clone(),
                 flags_before: opt_stats.flags_before as u32,
                 flags_eliminated: opt_stats.flags_eliminated as u32,
             };
             let _ = cache.put(key, &art);
         }
 
-        let mem = JitMemory::from_code(&compiled.code)?;
-        Ok(CompiledRegion {
-            mem,
-            code_len: compiled.code.len(),
+        Ok(CompiledBytes {
+            code: compiled.code,
             side_table: compiled.side_table,
+            patch_sites: compiled.patch_sites,
             opt_stats,
             cache_hit: false,
             tso_plain_loads: compiled.tso_plain_loads,
@@ -187,6 +237,41 @@ impl ExecutionEngine {
             addr_modes_fused: compiled.addr_modes_fused,
             imm_shifts_emitted: compiled.imm_shifts_emitted,
         })
+    }
+
+    pub fn compile_region(
+        &mut self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+        arch: GuestArch,
+    ) -> Result<CompiledRegion, String> {
+        let cb = self.compile_to_bytes(code, base_va, entry_va, arch)?;
+        let mem = JitMemory::from_code(&cb.code)?;
+        Ok(CompiledRegion {
+            backing: CodeBacking::Owned(mem),
+            code_len: cb.code.len(),
+            side_table: cb.side_table,
+            patch_sites: cb.patch_sites,
+            opt_stats: cb.opt_stats,
+            cache_hit: cb.cache_hit,
+            tso_plain_loads: cb.tso_plain_loads,
+            ordered_loads: cb.ordered_loads,
+            addr_modes_fused: cb.addr_modes_fused,
+            imm_shifts_emitted: cb.imm_shifts_emitted,
+        })
+    }
+
+    fn patch_branch_if_in_range(arena: &JitArena, site_ptr: *const u8, target_body: *const u8) -> bool {
+        let rel_bytes = (target_body as isize) - (site_ptr as isize);
+        const MAX_DISP: isize = 128 * 1024 * 1024;
+        if (rel_bytes & 3) != 0 || rel_bytes < -MAX_DISP || rel_bytes >= MAX_DISP {
+            return false;
+        }
+        let rel_words = rel_bytes >> 2;
+        let word = 0x1400_0000u32 | ((rel_words as u32) & 0x03FF_FFFF);
+        arena.patch_u32(site_ptr, word);
+        true
     }
 
     fn ensure_region_and_ibc(
@@ -197,14 +282,62 @@ impl ExecutionEngine {
         arch: GuestArch,
     ) -> Result<&CompiledRegion, String> {
         if !self.regions.contains_key(&entry_va) {
-            let reg = self.compile_region(code, base_va, entry_va, arch)?;
+            let cb = self.compile_to_bytes(code, base_va, entry_va, arch)?;
+            if self.arena.is_none() {
+                self.arena = Some(JitArena::new(JitArena::DEFAULT_CAPACITY)?);
+            }
+            let arena = self.arena.as_mut().unwrap();
+            let host_ptr = arena.alloc_code(&cb.code)?;
+            let new_body = unsafe { host_ptr.add(BODY_ENTRY_OFFSET) };
+
             if self.config.enable_ibc {
                 let slot = ((entry_va >> 2) as usize) & IBC_MASK;
                 self.ibc[slot] = IbcEntry {
                     guest_rip: entry_va,
-                    host_ptr: reg.body_ptr(),
+                    host_ptr: new_body,
                 };
+
+                // Back-patch any earlier sites waiting for `entry_va`.
+                if let Some(sites) = self.pending_patches.remove(&entry_va) {
+                    for site_ptr in sites {
+                        if Self::patch_branch_if_in_range(arena, site_ptr, new_body) {
+                            self.direct_patches_applied += 1;
+                        }
+                    }
+                }
+
+                // Forward-patch this region's outgoing direct branches (or queue them).
+                for ps in &cb.patch_sites {
+                    let site_ptr = unsafe { host_ptr.add(ps.host_offset as usize) };
+                    if ps.target_va == entry_va {
+                        if Self::patch_branch_if_in_range(arena, site_ptr, new_body) {
+                            self.direct_patches_applied += 1;
+                        }
+                    } else if let Some(target_reg) = self.regions.get(&ps.target_va) {
+                        if Self::patch_branch_if_in_range(arena, site_ptr, target_reg.body_ptr()) {
+                            self.direct_patches_applied += 1;
+                        }
+                    } else {
+                        self.pending_patches
+                            .entry(ps.target_va)
+                            .or_default()
+                            .push(site_ptr);
+                    }
+                }
             }
+
+            let reg = CompiledRegion {
+                backing: CodeBacking::Arena(host_ptr),
+                code_len: cb.code.len(),
+                side_table: cb.side_table,
+                patch_sites: cb.patch_sites,
+                opt_stats: cb.opt_stats,
+                cache_hit: cb.cache_hit,
+                tso_plain_loads: cb.tso_plain_loads,
+                ordered_loads: cb.ordered_loads,
+                addr_modes_fused: cb.addr_modes_fused,
+                imm_shifts_emitted: cb.imm_shifts_emitted,
+            };
             self.regions.insert(entry_va, reg);
         }
         Ok(self.regions.get(&entry_va).unwrap())
@@ -263,7 +396,7 @@ impl ExecutionEngine {
                 return Ok(());
             }
             let reg = self.ensure_region_and_ibc(code, base_va, cur_rip, arch)?;
-            let f = reg.mem.as_fn();
+            let f = reg.backing.as_fn();
             f(state as *mut CpuState);
 
             match state.exit_reason {

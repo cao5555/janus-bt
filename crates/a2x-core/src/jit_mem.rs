@@ -76,6 +76,110 @@ impl Drop for JitMemory {
     }
 }
 
+/// Contiguous 16 MiB executable slab so all JIT regions stay within ARM64 `B #imm26` range (±128 MiB)
+/// for single-instruction in-place direct-branch patching.
+pub struct JitArena {
+    base: *mut u8,
+    len: usize,
+    cursor: usize,
+}
+
+unsafe impl Send for JitArena {}
+unsafe impl Sync for JitArena {}
+
+impl JitArena {
+    pub const DEFAULT_CAPACITY: usize = 16 * 1024 * 1024;
+
+    pub fn new(capacity: usize) -> Result<Self, String> {
+        let page = 16384usize;
+        let len = (capacity.max(page) + page - 1) & !(page - 1);
+        #[cfg(target_os = "macos")]
+        let flags = MAP_PRIVATE | MAP_ANON | MAP_JIT;
+        #[cfg(not(target_os = "macos"))]
+        let flags = MAP_PRIVATE | MAP_ANON;
+
+        let base = unsafe { mmap(ptr::null_mut(), len, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0) };
+        if base.is_null() || (base as isize) == -1 {
+            return Err("mmap(MAP_JIT arena) failed".to_string());
+        }
+        Ok(Self {
+            base,
+            len,
+            cursor: 0,
+        })
+    }
+
+    pub fn alloc_code(&mut self, code: &[u8]) -> Result<*const u8, String> {
+        if code.is_empty() {
+            return Err("cannot allocate empty code slice in JitArena".to_string());
+        }
+        let aligned = (self.cursor + 15) & !15usize;
+        let end = aligned
+            .checked_add(code.len())
+            .ok_or_else(|| "JitArena overflow".to_string())?;
+        if end > self.len {
+            return Err("JitArena out of executable space".to_string());
+        }
+        let dst = unsafe { self.base.add(aligned) };
+        unsafe {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            pthread_jit_write_protect_np(0);
+            ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            pthread_jit_write_protect_np(1);
+            #[cfg(target_os = "macos")]
+            sys_icache_invalidate(dst.cast(), code.len());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            flush_icache_aarch64_linux(dst, code.len());
+        }
+        self.cursor = end;
+        Ok(dst as *const u8)
+    }
+
+    /// In-place 4-byte instruction patch inside the executable arena + icache invalidation.
+    pub fn patch_u32(&self, addr: *const u8, word: u32) {
+        let base_addr = self.base as usize;
+        let target = addr as usize;
+        debug_assert!(target >= base_addr && target + 4 <= base_addr + self.len);
+        debug_assert_eq!(target & 3, 0);
+        unsafe {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            pthread_jit_write_protect_np(0);
+            ptr::write(addr as *mut u32, word);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            pthread_jit_write_protect_np(1);
+            #[cfg(target_os = "macos")]
+            sys_icache_invalidate(addr as *mut std::ffi::c_void, 4);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            flush_icache_aarch64_linux(addr as *mut u8, 4);
+        }
+    }
+
+    pub fn contains(&self, addr: *const u8) -> bool {
+        let base_addr = self.base as usize;
+        let target = addr as usize;
+        target >= base_addr && target < base_addr + self.len
+    }
+
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn used(&self) -> usize {
+        self.cursor
+    }
+}
+
+impl Drop for JitArena {
+    fn drop(&mut self) {
+        if !self.base.is_null() && self.len > 0 {
+            unsafe {
+                munmap(self.base, self.len);
+            }
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 unsafe fn flush_icache_aarch64_linux(start: *mut u8, len: usize) {
     let mut addr = start as usize & !63usize;

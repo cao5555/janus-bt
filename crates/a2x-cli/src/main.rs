@@ -41,7 +41,7 @@ fn main() {
 }
 
 fn print_usage() {
-    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 2.4)");
+    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 2.5)");
     println!("Usage:");
     println!("  a2x info");
     println!("  a2x bench [--iters N]");
@@ -53,7 +53,7 @@ fn cmd_info() {
     println!("Host CPU  : {}", TargetCaps::host_brand());
     println!("Host Arch : {}", env::consts::ARCH);
     println!("TargetCaps: {caps}");
-    println!("Backends  : arm64 (active + addr-mode/post-idx + leaf-inline + zero-write IBC + NEON), x86_64 (Phase 4)");
+    println!("Backends  : arm64 (active + 16MiB JitArena + direct B patch + NEON VecSumU64 + leaf-inline + zero-write IBC), x86_64 (Phase 4)");
     println!("Frontends : x86_64 + i386 (GPR + LSE + TLS + REP + SSE/SSE2) via iced-x86, arm64 (Phase 4)");
 }
 
@@ -185,7 +185,7 @@ fn pct(native_ms: f64, a2x_ms: f64) -> f64 {
 
 fn cmd_bench(iters: u64) {
     let caps = TargetCaps::detect_host();
-    println!("=== a2x Phase 2.4 Honest Apples-to-Apples Benchmark ===");
+    println!("=== a2x Phase 2.5 Honest Apples-to-Apples Benchmark ===");
     println!("Host: {} | {caps}", TargetCaps::host_brand());
     println!("(Native baselines use -O3 with NO black_box inside loops; higher % = closer to native)\n");
 
@@ -293,10 +293,10 @@ fn cmd_bench(iters: u64) {
     println!("\n[2. Memory Array Sum] (16.4M u64 loads)");
     println!("  Native ARM64 (-O3)       : {:7.2} ms (100.0%)", nat_mem_ms);
     println!(
-        "  a2x TSO + Post-Index LDR : {:7.2} ms ({:5.1}% of native | post_idx_fused={})",
+        "  a2x NEON VecSumU64 (8x)  : {:7.2} ms ({:5.1}% of native | vec_loops_fused={})",
         opt_mem_ms,
         pct(nat_mem_ms, opt_mem_ms),
-        reg_mem_opt.opt_stats.post_idx_fused
+        reg_mem_opt.opt_stats.vec_loops_fused
     );
     println!(
         "  a2x non-TSO LDAR         : {:7.2} ms ({:5.1}% of native | ldar={})",
@@ -349,9 +349,10 @@ fn cmd_bench(iters: u64) {
         pct(nat_call_ms, inl_call_ms)
     );
     println!(
-        "  a2x Zero-Write Fast IBC  : {:7.2} ms ({:5.1}% of native)",
+        "  a2x Direct-Patch + IBC   : {:7.2} ms ({:5.1}% of native | direct_patches_applied={})",
         fast_ibc_ms,
-        pct(nat_call_ms, fast_ibc_ms)
+        pct(nat_call_ms, fast_ibc_ms),
+        eng_fast_ibc.direct_patches_applied
     );
 
     // 4. SSE2 Scalar f64 & 128-bit 4xf32 SIMD (BIT-EXACT)

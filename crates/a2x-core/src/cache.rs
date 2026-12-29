@@ -1,16 +1,18 @@
 //! Persistent `.a2xcache` AOT code cache.
 
+use crate::backend::DirectPatchSite;
 use crate::caps::TargetCaps;
 use crate::ir::{GuestArch, SideTableEntry};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"A2XCH001";
+const MAGIC: &[u8; 8] = b"A2XCH002";
 
 #[derive(Debug, Clone)]
 pub struct CachedArtifact {
     pub code: Vec<u8>,
     pub side_table: Vec<SideTableEntry>,
+    pub patch_sites: Vec<DirectPatchSite>,
     pub flags_before: u32,
     pub flags_eliminated: u32,
 }
@@ -88,10 +90,13 @@ impl AotCache {
 }
 
 fn encode(a: &CachedArtifact) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24 + a.code.len() + a.side_table.len() * 12);
+    let mut out = Vec::with_capacity(
+        28 + a.code.len() + a.side_table.len() * 12 + a.patch_sites.len() * 12,
+    );
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&(a.code.len() as u32).to_le_bytes());
     out.extend_from_slice(&(a.side_table.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(a.patch_sites.len() as u32).to_le_bytes());
     out.extend_from_slice(&a.flags_before.to_le_bytes());
     out.extend_from_slice(&a.flags_eliminated.to_le_bytes());
     out.extend_from_slice(&a.code);
@@ -99,33 +104,49 @@ fn encode(a: &CachedArtifact) -> Vec<u8> {
         out.extend_from_slice(&st.host_offset.to_le_bytes());
         out.extend_from_slice(&st.guest_pc.to_le_bytes());
     }
+    for ps in &a.patch_sites {
+        out.extend_from_slice(&ps.host_offset.to_le_bytes());
+        out.extend_from_slice(&ps.target_va.to_le_bytes());
+    }
     out
 }
 
 fn decode(data: &[u8]) -> Option<CachedArtifact> {
-    if data.len() < 24 || &data[0..8] != MAGIC {
+    if data.len() < 28 || &data[0..8] != MAGIC {
         return None;
     }
     let code_len = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
     let st_len = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
-    let flags_before = u32::from_le_bytes(data[16..20].try_into().ok()?);
-    let flags_eliminated = u32::from_le_bytes(data[20..24].try_into().ok()?);
-    let need = 24 + code_len + st_len * 12;
+    let ps_len = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
+    let flags_before = u32::from_le_bytes(data[20..24].try_into().ok()?);
+    let flags_eliminated = u32::from_le_bytes(data[24..28].try_into().ok()?);
+    let need = 28 + code_len + st_len * 12 + ps_len * 12;
     if data.len() != need {
         return None;
     }
-    let code = data[24..24 + code_len].to_vec();
+    let code = data[28..28 + code_len].to_vec();
     let mut side_table = Vec::with_capacity(st_len);
-    let mut off = 24 + code_len;
+    let mut off = 28 + code_len;
     for _ in 0..st_len {
         let host_offset = u32::from_le_bytes(data[off..off + 4].try_into().ok()?);
         let guest_pc = u64::from_le_bytes(data[off + 4..off + 12].try_into().ok()?);
         side_table.push(SideTableEntry { host_offset, guest_pc });
         off += 12;
     }
+    let mut patch_sites = Vec::with_capacity(ps_len);
+    for _ in 0..ps_len {
+        let host_offset = u32::from_le_bytes(data[off..off + 4].try_into().ok()?);
+        let target_va = u64::from_le_bytes(data[off + 4..off + 12].try_into().ok()?);
+        patch_sites.push(DirectPatchSite {
+            host_offset,
+            target_va,
+        });
+        off += 12;
+    }
     Some(CachedArtifact {
         code,
         side_table,
+        patch_sites,
         flags_before,
         flags_eliminated,
     })

@@ -346,6 +346,14 @@ pub enum IrInst {
         addend: u8,
         width: Width,
     },
+    /// Fused counted loop summing `cnt` contiguous `u64` elements at `[ptr]` into `acc`,
+    /// preserving architectural `ptr += cnt * 8`, `cnt = 0`, and `tmp = last_loaded` (if `cnt > 0`).
+    VecSumU64Loop {
+        acc: u8,
+        ptr: u8,
+        cnt: u8,
+        tmp: u8,
+    },
     Fence,
     Nop,
 }
