@@ -95,7 +95,8 @@ impl X86Frontend {
                         }
                         break;
                     }
-                    // Keep CALL targets as separate regions for IBC, except safe small leaf helpers when inlining is enabled.
+                    // Keep CALL targets as separate regions for IBC / BL shadow RAS,
+                    // except safe small leaf helpers when inlining is enabled.
                     Mnemonic::Call => {
                         if enable_inline && is_near_branch(inst.op_kind(0)) {
                             let target = inst.near_branch_target();
@@ -106,6 +107,13 @@ impl X86Frontend {
                                 }
                                 continue;
                             }
+                        }
+                        if is_near_branch(inst.op_kind(0))
+                            && next_va >= base_va
+                            && next_va < end_va
+                            && leaders.insert(next_va)
+                        {
+                            work.push_back(next_va);
                         }
                         break;
                     }
@@ -428,6 +436,16 @@ impl X86Frontend {
                                     break;
                                 }
                                 continue;
+                            }
+                        }
+                        if is_near_branch(inst.op_kind(0)) {
+                            if let Some(&fall_bb) = va_to_id.get(&next_va) {
+                                term = Terminator::DirectCallExt {
+                                    target_va: inst.near_branch_target(),
+                                    ret_va: next_va,
+                                    fallthrough: fall_bb,
+                                };
+                                break;
                             }
                         }
                         insts.push(IrInst::Push {

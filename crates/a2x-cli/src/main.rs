@@ -3,7 +3,7 @@ use a2x_core::caps::TargetCaps;
 use a2x_core::ir::GuestArch;
 use a2x_core::runtime::{EngineConfig, ExecutionEngine};
 use a2x_core::state::{
-    CpuState, REG_RAX, REG_RDI, REG_RDX, REG_RSI, REG_RSP, SENTINEL_RETURN_VA,
+    CpuState, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP, SENTINEL_RETURN_VA,
 };
 use a2x_os::linux_elf::{LinuxSyscallHandler, MappedElf};
 use a2x_thunk::{BuiltinThunk, ThunkRegistry};
@@ -41,7 +41,7 @@ fn main() {
 }
 
 fn print_usage() {
-    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 2.5)");
+    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 2.6)");
     println!("Usage:");
     println!("  a2x info");
     println!("  a2x bench [--iters N]");
@@ -53,7 +53,7 @@ fn cmd_info() {
     println!("Host CPU  : {}", TargetCaps::host_brand());
     println!("Host Arch : {}", env::consts::ARCH);
     println!("TargetCaps: {caps}");
-    println!("Backends  : arm64 (active + 16MiB JitArena + direct B patch + NEON VecSumU64 + leaf-inline + zero-write IBC), x86_64 (Phase 4)");
+    println!("Backends  : arm64 (active + 16MiB JitArena + BL/RET RAS + 1-ins PUSH/POP + NEON VecSumU64/REP + leaf-inline + IBC), x86_64 (Phase 4)");
     println!("Frontends : x86_64 + i386 (GPR + LSE + TLS + REP + SSE/SSE2) via iced-x86, arm64 (Phase 4)");
 }
 
@@ -185,7 +185,7 @@ fn pct(native_ms: f64, a2x_ms: f64) -> f64 {
 
 fn cmd_bench(iters: u64) {
     let caps = TargetCaps::detect_host();
-    println!("=== a2x Phase 2.5 Honest Apples-to-Apples Benchmark ===");
+    println!("=== a2x Phase 2.6 Honest Apples-to-Apples Benchmark ===");
     println!("Host: {} | {caps}", TargetCaps::host_brand());
     println!("(Native baselines use -O3 with NO black_box inside loops; higher % = closer to native)\n");
 
@@ -349,7 +349,7 @@ fn cmd_bench(iters: u64) {
         pct(nat_call_ms, inl_call_ms)
     );
     println!(
-        "  a2x Direct-Patch + IBC   : {:7.2} ms ({:5.1}% of native | direct_patches_applied={})",
+        "  a2x Hardware BL/RET RAS  : {:7.2} ms ({:5.1}% of native | direct_patches_applied={})",
         fast_ibc_ms,
         pct(nat_call_ms, fast_ibc_ms),
         eng_fast_ibc.direct_patches_applied
@@ -418,6 +418,62 @@ fn cmd_bench(iters: u64) {
     println!("\n[5. SSE2 SIMD 4xf32] ({fp_iters} iters, BIT-EXACT)");
     println!("  Native ARM64 (-O3)       : {:7.2} ms (100.0%)", nat_simd_ms);
     println!("  a2x (128-bit NEON)       : {:7.2} ms ({:5.1}% of native)", a2x_simd_ms, pct(nat_simd_ms, a2x_simd_ms));
+
+    // 6. Bulk REP MOVSB + REP STOSB (1 MiB copy + 1 MiB fill x 100 = 200 MB total)
+    let bulk_len = 1024 * 1024usize;
+    let bulk_reps = 100usize;
+    let src_buf = vec![0x3Cu8; bulk_len];
+    let mut dst_nat = vec![0u8; bulk_len];
+    let mut dst_a2x = vec![0u8; bulk_len];
+
+    let tb_nat = Instant::now();
+    for r in 0..bulk_reps {
+        let fill_byte = black_box((r as u8).wrapping_add(1));
+        dst_nat.copy_from_slice(black_box(&src_buf));
+        dst_nat.fill(fill_byte);
+        black_box(&dst_nat);
+    }
+    let nat_rep_ms = tb_nat.elapsed().as_secs_f64() * 1000.0;
+
+    let movs_code = vec![0xF3, 0xA4, 0xC3]; // rep movsb; ret
+    let stos_code = vec![0xF3, 0xAA, 0xC3]; // rep stosb; ret
+    let reg_movs = eng_opt
+        .compile_region(&movs_code, 0x6000, 0x6000, GuestArch::X86_64)
+        .unwrap();
+    let reg_stos = eng_opt
+        .compile_region(&stos_code, 0x6100, 0x6100, GuestArch::X86_64)
+        .unwrap();
+    let tb_a2x = Instant::now();
+    for r in 0..bulk_reps {
+        let fill_byte = (r as u8).wrapping_add(1);
+        let mut sm = CpuState::new(0x6000, false);
+        sm.regs[REG_RSI as usize] = src_buf.as_ptr() as u64;
+        sm.regs[REG_RDI as usize] = dst_a2x.as_mut_ptr() as u64;
+        sm.regs[REG_RCX as usize] = bulk_len as u64;
+        reg_movs.execute_once(&mut sm);
+
+        let mut sf2 = CpuState::new(0x6100, false);
+        sf2.regs[REG_RAX as usize] = fill_byte as u64;
+        sf2.regs[REG_RDI as usize] = dst_a2x.as_mut_ptr() as u64;
+        sf2.regs[REG_RCX as usize] = bulk_len as u64;
+        reg_stos.execute_once(&mut sf2);
+    }
+    let a2x_rep_ms = tb_a2x.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(dst_a2x, dst_nat);
+
+    let total_mb = ((bulk_len * 2 * bulk_reps) as f64) / (1024.0 * 1024.0);
+    println!("\n[6. Bulk REP MOVSB + STOSB] ({total_mb:.0} MiB total)");
+    println!(
+        "  Native ARM64 (-O3)       : {:7.2} ms (100.0% | {:.1} GiB/s)",
+        nat_rep_ms,
+        (total_mb / 1024.0) / (nat_rep_ms / 1000.0).max(0.0001)
+    );
+    println!(
+        "  a2x NEON 32B/iter        : {:7.2} ms ({:5.1}% of native | {:.1} GiB/s)",
+        a2x_rep_ms,
+        pct(nat_rep_ms, a2x_rep_ms),
+        (total_mb / 1024.0) / (a2x_rep_ms / 1000.0).max(0.0001)
+    );
 
     // Native Thunk smoke check
     let mut thunks = ThunkRegistry::new();

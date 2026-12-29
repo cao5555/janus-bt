@@ -378,6 +378,13 @@ pub enum Terminator {
     DirectBranchExt {
         target_va: u64,
     },
+    /// External direct CALL with in-region continuation so the ARM64 backend can emit
+    /// a patchable `BL callee_body` paired with a hardware `RET` shadow RAS check.
+    DirectCallExt {
+        target_va: u64,
+        ret_va: u64,
+        fallthrough: usize,
+    },
     IndirectBranch {
         reg: u8,
     },

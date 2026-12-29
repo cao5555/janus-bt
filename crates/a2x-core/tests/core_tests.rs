@@ -94,11 +94,49 @@ fn test_multi_function_call_ret_and_ibc_hits() {
     assert_eq!(st.regs[REG_RAX as usize], expected);
     assert!(
         eng.direct_patches_applied >= 1,
-        "expected direct branch patch for caller->callee"
+        "expected direct BL patch for caller->callee"
     );
+}
+
+#[test]
+fn test_indirect_call_loop_ibc_hits() {
+    let code = vec![
+        // @ 0x3800 (+0):
+        0x48, 0xC7, 0xC3, 0x20, 0x38, 0x00, 0x00, // mov rbx, 0x3820 (7B)
+        // loop @ 0x3807 (+7):
+        0xFF, 0xD3,                               // call rbx (2B)
+        0x48, 0x83, 0xEF, 0x01,                   // sub rdi, 1 (4B)
+        0x75, 0xF8,                               // jne -8 (-> +7) (2B)
+        0xC3,                                     // ret (1B)
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        // callee @ 0x3820 (+32):
+        0x48, 0x83, 0xC0, 0x07,                   // add rax, 7
+        0x48, 0x31, 0xF8,                         // xor rax, rdi
+        0xC3,                                     // ret
+    ];
+    let mut stack = vec![0u8; 4096];
+    stack[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+
+    let mut eng = ExecutionEngine::new(EngineConfig {
+        enable_inline: false,
+        count_ibc_hits: true,
+        ..EngineConfig::default()
+    });
+    let mut st = CpuState::new(0x3800, false);
+    st.regs[REG_RAX as usize] = 0;
+    st.regs[REG_RDI as usize] = 100;
+    st.regs[REG_RSP as usize] = stack.as_ptr() as u64 + 4080;
+    eng.call_guest_fn(&code, 0x3800, GuestArch::X86_64, &mut st).unwrap();
+
+    let mut expected = 0u64;
+    for rdi in (1..=100u64).rev() {
+        expected = expected.wrapping_add(7) ^ rdi;
+    }
+    assert_eq!(st.regs[REG_RAX as usize], expected);
     assert!(
-        st.ibc_hits >= 99,
-        "expected inline IBC hits on RET path, got {}",
+        st.ibc_hits >= 100,
+        "expected inline IBC hits on indirect call loop, got {}",
         st.ibc_hits
     );
 }
@@ -622,4 +660,129 @@ fn test_direct_branch_patching_in_jit_arena() {
         "expected >= 1 direct branch patch in JitArena, got {}",
         eng.direct_patches_applied
     );
+}
+
+#[test]
+fn test_hardware_ras_recursion_and_modified_ret_fallback() {
+    // 1. Recursive sum_to_n(rdi) 200 levels deep exercising multi-level (x22, x30) shadow RAS.
+    let rec_code = vec![
+        // @ 0x4500 (+0):
+        0x48, 0x85, 0xFF,                   // test rdi, rdi (3B)
+        0x75, 0x04,                         // jne +4 -> +9 (2B)
+        0x48, 0x31, 0xC0,                   // xor rax, rax (3B)
+        0xC3,                               // ret (1B)
+        // rec @ +9:
+        0x57,                               // push rdi (1B)
+        0x48, 0x83, 0xEF, 0x01,             // sub rdi, 1 (4B)
+        0xE8, 0xED, 0xFF, 0xFF, 0xFF,       // call 0x4500 (rel -19) (5B)
+        0x5F,                               // pop rdi (1B)
+        0x48, 0x01, 0xF8,                   // add rax, rdi (3B)
+        0xC3,                               // ret (1B)
+    ];
+    let mut stack = vec![0u8; 8192];
+    stack[8160..8168].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+
+    let mut eng = ExecutionEngine::new(EngineConfig {
+        enable_inline: false,
+        count_ibc_hits: false,
+        ..EngineConfig::default()
+    });
+    let mut st = CpuState::new(0x4500, false);
+    st.regs[REG_RDI as usize] = 200;
+    st.regs[REG_RSP as usize] = stack.as_ptr() as u64 + 8160;
+    eng.call_guest_fn(&rec_code, 0x4500, GuestArch::X86_64, &mut st)
+        .unwrap();
+    assert_eq!(st.regs[REG_RAX as usize], 20100);
+    assert!(eng.direct_patches_applied >= 1, "expected self-call BL patch");
+
+    // 2. Callee overwrites [rsp] with alt_va -> shadow RAS mismatch unwinds cleanly via IBC.
+    let mod_ret_code = vec![
+        // @ 0x4600 (+0):
+        0xE8, 0x0B, 0x00, 0x00, 0x00,             // call 0x4610 (5B)
+        0x48, 0xC7, 0xC0, 0x6F, 0x00, 0x00, 0x00, // mov rax, 111 (skipped!) (7B)
+        0xC3,                                     // ret (1B)
+        0x90, 0x90, 0x90,                         // pad to +16
+        // callee @ 0x4610 (+16):
+        0x48, 0xC7, 0xC0, 0x20, 0x46, 0x00, 0x00, // mov rax, 0x4620 (7B)
+        0x48, 0x89, 0x04, 0x24,                   // mov [rsp], rax (4B)
+        0xC3,                                     // ret (1B)
+        0x90, 0x90, 0x90, 0x90,                   // pad to +32
+        // alt @ 0x4620 (+32):
+        0x48, 0xC7, 0xC0, 0x09, 0x03, 0x00, 0x00, // mov rax, 777 (7B)
+        0xC3,                                     // ret (1B)
+    ];
+    let mut eng2 = ExecutionEngine::new(EngineConfig {
+        enable_inline: false,
+        count_ibc_hits: false,
+        ..EngineConfig::default()
+    });
+    stack[8160..8168].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+    let mut st2 = CpuState::new(0x4600, false);
+    st2.regs[REG_RSP as usize] = stack.as_ptr() as u64 + 8160;
+    eng2.call_guest_fn(&mod_ret_code, 0x4600, GuestArch::X86_64, &mut st2)
+        .unwrap();
+    assert_eq!(st2.regs[REG_RAX as usize], 777);
+}
+
+#[test]
+fn test_rep_movs_stos_large_unaligned_and_overlap() {
+    let movs_code = vec![0xF3, 0xA4, 0xC3]; // rep movsb; ret
+    let stos_code = vec![0xF3, 0xAA, 0xC3]; // rep stosb; ret
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg_movs = eng
+        .compile_region(&movs_code, 0xA100, 0xA100, GuestArch::X86_64)
+        .unwrap();
+    let reg_stos = eng
+        .compile_region(&stos_code, 0xA200, 0xA200, GuestArch::X86_64)
+        .unwrap();
+    let sentinel_xmm = [0x1122_3344_5566_7788u64, 0x99AA_BBCC_DDEE_FF00];
+
+    for &len in &[0usize, 1, 31, 32, 33, 4097] {
+        let src: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37).wrapping_add(11)) as u8).collect();
+        let mut dst = vec![0xCCu8; len + 16];
+        let mut st = CpuState::new(0xA100, false);
+        st.regs[REG_RSI as usize] = src.as_ptr() as u64;
+        st.regs[REG_RDI as usize] = unsafe { dst.as_mut_ptr().add(3) } as u64; // unaligned
+        st.regs[REG_RCX as usize] = len as u64;
+        st.xmm[0] = sentinel_xmm;
+        st.xmm[15] = sentinel_xmm;
+        reg_movs.execute_once(&mut st);
+        assert_eq!(&dst[3..3 + len], &src[..], "movsb mismatch len={len}");
+        assert_eq!(dst[0], 0xCC);
+        assert_eq!(dst[3 + len], 0xCC);
+        assert_eq!(st.regs[REG_RCX as usize], 0);
+        assert_eq!(st.xmm[0], sentinel_xmm, "xmm0 clobbered by movsb");
+        assert_eq!(st.xmm[15], sentinel_xmm, "xmm15 clobbered by movsb");
+
+        let mut fill = vec![0xAAu8; len + 16];
+        let mut st2 = CpuState::new(0xA200, false);
+        st2.regs[REG_RAX as usize] = 0x5A;
+        st2.regs[REG_RDI as usize] = unsafe { fill.as_mut_ptr().add(5) } as u64; // unaligned
+        st2.regs[REG_RCX as usize] = len as u64;
+        st2.xmm[0] = sentinel_xmm;
+        st2.xmm[15] = sentinel_xmm;
+        reg_stos.execute_once(&mut st2);
+        assert!(fill[5..5 + len].iter().all(|&b| b == 0x5A), "stosb mismatch len={len}");
+        assert_eq!(fill[4], 0xAA);
+        assert_eq!(fill[5 + len], 0xAA);
+        assert_eq!(st2.regs[REG_RCX as usize], 0);
+        assert_eq!(st2.xmm[0], sentinel_xmm, "xmm0 clobbered by stosb");
+        assert_eq!(st2.xmm[15], sentinel_xmm, "xmm15 clobbered by stosb");
+    }
+
+    // Overlapping forward copy (dst = src + 4) must match exact byte-by-byte x86 DF=0 semantics.
+    let mut ovl = vec![0u8; 80];
+    for i in 0..80 {
+        ovl[i] = (i as u8).wrapping_add(1);
+    }
+    let mut expected = ovl.clone();
+    for i in 0..64 {
+        expected[4 + i] = expected[i];
+    }
+    let mut st_ovl = CpuState::new(0xA100, false);
+    st_ovl.regs[REG_RSI as usize] = ovl.as_ptr() as u64;
+    st_ovl.regs[REG_RDI as usize] = unsafe { ovl.as_mut_ptr().add(4) } as u64;
+    st_ovl.regs[REG_RCX as usize] = 64;
+    reg_movs.execute_once(&mut st_ovl);
+    assert_eq!(ovl, expected, "overlapping forward rep movsb mismatch");
 }

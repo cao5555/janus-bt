@@ -6,7 +6,7 @@ use crate::ir::{GuestArch, SideTableEntry};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"A2XCH002";
+const MAGIC: &[u8; 8] = b"A2XCH003";
 
 #[derive(Debug, Clone)]
 pub struct CachedArtifact {
@@ -91,7 +91,7 @@ impl AotCache {
 
 fn encode(a: &CachedArtifact) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        28 + a.code.len() + a.side_table.len() * 12 + a.patch_sites.len() * 12,
+        28 + a.code.len() + a.side_table.len() * 12 + a.patch_sites.len() * 13,
     );
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&(a.code.len() as u32).to_le_bytes());
@@ -107,6 +107,7 @@ fn encode(a: &CachedArtifact) -> Vec<u8> {
     for ps in &a.patch_sites {
         out.extend_from_slice(&ps.host_offset.to_le_bytes());
         out.extend_from_slice(&ps.target_va.to_le_bytes());
+        out.push(ps.is_call as u8);
     }
     out
 }
@@ -120,7 +121,7 @@ fn decode(data: &[u8]) -> Option<CachedArtifact> {
     let ps_len = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
     let flags_before = u32::from_le_bytes(data[20..24].try_into().ok()?);
     let flags_eliminated = u32::from_le_bytes(data[24..28].try_into().ok()?);
-    let need = 28 + code_len + st_len * 12 + ps_len * 12;
+    let need = 28 + code_len + st_len * 12 + ps_len * 13;
     if data.len() != need {
         return None;
     }
@@ -137,11 +138,13 @@ fn decode(data: &[u8]) -> Option<CachedArtifact> {
     for _ in 0..ps_len {
         let host_offset = u32::from_le_bytes(data[off..off + 4].try_into().ok()?);
         let target_va = u64::from_le_bytes(data[off + 4..off + 12].try_into().ok()?);
+        let is_call = data[off + 12] != 0;
         patch_sites.push(DirectPatchSite {
             host_offset,
             target_va,
+            is_call,
         });
-        off += 12;
+        off += 13;
     }
     Some(CachedArtifact {
         code,

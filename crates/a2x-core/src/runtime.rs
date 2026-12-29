@@ -124,7 +124,7 @@ pub struct ExecutionEngine {
     pub config: EngineConfig,
     arena: Option<JitArena>,
     regions: HashMap<u64, CompiledRegion>,
-    pending_patches: HashMap<u64, Vec<*const u8>>,
+    pending_patches: HashMap<u64, Vec<(*const u8, bool)>>,
     ibc: Box<[IbcEntry; IBC_SIZE]>,
     pub direct_patches_applied: usize,
 }
@@ -262,16 +262,99 @@ impl ExecutionEngine {
         })
     }
 
-    fn patch_branch_if_in_range(arena: &JitArena, site_ptr: *const u8, target_body: *const u8) -> bool {
+    fn patch_branch_if_in_range(
+        arena: &JitArena,
+        site_ptr: *const u8,
+        target_body: *const u8,
+        is_call: bool,
+    ) -> bool {
         let rel_bytes = (target_body as isize) - (site_ptr as isize);
         const MAX_DISP: isize = 128 * 1024 * 1024;
         if (rel_bytes & 3) != 0 || rel_bytes < -MAX_DISP || rel_bytes >= MAX_DISP {
             return false;
         }
         let rel_words = rel_bytes >> 2;
-        let word = 0x1400_0000u32 | ((rel_words as u32) & 0x03FF_FFFF);
+        let op = if is_call { 0x9400_0000u32 } else { 0x1400_0000u32 };
+        let word = op | ((rel_words as u32) & 0x03FF_FFFF);
         arena.patch_u32(site_ptr, word);
         true
+    }
+
+    fn compile_into_arena(
+        &mut self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+        arch: GuestArch,
+    ) -> Result<Vec<u64>, String> {
+        let cb = self.compile_to_bytes(code, base_va, entry_va, arch)?;
+        if self.arena.is_none() {
+            self.arena = Some(JitArena::new(JitArena::DEFAULT_CAPACITY)?);
+        }
+        let arena = self.arena.as_mut().unwrap();
+        let host_ptr = arena.alloc_code(&cb.code)?;
+        let new_body = unsafe { host_ptr.add(BODY_ENTRY_OFFSET) };
+        let end_va = base_va + code.len() as u64;
+        let mut unresolved_calls = Vec::new();
+
+        if self.config.enable_ibc {
+            let slot = ((entry_va >> 2) as usize) & IBC_MASK;
+            self.ibc[slot] = IbcEntry {
+                guest_rip: entry_va,
+                host_ptr: new_body,
+            };
+
+            // Back-patch any earlier sites waiting for `entry_va`.
+            if let Some(sites) = self.pending_patches.remove(&entry_va) {
+                for (site_ptr, is_call) in sites {
+                    if Self::patch_branch_if_in_range(arena, site_ptr, new_body, is_call) {
+                        self.direct_patches_applied += 1;
+                    }
+                }
+            }
+
+            // Forward-patch this region's outgoing direct branches/calls (or queue them).
+            for ps in &cb.patch_sites {
+                let site_ptr = unsafe { host_ptr.add(ps.host_offset as usize) };
+                if ps.target_va == entry_va {
+                    if Self::patch_branch_if_in_range(arena, site_ptr, new_body, ps.is_call) {
+                        self.direct_patches_applied += 1;
+                    }
+                } else if let Some(target_reg) = self.regions.get(&ps.target_va) {
+                    if Self::patch_branch_if_in_range(
+                        arena,
+                        site_ptr,
+                        target_reg.body_ptr(),
+                        ps.is_call,
+                    ) {
+                        self.direct_patches_applied += 1;
+                    }
+                } else {
+                    self.pending_patches
+                        .entry(ps.target_va)
+                        .or_default()
+                        .push((site_ptr, ps.is_call));
+                    if ps.is_call && ps.target_va >= base_va && ps.target_va < end_va {
+                        unresolved_calls.push(ps.target_va);
+                    }
+                }
+            }
+        }
+
+        let reg = CompiledRegion {
+            backing: CodeBacking::Arena(host_ptr),
+            code_len: cb.code.len(),
+            side_table: cb.side_table,
+            patch_sites: cb.patch_sites,
+            opt_stats: cb.opt_stats,
+            cache_hit: cb.cache_hit,
+            tso_plain_loads: cb.tso_plain_loads,
+            ordered_loads: cb.ordered_loads,
+            addr_modes_fused: cb.addr_modes_fused,
+            imm_shifts_emitted: cb.imm_shifts_emitted,
+        };
+        self.regions.insert(entry_va, reg);
+        Ok(unresolved_calls)
     }
 
     fn ensure_region_and_ibc(
@@ -282,63 +365,29 @@ impl ExecutionEngine {
         arch: GuestArch,
     ) -> Result<&CompiledRegion, String> {
         if !self.regions.contains_key(&entry_va) {
-            let cb = self.compile_to_bytes(code, base_va, entry_va, arch)?;
-            if self.arena.is_none() {
-                self.arena = Some(JitArena::new(JitArena::DEFAULT_CAPACITY)?);
-            }
-            let arena = self.arena.as_mut().unwrap();
-            let host_ptr = arena.alloc_code(&cb.code)?;
-            let new_body = unsafe { host_ptr.add(BODY_ENTRY_OFFSET) };
-
+            let mut work = self.compile_into_arena(code, base_va, entry_va, arch)?;
             if self.config.enable_ibc {
-                let slot = ((entry_va >> 2) as usize) & IBC_MASK;
-                self.ibc[slot] = IbcEntry {
-                    guest_rip: entry_va,
-                    host_ptr: new_body,
-                };
-
-                // Back-patch any earlier sites waiting for `entry_va`.
-                if let Some(sites) = self.pending_patches.remove(&entry_va) {
-                    for site_ptr in sites {
-                        if Self::patch_branch_if_in_range(arena, site_ptr, new_body) {
-                            self.direct_patches_applied += 1;
-                        }
+                // Bounded eager call-graph linking so direct `CALL`s are patched to `BL callee_body`
+                // before iteration 1 executes (avoids cold return splitting into a duplicate region!).
+                let mut eager_count = 0usize;
+                const MAX_EAGER: usize = 16;
+                while let Some(callee_va) = work.pop() {
+                    if eager_count >= MAX_EAGER {
+                        break;
                     }
-                }
-
-                // Forward-patch this region's outgoing direct branches (or queue them).
-                for ps in &cb.patch_sites {
-                    let site_ptr = unsafe { host_ptr.add(ps.host_offset as usize) };
-                    if ps.target_va == entry_va {
-                        if Self::patch_branch_if_in_range(arena, site_ptr, new_body) {
-                            self.direct_patches_applied += 1;
+                    if self.regions.contains_key(&callee_va) {
+                        continue;
+                    }
+                    eager_count += 1;
+                    if let Ok(more) = self.compile_into_arena(code, base_va, callee_va, arch) {
+                        for next in more {
+                            if !self.regions.contains_key(&next) {
+                                work.push(next);
+                            }
                         }
-                    } else if let Some(target_reg) = self.regions.get(&ps.target_va) {
-                        if Self::patch_branch_if_in_range(arena, site_ptr, target_reg.body_ptr()) {
-                            self.direct_patches_applied += 1;
-                        }
-                    } else {
-                        self.pending_patches
-                            .entry(ps.target_va)
-                            .or_default()
-                            .push(site_ptr);
                     }
                 }
             }
-
-            let reg = CompiledRegion {
-                backing: CodeBacking::Arena(host_ptr),
-                code_len: cb.code.len(),
-                side_table: cb.side_table,
-                patch_sites: cb.patch_sites,
-                opt_stats: cb.opt_stats,
-                cache_hit: cb.cache_hit,
-                tso_plain_loads: cb.tso_plain_loads,
-                ordered_loads: cb.ordered_loads,
-                addr_modes_fused: cb.addr_modes_fused,
-                imm_shifts_emitted: cb.imm_shifts_emitted,
-            };
-            self.regions.insert(entry_va, reg);
         }
         Ok(self.regions.get(&entry_va).unwrap())
     }

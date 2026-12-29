@@ -8,6 +8,8 @@ use crate::ir::{IrRegion, SideTableEntry};
 pub struct DirectPatchSite {
     pub host_offset: u32,
     pub target_va: u64,
+    /// `false` = patch with `B #imm26`; `true` = patch with `BL #imm26`.
+    pub is_call: bool,
 }
 
 #[derive(Debug, Clone)]

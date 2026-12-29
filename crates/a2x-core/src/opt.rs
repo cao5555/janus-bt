@@ -431,6 +431,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 }
                 Terminator::CondBranch { .. }
                 | Terminator::DirectBranchExt { .. }
+                | Terminator::DirectCallExt { .. }
                 | Terminator::IndirectBranch { .. }
                 | Terminator::IndirectMemBranch { .. }
                 | Terminator::Return
@@ -474,6 +475,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             }
             Terminator::CondBranch { .. }
             | Terminator::DirectBranchExt { .. }
+            | Terminator::DirectCallExt { .. }
             | Terminator::IndirectBranch { .. }
             | Terminator::IndirectMemBranch { .. }
             | Terminator::Return
