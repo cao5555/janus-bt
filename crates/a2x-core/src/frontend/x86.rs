@@ -7,8 +7,8 @@
 
 use crate::frontend::GuestFrontend;
 use crate::ir::{
-    AluBinOp, BasicBlock, CondCode, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand,
-    Terminator, Width,
+    AluBinOp, BasicBlock, CondCode, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, MemOrder,
+    Operand, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
 };
 use crate::state::{EXIT_HALT, EXIT_INT, EXIT_SYSCALL, EXIT_UNIMPL, REG_RAX, REG_RBP, REG_RSP};
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
@@ -436,6 +436,137 @@ impl GuestFrontend for X86Frontend {
                         };
                         break;
                     }
+                    // --- SSE / SSE2 scalar FP & 128-bit SIMD ---
+                    Mnemonic::Movsd => lift_xmm_mov(inst, SimdElem::F64, &mut insts)?,
+                    Mnemonic::Movss => lift_xmm_mov(inst, SimdElem::F32, &mut insts)?,
+                    Mnemonic::Movaps
+                    | Mnemonic::Movups
+                    | Mnemonic::Movdqa
+                    | Mnemonic::Movdqu => lift_xmm_mov(inst, SimdElem::Bits128, &mut insts)?,
+                    Mnemonic::Movq => {
+                        if inst.op_kind(0) == OpKind::Register && inst.op_kind(1) == OpKind::Register {
+                            let r0 = inst.op_register(0);
+                            let r1 = inst.op_register(1);
+                            if is_xmm_reg(r0) && is_xmm_reg(r1) {
+                                insts.push(IrInst::XmmMov {
+                                    dst: xmm_index(r0)?,
+                                    src: XmmSrc::Reg(xmm_index(r1)?),
+                                    elem: SimdElem::I64,
+                                });
+                            } else if is_xmm_reg(r0) {
+                                insts.push(IrInst::GprToXmm {
+                                    dst_xmm: xmm_index(r0)?,
+                                    src_gpr: reg_index(r1)?,
+                                    width: Width::B64,
+                                });
+                            } else {
+                                insts.push(IrInst::XmmToGpr {
+                                    dst_gpr: reg_index(r0)?,
+                                    src_xmm: xmm_index(r1)?,
+                                    width: Width::B64,
+                                });
+                            }
+                        } else {
+                            lift_xmm_mov(inst, SimdElem::I64, &mut insts)?;
+                        }
+                    }
+                    Mnemonic::Movd => {
+                        let r0 = inst.op_register(0);
+                        let r1 = inst.op_register(1);
+                        if is_xmm_reg(r0) {
+                            insts.push(IrInst::GprToXmm {
+                                dst_xmm: xmm_index(r0)?,
+                                src_gpr: reg_index(r1)?,
+                                width: Width::B32,
+                            });
+                        } else {
+                            insts.push(IrInst::XmmToGpr {
+                                dst_gpr: reg_index(r0)?,
+                                src_xmm: xmm_index(r1)?,
+                                width: Width::B32,
+                            });
+                        }
+                    }
+                    Mnemonic::Addsd => lift_xmm_fp(inst, FpBinOp::Add, SimdElem::F64, false, &mut insts)?,
+                    Mnemonic::Subsd => lift_xmm_fp(inst, FpBinOp::Sub, SimdElem::F64, false, &mut insts)?,
+                    Mnemonic::Mulsd => lift_xmm_fp(inst, FpBinOp::Mul, SimdElem::F64, false, &mut insts)?,
+                    Mnemonic::Divsd => lift_xmm_fp(inst, FpBinOp::Div, SimdElem::F64, false, &mut insts)?,
+                    Mnemonic::Addss => lift_xmm_fp(inst, FpBinOp::Add, SimdElem::F32, false, &mut insts)?,
+                    Mnemonic::Subss => lift_xmm_fp(inst, FpBinOp::Sub, SimdElem::F32, false, &mut insts)?,
+                    Mnemonic::Mulss => lift_xmm_fp(inst, FpBinOp::Mul, SimdElem::F32, false, &mut insts)?,
+                    Mnemonic::Divss => lift_xmm_fp(inst, FpBinOp::Div, SimdElem::F32, false, &mut insts)?,
+                    Mnemonic::Addps => lift_xmm_fp(inst, FpBinOp::Add, SimdElem::F32, true, &mut insts)?,
+                    Mnemonic::Subps => lift_xmm_fp(inst, FpBinOp::Sub, SimdElem::F32, true, &mut insts)?,
+                    Mnemonic::Mulps => lift_xmm_fp(inst, FpBinOp::Mul, SimdElem::F32, true, &mut insts)?,
+                    Mnemonic::Divps => lift_xmm_fp(inst, FpBinOp::Div, SimdElem::F32, true, &mut insts)?,
+                    Mnemonic::Addpd => lift_xmm_fp(inst, FpBinOp::Add, SimdElem::F64, true, &mut insts)?,
+                    Mnemonic::Subpd => lift_xmm_fp(inst, FpBinOp::Sub, SimdElem::F64, true, &mut insts)?,
+                    Mnemonic::Mulpd => lift_xmm_fp(inst, FpBinOp::Mul, SimdElem::F64, true, &mut insts)?,
+                    Mnemonic::Divpd => lift_xmm_fp(inst, FpBinOp::Div, SimdElem::F64, true, &mut insts)?,
+                    Mnemonic::Sqrtsd => {
+                        let dst = xmm_index(inst.op_register(0))?;
+                        let src = extract_xmm_src(inst, 1)?;
+                        insts.push(IrInst::XmmSqrt { dst, src, elem: SimdElem::F64 });
+                    }
+                    Mnemonic::Sqrtss => {
+                        let dst = xmm_index(inst.op_register(0))?;
+                        let src = extract_xmm_src(inst, 1)?;
+                        insts.push(IrInst::XmmSqrt { dst, src, elem: SimdElem::F32 });
+                    }
+                    Mnemonic::Ucomisd | Mnemonic::Comisd => {
+                        let lhs = xmm_index(inst.op_register(0))?;
+                        let rhs = extract_xmm_src(inst, 1)?;
+                        insts.push(IrInst::XmmCmp { lhs, rhs, elem: SimdElem::F64 });
+                    }
+                    Mnemonic::Ucomiss | Mnemonic::Comiss => {
+                        let lhs = xmm_index(inst.op_register(0))?;
+                        let rhs = extract_xmm_src(inst, 1)?;
+                        insts.push(IrInst::XmmCmp { lhs, rhs, elem: SimdElem::F32 });
+                    }
+                    Mnemonic::Paddd => lift_xmm_int(inst, SimdElem::I32, false, &mut insts)?,
+                    Mnemonic::Psubd => lift_xmm_int(inst, SimdElem::I32, true, &mut insts)?,
+                    Mnemonic::Paddq => lift_xmm_int(inst, SimdElem::I64, false, &mut insts)?,
+                    Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd => {
+                        lift_xmm_bit(inst, SimdBitOp::Xor, &mut insts)?
+                    }
+                    Mnemonic::Pand => lift_xmm_bit(inst, SimdBitOp::And, &mut insts)?,
+                    Mnemonic::Por => lift_xmm_bit(inst, SimdBitOp::Or, &mut insts)?,
+                    Mnemonic::Cvtsi2sd => insts.push(IrInst::CvtIntToFp {
+                        dst_xmm: xmm_index(inst.op_register(0))?,
+                        src_gpr: reg_index(inst.op_register(1))?,
+                        int_width: reg_width(inst.op_register(1)),
+                        fp_elem: SimdElem::F64,
+                    }),
+                    Mnemonic::Cvtsi2ss => insts.push(IrInst::CvtIntToFp {
+                        dst_xmm: xmm_index(inst.op_register(0))?,
+                        src_gpr: reg_index(inst.op_register(1))?,
+                        int_width: reg_width(inst.op_register(1)),
+                        fp_elem: SimdElem::F32,
+                    }),
+                    Mnemonic::Cvttsd2si => insts.push(IrInst::CvtFpToInt {
+                        dst_gpr: reg_index(inst.op_register(0))?,
+                        src_xmm: xmm_index(inst.op_register(1))?,
+                        int_width: reg_width(inst.op_register(0)),
+                        fp_elem: SimdElem::F64,
+                    }),
+                    Mnemonic::Cvttss2si => insts.push(IrInst::CvtFpToInt {
+                        dst_gpr: reg_index(inst.op_register(0))?,
+                        src_xmm: xmm_index(inst.op_register(1))?,
+                        int_width: reg_width(inst.op_register(0)),
+                        fp_elem: SimdElem::F32,
+                    }),
+                    Mnemonic::Cvtsd2ss => insts.push(IrInst::CvtFpToFp {
+                        dst_xmm: xmm_index(inst.op_register(0))?,
+                        src_xmm: xmm_index(inst.op_register(1))?,
+                        from: SimdElem::F64,
+                        to: SimdElem::F32,
+                    }),
+                    Mnemonic::Cvtss2sd => insts.push(IrInst::CvtFpToFp {
+                        dst_xmm: xmm_index(inst.op_register(0))?,
+                        src_xmm: xmm_index(inst.op_register(1))?,
+                        from: SimdElem::F32,
+                        to: SimdElem::F64,
+                    }),
                     _ => {
                         return Err(format!("unsupported x86 mnemonic {m:?} at 0x{va:x}"));
                     }
@@ -721,4 +852,100 @@ fn reg_width(r: Register) -> Width {
         | R14D | R15D => Width::B32,
         _ => Width::B64,
     }
+}
+
+fn is_xmm_reg(r: Register) -> bool {
+    xmm_index(r).is_ok()
+}
+
+fn xmm_index(r: Register) -> Result<u8, String> {
+    use Register::*;
+    let idx = match r {
+        XMM0 => 0,
+        XMM1 => 1,
+        XMM2 => 2,
+        XMM3 => 3,
+        XMM4 => 4,
+        XMM5 => 5,
+        XMM6 => 6,
+        XMM7 => 7,
+        XMM8 => 8,
+        XMM9 => 9,
+        XMM10 => 10,
+        XMM11 => 11,
+        XMM12 => 12,
+        XMM13 => 13,
+        XMM14 => 14,
+        XMM15 => 15,
+        _ => return Err(format!("unsupported XMM register {r:?}")),
+    };
+    Ok(idx)
+}
+
+fn extract_xmm_src(inst: &Instruction, idx: u32) -> Result<XmmSrc, String> {
+    if inst.op_kind(idx) == OpKind::Memory {
+        Ok(XmmSrc::Mem(extract_mem_addr(inst)?))
+    } else {
+        Ok(XmmSrc::Reg(xmm_index(inst.op_register(idx))?))
+    }
+}
+
+fn lift_xmm_mov(inst: &Instruction, elem: SimdElem, insts: &mut Vec<IrInst>) -> Result<(), String> {
+    if inst.op_kind(0) == OpKind::Memory {
+        let addr = extract_mem_addr(inst)?;
+        let src = xmm_index(inst.op_register(1))?;
+        insts.push(IrInst::XmmStore { addr, src, elem });
+    } else {
+        let dst = xmm_index(inst.op_register(0))?;
+        let src = extract_xmm_src(inst, 1)?;
+        insts.push(IrInst::XmmMov { dst, src, elem });
+    }
+    Ok(())
+}
+
+fn lift_xmm_fp(
+    inst: &Instruction,
+    op: FpBinOp,
+    elem: SimdElem,
+    packed: bool,
+    insts: &mut Vec<IrInst>,
+) -> Result<(), String> {
+    let dst = xmm_index(inst.op_register(0))?;
+    let src = extract_xmm_src(inst, 1)?;
+    insts.push(IrInst::XmmFpBin {
+        op,
+        dst,
+        src,
+        elem,
+        packed,
+    });
+    Ok(())
+}
+
+fn lift_xmm_int(
+    inst: &Instruction,
+    elem: SimdElem,
+    is_sub: bool,
+    insts: &mut Vec<IrInst>,
+) -> Result<(), String> {
+    let dst = xmm_index(inst.op_register(0))?;
+    let src = extract_xmm_src(inst, 1)?;
+    insts.push(IrInst::XmmIntBin {
+        dst,
+        src,
+        elem,
+        is_sub,
+    });
+    Ok(())
+}
+
+fn lift_xmm_bit(
+    inst: &Instruction,
+    op: SimdBitOp,
+    insts: &mut Vec<IrInst>,
+) -> Result<(), String> {
+    let dst = xmm_index(inst.op_register(0))?;
+    let src = extract_xmm_src(inst, 1)?;
+    insts.push(IrInst::XmmBit { op, dst, src });
+    Ok(())
 }

@@ -17,12 +17,12 @@
 use crate::backend::{CompiledCode, HostBackend};
 use crate::caps::TargetCaps;
 use crate::ir::{
-    AluBinOp, CondCode, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand, SideTableEntry,
-    Terminator, Width,
+    AluBinOp, CondCode, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand,
+    SideTableEntry, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
 };
 use crate::state::{
     EXIT_BRANCH, EXIT_INT, EXIT_RETURN, EXIT_SYSCALL, OFF_EXIT_IMM, OFF_EXIT_REASON,
-    OFF_IBC_HITS, OFF_IBC_PTR, OFF_RIP, REG_RAX, REG_RDX, REG_RSP,
+    OFF_IBC_HITS, OFF_IBC_PTR, OFF_RIP, OFF_XMM, REG_RAX, REG_RDX, REG_RSP,
 };
 
 const SCR0: u32 = 16;
@@ -30,12 +30,13 @@ const SCR1: u32 = 17;
 const STATE_PTR: u32 = 19;
 const SCR2: u32 = 20;
 const SCR3: u32 = 21;
+const VSCR0: u32 = 16;
 const XZR: u32 = 31;
 const SP: u32 = 31;
 
-/// Exact byte offset right after prologue where `X0..X15` and `X19` are already loaded.
+/// Exact byte offset right after prologue where `X0..X15`, `Q0..Q15`, and `X19` are loaded.
 /// IBC entries jump straight to `host_base + BODY_ENTRY_OFFSET`.
-pub const BODY_ENTRY_OFFSET: usize = 12 * 4;
+pub const BODY_ENTRY_OFFSET: usize = 24 * 4;
 
 enum FixupKind {
     B,
@@ -65,14 +66,20 @@ impl HostBackend for Arm64Backend {
             ordered_loads: 0,
         };
 
-        // --- Prologue (12 words = 48 bytes = BODY_ENTRY_OFFSET) ---
-        em.emit(stp_pre(29, 30, SP, -48));
+        // --- Prologue (24 words = 96 bytes = BODY_ENTRY_OFFSET) ---
+        em.emit(stp_pre(29, 30, SP, -176));
         em.emit(stp_off(19, 20, SP, 16));
         em.emit(stp_off(21, 22, SP, 32));
+        for qp in 0..4u32 {
+            em.emit(stp_q_off(8 + qp * 2, 9 + qp * 2, SP, (48 + qp * 32) as i32));
+        }
         em.emit(mov_reg(true, STATE_PTR, 0));
         for pair in 0..8 {
             let r = (pair * 2) as u32;
             em.emit(ldp_off(r, r + 1, STATE_PTR, (pair * 16) as i32));
+        }
+        for qp in 0..8u32 {
+            em.emit(ldp_q_off(qp * 2, qp * 2 + 1, STATE_PTR, (OFF_XMM + qp * 32) as i32));
         }
         debug_assert_eq!(em.words.len() * 4, BODY_ENTRY_OFFSET);
 
@@ -326,6 +333,140 @@ impl HostBackend for Arm64Backend {
                         em.emit_mov_imm32(SCR1, EXIT_INT);
                         em.emit_mov_imm32(SCR2, vec as u32);
                     }
+                    IrInst::XmmMov { dst, src, elem } => {
+                        let d = dst as u32;
+                        match src {
+                            XmmSrc::Reg(s) => {
+                                let s = s as u32;
+                                match elem {
+                                    SimdElem::F64 | SimdElem::I64 => em.emit(ins_d0(d, s)),
+                                    SimdElem::F32 | SimdElem::I32 => em.emit(ins_s0(d, s)),
+                                    SimdElem::Bits128 => em.emit(neon_orr_16b(d, s, s)),
+                                }
+                            }
+                            XmmSrc::Mem(addr) => {
+                                em.emit_addr(SCR0, addr);
+                                em.emit(ldr_fp(elem, d, SCR0));
+                            }
+                        }
+                    }
+                    IrInst::XmmStore { addr, src, elem } => {
+                        em.emit_addr(SCR0, addr);
+                        em.emit(str_fp(elem, src as u32, SCR0));
+                    }
+                    IrInst::XmmFpBin {
+                        op,
+                        dst,
+                        src,
+                        elem,
+                        packed,
+                    } => {
+                        let d = dst as u32;
+                        let rhs = em.load_xmm_src(VSCR0, src, elem);
+                        let is_f64 = matches!(elem, SimdElem::F64);
+                        if packed {
+                            let ins = match op {
+                                FpBinOp::Add => neon_fadd(is_f64, d, d, rhs),
+                                FpBinOp::Sub => neon_fsub(is_f64, d, d, rhs),
+                                FpBinOp::Mul => neon_fmul(is_f64, d, d, rhs),
+                                FpBinOp::Div => neon_fdiv(is_f64, d, d, rhs),
+                            };
+                            em.emit(ins);
+                        } else {
+                            let ins = match op {
+                                FpBinOp::Add => fp_add(is_f64, d, d, rhs),
+                                FpBinOp::Sub => fp_sub(is_f64, d, d, rhs),
+                                FpBinOp::Mul => fp_mul(is_f64, d, d, rhs),
+                                FpBinOp::Div => fp_div(is_f64, d, d, rhs),
+                            };
+                            em.emit(ins);
+                        }
+                    }
+                    IrInst::XmmSqrt { dst, src, elem } => {
+                        let d = dst as u32;
+                        let rhs = em.load_xmm_src(VSCR0, src, elem);
+                        em.emit(fp_sqrt(matches!(elem, SimdElem::F64), d, rhs));
+                    }
+                    IrInst::XmmCmp { lhs, rhs, elem } => {
+                        let r = em.load_xmm_src(VSCR0, rhs, elem);
+                        em.emit(fp_cmp(matches!(elem, SimdElem::F64), lhs as u32, r));
+                    }
+                    IrInst::XmmIntBin {
+                        dst,
+                        src,
+                        elem,
+                        is_sub,
+                    } => {
+                        let d = dst as u32;
+                        let r = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
+                        let sz = if matches!(elem, SimdElem::I64) { 3u32 } else { 2u32 };
+                        em.emit(if is_sub {
+                            neon_sub_int(sz, d, d, r)
+                        } else {
+                            neon_add_int(sz, d, d, r)
+                        });
+                    }
+                    IrInst::XmmBit { op, dst, src } => {
+                        let d = dst as u32;
+                        let r = em.load_xmm_src(VSCR0, src, SimdElem::Bits128);
+                        em.emit(match op {
+                            SimdBitOp::And => neon_and_16b(d, d, r),
+                            SimdBitOp::Or => neon_orr_16b(d, d, r),
+                            SimdBitOp::Xor => neon_eor_16b(d, d, r),
+                        });
+                    }
+                    IrInst::CvtIntToFp {
+                        dst_xmm,
+                        src_gpr,
+                        int_width,
+                        fp_elem,
+                    } => {
+                        em.emit(scvtf(
+                            int_width.is_64(),
+                            matches!(fp_elem, SimdElem::F64),
+                            dst_xmm as u32,
+                            src_gpr as u32,
+                        ));
+                    }
+                    IrInst::CvtFpToInt {
+                        dst_gpr,
+                        src_xmm,
+                        int_width,
+                        fp_elem,
+                    } => {
+                        em.emit(fcvtzs(
+                            int_width.is_64(),
+                            matches!(fp_elem, SimdElem::F64),
+                            dst_gpr as u32,
+                            src_xmm as u32,
+                        ));
+                    }
+                    IrInst::CvtFpToFp {
+                        dst_xmm,
+                        src_xmm,
+                        from,
+                        to,
+                    } => {
+                        if from == SimdElem::F64 && to == SimdElem::F32 {
+                            em.emit(fcvt_d_to_s(dst_xmm as u32, src_xmm as u32));
+                        } else if from == SimdElem::F32 && to == SimdElem::F64 {
+                            em.emit(fcvt_s_to_d(dst_xmm as u32, src_xmm as u32));
+                        }
+                    }
+                    IrInst::GprToXmm {
+                        dst_xmm,
+                        src_gpr,
+                        width,
+                    } => {
+                        em.emit(fmov_gpr_to_fp(width.is_64(), dst_xmm as u32, src_gpr as u32));
+                    }
+                    IrInst::XmmToGpr {
+                        dst_gpr,
+                        src_xmm,
+                        width,
+                    } => {
+                        em.emit(fmov_fp_to_gpr(width.is_64(), dst_gpr as u32, src_xmm as u32));
+                    }
                 }
             }
 
@@ -450,12 +591,18 @@ impl HostBackend for Arm64Backend {
             let r = (pair * 2) as u32;
             em.emit(stp_off(r, r + 1, STATE_PTR, (pair * 16) as i32));
         }
+        for qp in 0..8u32 {
+            em.emit(stp_q_off(qp * 2, qp * 2 + 1, STATE_PTR, (OFF_XMM + qp * 32) as i32));
+        }
         em.emit(str_uimm(Width::B64, SCR0, STATE_PTR, OFF_RIP));
         em.emit(str_uimm(Width::B32, SCR1, STATE_PTR, OFF_EXIT_REASON));
         em.emit(str_uimm(Width::B32, SCR2, STATE_PTR, OFF_EXIT_IMM));
+        for qp in 0..4u32 {
+            em.emit(ldp_q_off(8 + qp * 2, 9 + qp * 2, SP, (48 + qp * 32) as i32));
+        }
         em.emit(ldp_off(21, 22, SP, 32));
         em.emit(ldp_off(19, 20, SP, 16));
-        em.emit(ldp_post(29, 30, SP, 48));
+        em.emit(ldp_post(29, 30, SP, 176));
         em.emit(0xD65F_03C0); // RET
 
         // --- Fixup Pass ---
@@ -635,6 +782,17 @@ impl Emitter {
         self.emit(ins);
         if set_flags && matches!(op, AluBinOp::Or | AluBinOp::Xor) {
             self.emit(ands_reg(is64, XZR, d, d));
+        }
+    }
+
+    fn load_xmm_src(&mut self, scratch: u32, src: XmmSrc, elem: SimdElem) -> u32 {
+        match src {
+            XmmSrc::Reg(r) => r as u32,
+            XmmSrc::Mem(addr) => {
+                self.emit_addr(SCR0, addr);
+                self.emit(ldr_fp(elem, scratch, SCR0));
+                scratch
+            }
         }
     }
 }
@@ -817,4 +975,132 @@ fn stp_off(rt1: u32, rt2: u32, rn: u32, imm: i32) -> u32 {
 
 fn ldp_off(rt1: u32, rt2: u32, rn: u32, imm: i32) -> u32 {
     0xA940_0000 | ((((imm / 8) as u32) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt1
+}
+
+// --- ARM64 FP / 128-bit NEON encoding helpers ---
+
+fn stp_q_off(vt1: u32, vt2: u32, rn: u32, imm: i32) -> u32 {
+    0xAD00_0000 | ((((imm / 16) as u32) & 0x7F) << 15) | (vt2 << 10) | (rn << 5) | vt1
+}
+
+fn ldp_q_off(vt1: u32, vt2: u32, rn: u32, imm: i32) -> u32 {
+    0xAD40_0000 | ((((imm / 16) as u32) & 0x7F) << 15) | (vt2 << 10) | (rn << 5) | vt1
+}
+
+fn ldr_fp(elem: SimdElem, vt: u32, rn: u32) -> u32 {
+    let base = match elem {
+        SimdElem::F32 | SimdElem::I32 => 0xBD40_0000,
+        SimdElem::F64 | SimdElem::I64 => 0xFD40_0000,
+        SimdElem::Bits128 => 0x3DC0_0000,
+    };
+    base | (rn << 5) | vt
+}
+
+fn str_fp(elem: SimdElem, vt: u32, rn: u32) -> u32 {
+    let base = match elem {
+        SimdElem::F32 | SimdElem::I32 => 0xBD00_0000,
+        SimdElem::F64 | SimdElem::I64 => 0xFD00_0000,
+        SimdElem::Bits128 => 0x3D80_0000,
+    };
+    base | (rn << 5) | vt
+}
+
+fn ins_d0(vd: u32, vn: u32) -> u32 {
+    0x6E08_0400 | (vn << 5) | vd
+}
+
+fn ins_s0(vd: u32, vn: u32) -> u32 {
+    0x6E04_0400 | (vn << 5) | vd
+}
+
+fn fp_add(is_f64: bool, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x1E20_2800 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn fp_sub(is_f64: bool, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x1E20_3800 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn fp_mul(is_f64: bool, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x1E20_0800 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn fp_div(is_f64: bool, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x1E20_1800 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn fp_sqrt(is_f64: bool, vd: u32, vn: u32) -> u32 {
+    0x1E21_C000 | ((is_f64 as u32) << 22) | (vn << 5) | vd
+}
+
+fn fp_cmp(is_f64: bool, vn: u32, vm: u32) -> u32 {
+    0x1E20_2000 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5)
+}
+
+fn neon_fadd(is_f64: bool, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x4E20_D400 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn neon_fsub(is_f64: bool, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x4EA0_D400 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn neon_fmul(is_f64: bool, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x6E20_DC00 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn neon_fdiv(is_f64: bool, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x6E20_FC00 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn neon_add_int(sz: u32, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x4E20_8400 | (sz << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn neon_sub_int(sz: u32, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x6E20_8400 | (sz << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn neon_and_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    0x4E20_1C00 | (vm << 16) | (vn << 5) | vd
+}
+
+fn neon_orr_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    0x4EA0_1C00 | (vm << 16) | (vn << 5) | vd
+}
+
+fn neon_eor_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    0x6E20_1C00 | (vm << 16) | (vn << 5) | vd
+}
+
+fn scvtf(is64_int: bool, is_f64: bool, vd: u32, rn: u32) -> u32 {
+    sf(is64_int) | 0x1E22_0000 | ((is_f64 as u32) << 22) | (rn << 5) | vd
+}
+
+fn fcvtzs(is64_int: bool, is_f64: bool, rd: u32, vn: u32) -> u32 {
+    sf(is64_int) | 0x1E38_0000 | ((is_f64 as u32) << 22) | (vn << 5) | rd
+}
+
+fn fcvt_d_to_s(vd: u32, vn: u32) -> u32 {
+    0x1E62_4000 | (vn << 5) | vd
+}
+
+fn fcvt_s_to_d(vd: u32, vn: u32) -> u32 {
+    0x1E22_C000 | (vn << 5) | vd
+}
+
+fn fmov_gpr_to_fp(is64: bool, vd: u32, rn: u32) -> u32 {
+    if is64 {
+        0x9E67_0000 | (rn << 5) | vd
+    } else {
+        0x1E27_0000 | (rn << 5) | vd
+    }
+}
+
+fn fmov_fp_to_gpr(is64: bool, rd: u32, vn: u32) -> u32 {
+    if is64 {
+        0x9E66_0000 | (vn << 5) | rd
+    } else {
+        0x1E26_0000 | (vn << 5) | rd
+    }
 }

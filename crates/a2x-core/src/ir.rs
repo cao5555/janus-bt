@@ -86,6 +86,36 @@ pub struct MemAddr {
     pub disp: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimdElem {
+    F32,
+    F64,
+    I32,
+    I64,
+    Bits128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimdBitOp {
+    And,
+    Or,
+    Xor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum XmmSrc {
+    Reg(u8),
+    Mem(MemAddr),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrInst {
     GuestPc(u64),
@@ -193,6 +223,72 @@ pub enum IrInst {
     Int {
         vec: u8,
         next_rip: u64,
+    },
+    XmmMov {
+        dst: u8,
+        src: XmmSrc,
+        elem: SimdElem,
+    },
+    XmmStore {
+        addr: MemAddr,
+        src: u8,
+        elem: SimdElem,
+    },
+    XmmFpBin {
+        op: FpBinOp,
+        dst: u8,
+        src: XmmSrc,
+        elem: SimdElem,
+        packed: bool,
+    },
+    XmmSqrt {
+        dst: u8,
+        src: XmmSrc,
+        elem: SimdElem,
+    },
+    XmmCmp {
+        lhs: u8,
+        rhs: XmmSrc,
+        elem: SimdElem,
+    },
+    XmmIntBin {
+        dst: u8,
+        src: XmmSrc,
+        elem: SimdElem,
+        is_sub: bool,
+    },
+    XmmBit {
+        op: SimdBitOp,
+        dst: u8,
+        src: XmmSrc,
+    },
+    CvtIntToFp {
+        dst_xmm: u8,
+        src_gpr: u8,
+        int_width: Width,
+        fp_elem: SimdElem,
+    },
+    CvtFpToInt {
+        dst_gpr: u8,
+        src_xmm: u8,
+        int_width: Width,
+        fp_elem: SimdElem,
+    },
+    CvtFpToFp {
+        dst_xmm: u8,
+        src_xmm: u8,
+        from: SimdElem,
+        to: SimdElem,
+    },
+    GprToXmm {
+        dst_xmm: u8,
+        src_gpr: u8,
+        width: Width,
+    },
+    XmmToGpr {
+        dst_gpr: u8,
+        src_xmm: u8,
+        width: Width,
     },
     Nop,
 }

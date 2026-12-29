@@ -51,6 +51,8 @@ impl JitMemory {
             pthread_jit_write_protect_np(1);
             #[cfg(target_os = "macos")]
             sys_icache_invalidate(ptr.cast(), len);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            flush_icache_aarch64_linux(ptr, len);
         }
         Ok(Self { ptr, len })
     }
@@ -72,4 +74,21 @@ impl Drop for JitMemory {
             }
         }
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+unsafe fn flush_icache_aarch64_linux(start: *mut u8, len: usize) {
+    let mut addr = start as usize & !63usize;
+    let end = start as usize + len;
+    while addr < end {
+        core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
+        addr += 64;
+    }
+    core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+    addr = start as usize & !63usize;
+    while addr < end {
+        core::arch::asm!("ic ivau, {}", in(reg) addr, options(nostack, preserves_flags));
+        addr += 64;
+    }
+    core::arch::asm!("dsb ish; isb", options(nostack, preserves_flags));
 }

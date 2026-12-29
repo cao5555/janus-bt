@@ -35,16 +35,17 @@ fn main() {
             cmd_bench(iters);
         }
         "run" => cmd_run(&args[2..]),
-        _ => print_usage(),
+        "-h" | "--help" => print_usage(),
+        _ => cmd_run(&args[1..]),
     }
 }
 
 fn print_usage() {
-    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 2.1)");
+    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 2.2)");
     println!("Usage:");
     println!("  a2x info");
     println!("  a2x bench [--iters N]");
-    println!("  a2x run [--no-dfe] [--no-tso] [--no-ibc] [--aot-cache <dir>] [--dump-ir] <elf>");
+    println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--aot-cache <dir>] [--dump-ir] <elf>");
 }
 
 fn cmd_info() {
@@ -52,8 +53,8 @@ fn cmd_info() {
     println!("Host CPU  : {}", TargetCaps::host_brand());
     println!("Host Arch : {}", env::consts::ARCH);
     println!("TargetCaps: {caps}");
-    println!("Backends  : arm64 (active + inline IBC), x86_64 (Phase 4 placeholder)");
-    println!("Frontends : x86_64 + i386 via iced-x86 (active), arm64 (Phase 4 placeholder)");
+    println!("Backends  : arm64 (active + inline IBC + 1:1 NEON/SSE2), x86_64 (Phase 4 placeholder)");
+    println!("Frontends : x86_64 + i386 (GPR + SSE/SSE2) via iced-x86, arm64 (Phase 4 placeholder)");
 }
 
 fn x86_64_alu_loop() -> Vec<u8> {
@@ -140,6 +141,63 @@ fn native_call_ret_loop(iters: u64) -> u64 {
         rdi -= 1;
     }
     black_box(rax)
+}
+
+/// x86_64 SSE2 scalar f64 loop:
+///   loop:
+///     addsd xmm0, xmm1
+///     mulsd xmm0, xmm2
+///     sub rdi, 1
+///     jne loop
+///   ret
+fn x86_64_sse2_scalar_f64_loop() -> Vec<u8> {
+    vec![
+        0xF2, 0x0F, 0x58, 0xC1, // addsd xmm0, xmm1
+        0xF2, 0x0F, 0x59, 0xC2, // mulsd xmm0, xmm2
+        0x48, 0x83, 0xEF, 0x01, // sub rdi, 1
+        0x75, 0xF2,             // jne -14 (-> +0)
+        0xC3,                   // ret
+    ]
+}
+
+/// x86_64 SSE 128-bit packed 4xf32 SIMD loop:
+///   loop:
+///     addps xmm0, xmm1
+///     mulps xmm0, xmm2
+///     sub rdi, 1
+///     jne loop
+///   ret
+fn x86_64_sse_simd_4xf32_loop() -> Vec<u8> {
+    vec![
+        0x0F, 0x58, 0xC1,       // addps xmm0, xmm1
+        0x0F, 0x59, 0xC2,       // mulps xmm0, xmm2
+        0x48, 0x83, 0xEF, 0x01, // sub rdi, 1
+        0x75, 0xF4,             // jne -12 (-> +0)
+        0xC3,                   // ret
+    ]
+}
+
+fn native_scalar_f64_loop(iters: u64) -> f64 {
+    let mut x = 1.0f64;
+    let a = 0.5f64;
+    let b = 0.999999f64;
+    for _ in 0..iters {
+        x = black_box((x + a) * b);
+    }
+    x
+}
+
+fn native_simd_4xf32_loop(iters: u64) -> [f32; 4] {
+    let mut x = [1.0f32, 2.0, 3.0, 4.0];
+    let a = [0.25f32, 0.5, 0.75, 1.0];
+    let b = [0.999f32, 0.998, 0.997, 0.996];
+    for _ in 0..iters {
+        for k in 0..4 {
+            x[k] = (x[k] + a[k]) * b[k];
+        }
+        black_box(&mut x);
+    }
+    x
 }
 
 fn cmd_bench(iters: u64) {
@@ -330,7 +388,77 @@ fn cmd_bench(iters: u64) {
         call_noibc_ms / call_ibc_ms.max(0.001)
     );
 
-    // 4. Native Thunk smoke check
+    // 4. SSE2 scalar f64 & 128-bit 4xf32 SIMD benchmarks
+    let fp_iters: u64 = 20_000_000;
+    let tf_nat = Instant::now();
+    let exp_f64 = native_scalar_f64_loop(fp_iters);
+    let f64_nat_ms = tf_nat.elapsed().as_secs_f64() * 1000.0;
+
+    let f64_code = x86_64_sse2_scalar_f64_loop();
+    let reg_f64 = eng_opt
+        .compile_region(&f64_code, 0x4000, 0x4000, GuestArch::X86_64)
+        .expect("compile sse2 f64");
+    let mut sf = CpuState::new(0x4000, false);
+    sf.regs[REG_RDI as usize] = fp_iters;
+    sf.xmm[0][0] = 1.0f64.to_bits();
+    sf.xmm[1][0] = 0.5f64.to_bits();
+    sf.xmm[2][0] = 0.999999f64.to_bits();
+    let tf_a2x = Instant::now();
+    reg_f64.execute_once(&mut sf);
+    let f64_a2x_ms = tf_a2x.elapsed().as_secs_f64() * 1000.0;
+    let got_f64 = f64::from_bits(sf.xmm[0][0]);
+    assert_eq!(got_f64.to_bits(), exp_f64.to_bits(), "SSE2 f64 bit mismatch!");
+
+    let ts_nat = Instant::now();
+    let exp_simd = native_simd_4xf32_loop(fp_iters);
+    let simd_nat_ms = ts_nat.elapsed().as_secs_f64() * 1000.0;
+
+    let simd_code = x86_64_sse_simd_4xf32_loop();
+    let reg_simd = eng_opt
+        .compile_region(&simd_code, 0x5000, 0x5000, GuestArch::X86_64)
+        .expect("compile sse 4xf32");
+    let pack4 = |v: [f32; 4]| -> [u64; 2] {
+        [
+            (v[0].to_bits() as u64) | ((v[1].to_bits() as u64) << 32),
+            (v[2].to_bits() as u64) | ((v[3].to_bits() as u64) << 32),
+        ]
+    };
+    let unpack4 = |q: [u64; 2]| -> [f32; 4] {
+        [
+            f32::from_bits(q[0] as u32),
+            f32::from_bits((q[0] >> 32) as u32),
+            f32::from_bits(q[1] as u32),
+            f32::from_bits((q[1] >> 32) as u32),
+        ]
+    };
+    let mut ss = CpuState::new(0x5000, false);
+    ss.regs[REG_RDI as usize] = fp_iters;
+    ss.xmm[0] = pack4([1.0, 2.0, 3.0, 4.0]);
+    ss.xmm[1] = pack4([0.25, 0.5, 0.75, 1.0]);
+    ss.xmm[2] = pack4([0.999, 0.998, 0.997, 0.996]);
+    let ts_a2x = Instant::now();
+    reg_simd.execute_once(&mut ss);
+    let simd_a2x_ms = ts_a2x.elapsed().as_secs_f64() * 1000.0;
+    let got_simd = unpack4(ss.xmm[0]);
+    for k in 0..4 {
+        assert_eq!(got_simd[k].to_bits(), exp_simd[k].to_bits(), "SSE lane {k} mismatch!");
+    }
+
+    println!("  [SSE2/FP] ({fp_iters} iters, BIT-EXACT)");
+    println!("    Scalar f64 Native ARM64  : {:8.2} ms", f64_nat_ms);
+    println!(
+        "    Scalar f64 a2x (V0..V15) : {:8.2} ms ({:.2}x native)",
+        f64_a2x_ms,
+        f64_a2x_ms / f64_nat_ms.max(0.001)
+    );
+    println!("    SIMD 4xf32 Native ARM64  : {:8.2} ms", simd_nat_ms);
+    println!(
+        "    SIMD 4xf32 a2x (NEON)    : {:8.2} ms ({:.2}x native)",
+        simd_a2x_ms,
+        simd_a2x_ms / simd_nat_ms.max(0.001)
+    );
+
+    // 5. Native Thunk smoke check
     let mut thunks = ThunkRegistry::new();
     thunks.bind_symbol("memcpy", 0x9000);
     let src = vec![0xABu8; 64];

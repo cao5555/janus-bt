@@ -64,7 +64,8 @@ impl Default for IbcEntry {
 /// - `156..160` : `_pad`
 /// - `160..168` : `ibc_ptr`
 /// - `168..176` : `ibc_hits`
-#[repr(C)]
+/// - `176..432` : `xmm[0..16]` (16-byte aligned for ARM64 `LDP`/`STP Q`)
+#[repr(C, align(16))]
 #[derive(Debug, Clone)]
 pub struct CpuState {
     pub regs: [u64; 16],
@@ -76,6 +77,7 @@ pub struct CpuState {
     pub _pad: u32,
     pub ibc_ptr: *mut IbcEntry,
     pub ibc_hits: u64,
+    pub xmm: [[u64; 2]; 16],
 }
 
 impl Default for CpuState {
@@ -90,6 +92,7 @@ impl Default for CpuState {
             _pad: 0,
             ibc_ptr: ptr::null_mut(),
             ibc_hits: 0,
+            xmm: [[0; 2]; 16],
         }
     }
 }
@@ -111,3 +114,4 @@ pub const OFF_EXIT_REASON: u32 = 144;
 pub const OFF_EXIT_IMM: u32 = 148;
 pub const OFF_IBC_PTR: u32 = 160;
 pub const OFF_IBC_HITS: u32 = 168;
+pub const OFF_XMM: u32 = 176;

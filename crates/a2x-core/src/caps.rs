@@ -51,7 +51,36 @@ impl TargetCaps {
                 page_size,
             }
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+            let features_line = cpuinfo
+                .lines()
+                .find(|l| l.starts_with("Features"))
+                .unwrap_or("");
+            let has_feat = |tok: &str| features_line.split_whitespace().any(|w| w == tok);
+            extern "C" {
+                fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+            }
+            const _SC_PAGESIZE: std::ffi::c_int = 30;
+            let page_size = unsafe { sysconf(_SC_PAGESIZE) };
+            let page_size = if page_size > 0 { page_size as usize } else { 4096 };
+            Self {
+                has_tso: false,
+                has_flagm: has_feat("flagm"),
+                has_flagm2: has_feat("flagm2"),
+                has_afp: has_feat("afp"),
+                has_lse: has_feat("atomics"),
+                has_rcpc: has_feat("lrcpc"),
+                has_avx2: false,
+                has_apx: false,
+                page_size,
+            }
+        }
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "aarch64")
+        )))]
         {
             Self {
                 has_tso: cfg!(target_arch = "x86_64"),

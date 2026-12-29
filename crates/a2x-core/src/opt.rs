@@ -58,7 +58,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             for inst in b.insts.iter().rev() {
                 match inst {
                     IrInst::CMov { .. } | IrInst::SetCc { .. } => out = true,
-                    IrInst::Cmp { .. } | IrInst::Test { .. } => out = false,
+                    IrInst::Cmp { .. } | IrInst::Test { .. } | IrInst::XmmCmp { .. } => out = false,
                     IrInst::Neg { .. } => out = false,
                     IrInst::Alu { op, .. } | IrInst::AluMem { op, .. } if op_clobbers_flags(*op) => {
                         out = false;
@@ -92,7 +92,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 IrInst::CMov { .. } | IrInst::SetCc { .. } => {
                     live = true;
                 }
-                IrInst::Cmp { .. } | IrInst::Test { .. } => {
+                IrInst::Cmp { .. } | IrInst::Test { .. } | IrInst::XmmCmp { .. } => {
                     live = false;
                 }
                 IrInst::Neg { set_flags, .. } => {

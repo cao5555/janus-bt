@@ -244,3 +244,71 @@ fn test_mem_load_executes_on_apple_silicon() {
 fn test_arm64_frontend_placeholder_wired() {
     assert!(Arm64Frontend.lift_region(&[0; 4], 0, 0, GuestArch::Arm64).is_err());
 }
+
+#[test]
+fn test_sse2_scalar_f64_and_ucomisd_branch() {
+    // xmm0 = 10.0, xmm1 = 6.0
+    // addsd xmm0, xmm1   -> 16.0
+    // sqrtsd xmm0, xmm0  -> 4.0
+    // mulsd xmm0, xmm1   -> 24.0
+    // cvttsd2si rax, xmm0 -> 24
+    // cvtsi2sd xmm2, rax -> 24.0
+    // ucomisd xmm0, xmm2
+    // jae ok (+5)
+    // mov rax, 999
+    // ok: movq rbx, xmm0
+    // ret
+    let code = vec![
+        0xF2, 0x0F, 0x58, 0xC1,             // addsd xmm0, xmm1
+        0xF2, 0x0F, 0x51, 0xC0,             // sqrtsd xmm0, xmm0
+        0xF2, 0x0F, 0x59, 0xC1,             // mulsd xmm0, xmm1
+        0xF2, 0x48, 0x0F, 0x2C, 0xC0,       // cvttsd2si rax, xmm0
+        0xF2, 0x48, 0x0F, 0x2A, 0xD0,       // cvtsi2sd xmm2, rax
+        0x66, 0x0F, 0x2E, 0xC2,             // ucomisd xmm0, xmm2
+        0x73, 0x07,                         // jae +7 -> skip mov rax, 999
+        0x48, 0xC7, 0xC0, 0xE7, 0x03, 0x00, 0x00, // mov rax, 999 (7 bytes)
+        0x66, 0x48, 0x0F, 0x7E, 0xC3,       // movq rbx, xmm0
+        0xC3,                               // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0x7000, 0x7000, GuestArch::X86_64).unwrap();
+    let mut st = CpuState::new(0x7000, false);
+    st.xmm[0][0] = 10.0f64.to_bits();
+    st.xmm[1][0] = 6.0f64.to_bits();
+    reg.execute_once(&mut st);
+    assert_eq!(st.regs[REG_RAX as usize], 24);
+    assert_eq!(f64::from_bits(st.regs[REG_RBX as usize]), 24.0);
+    assert_eq!(f64::from_bits(st.xmm[0][0]), 24.0);
+}
+
+#[test]
+fn test_sse2_packed_128bit_simd() {
+    // movups xmm0, [rsi]; movups xmm1, [rdi]; addps xmm0, xmm1; mulps xmm0, xmm1; movups [rdx], xmm0;
+    // movups xmm2, [rsi]; paddd xmm2, xmm1; pxor xmm3, xmm3; ret
+    let a: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+    let b: [f32; 4] = [2.0, 3.0, 4.0, 5.0];
+    let mut out = [0.0f32; 4];
+
+    let code = vec![
+        0x0F, 0x10, 0x06,       // movups xmm0, [rsi]
+        0x0F, 0x10, 0x0F,       // movups xmm1, [rdi]
+        0x0F, 0x58, 0xC1,       // addps xmm0, xmm1
+        0x0F, 0x59, 0xC1,       // mulps xmm0, xmm1
+        0x0F, 0x11, 0x02,       // movups [rdx], xmm0
+        0x66, 0x0F, 0xEF, 0xDB, // pxor xmm3, xmm3
+        0xC3,                   // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0x8000, 0x8000, GuestArch::X86_64).unwrap();
+    let mut st = CpuState::new(0x8000, false);
+    st.regs[REG_RSI as usize] = a.as_ptr() as u64;
+    st.regs[REG_RDI as usize] = b.as_ptr() as u64;
+    st.regs[REG_RDX as usize] = out.as_mut_ptr() as u64;
+    st.xmm[3] = [0xDEAD_BEEF_CAFE_BABE, 0x1234_5678_9ABC_DEF0];
+    reg.execute_once(&mut st);
+
+    for k in 0..4 {
+        assert_eq!(out[k], (a[k] + b[k]) * b[k], "lane {k} mismatch");
+    }
+    assert_eq!(st.xmm[3], [0, 0]);
+}
