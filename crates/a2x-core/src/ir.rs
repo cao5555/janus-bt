@@ -55,6 +55,8 @@ pub enum CondCode {
     Be,
     A,
     Ae,
+    S,
+    Ns,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,6 +100,8 @@ pub struct MemAddr {
 pub enum SimdElem {
     F32,
     F64,
+    I8,
+    I16,
     I32,
     I64,
     Bits128,
@@ -134,12 +138,12 @@ pub enum IrInst {
     },
     MovZx {
         dst: u8,
-        src: u8,
+        src: Operand,
         src_width: Width,
     },
     MovSx {
         dst: u8,
-        src: u8,
+        src: Operand,
         src_width: Width,
         dst_width: Width,
     },
@@ -187,6 +191,11 @@ pub enum IrInst {
         width: Width,
         signed: bool,
     },
+    MulWide {
+        src: Operand,
+        width: Width,
+        signed: bool,
+    },
     SignExtendA {
         width: Width,
     },
@@ -200,9 +209,37 @@ pub enum IrInst {
         rhs: Operand,
         width: Width,
     },
+    CmpMem {
+        lhs_mem: MemAddr,
+        rhs: Operand,
+        width: Width,
+        order: MemOrder,
+    },
     Test {
         lhs: u8,
         rhs: Operand,
+        width: Width,
+    },
+    TestMem {
+        lhs_mem: MemAddr,
+        rhs: Operand,
+        width: Width,
+        order: MemOrder,
+    },
+    Adc {
+        dst: u8,
+        src: Operand,
+        width: Width,
+        set_flags: bool,
+    },
+    Sbb {
+        dst: u8,
+        src: Operand,
+        width: Width,
+        set_flags: bool,
+    },
+    Bswap {
+        dst: u8,
         width: Width,
     },
     Load {
@@ -269,6 +306,48 @@ pub enum IrInst {
         op: SimdBitOp,
         dst: u8,
         src: XmmSrc,
+    },
+    XmmPshufd {
+        dst: u8,
+        src: XmmSrc,
+        imm8: u8,
+    },
+    XmmCmpEq {
+        dst: u8,
+        src: XmmSrc,
+        elem_size: Width,
+    },
+    XmmUnpack {
+        dst: u8,
+        src: XmmSrc,
+        elem_size: Width,
+        high: bool,
+    },
+    XmmCvtIntToFpPacked {
+        dst: u8,
+        src: XmmSrc,
+    },
+    XmmShiftImm {
+        dst: u8,
+        elem_size: Width,
+        shift: u8,
+        left: bool,
+        arithmetic: bool,
+    },
+    XmmPackUsWb {
+        dst: u8,
+        src: XmmSrc,
+    },
+    XmmMulW {
+        dst: u8,
+        src: XmmSrc,
+        high_unsigned: bool,
+    },
+    XmmPshufw {
+        dst: u8,
+        src: XmmSrc,
+        imm8: u8,
+        high: bool,
     },
     CvtIntToFp {
         dst_xmm: u8,

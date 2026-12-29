@@ -441,12 +441,15 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 match inst {
                     IrInst::CMov { .. } | IrInst::SetCc { .. } => out = true,
                     IrInst::Cmp { .. }
+                    | IrInst::CmpMem { .. }
                     | IrInst::Test { .. }
+                    | IrInst::TestMem { .. }
                     | IrInst::XmmCmp { .. }
                     | IrInst::AtomicCmpXchg { .. }
                     | IrInst::AtomicXadd { .. }
                     | IrInst::BitScan { .. }
                     | IrInst::Neg { .. } => out = false,
+                    IrInst::Adc { .. } | IrInst::Sbb { .. } => out = true,
                     IrInst::Alu { op, .. } | IrInst::AluMem { op, .. }
                         if op_clobbers_flags(*op) =>
                     {
@@ -487,12 +490,25 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                     live = true;
                 }
                 IrInst::Cmp { .. }
+                | IrInst::CmpMem { .. }
                 | IrInst::Test { .. }
+                | IrInst::TestMem { .. }
                 | IrInst::XmmCmp { .. }
                 | IrInst::AtomicCmpXchg { .. }
                 | IrInst::AtomicXadd { .. }
                 | IrInst::BitScan { .. } => {
                     live = false;
+                }
+                IrInst::Adc { set_flags, .. } | IrInst::Sbb { set_flags, .. } => {
+                    if *set_flags {
+                        before += 1;
+                        if !live {
+                            *set_flags = false;
+                            eliminated += 1;
+                        }
+                    }
+                    // Reads incoming CF!
+                    live = true;
                 }
                 IrInst::Neg { set_flags, .. } => {
                     if *set_flags {

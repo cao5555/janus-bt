@@ -786,3 +786,82 @@ fn test_rep_movs_stos_large_unaligned_and_overlap() {
     reg_movs.execute_once(&mut st_ovl);
     assert_eq!(ovl, expected, "overlapping forward rep movsb mismatch");
 }
+
+#[test]
+fn test_bswap_imm_rotate_and_8bit_cmp_alu_adc() {
+    let byte_mem: u8 = 1;
+    // bswap eax; ror ebx, 7; rol ecx, 5; cmp byte ptr [rsi], 1; adc rdx, 10;
+    // orb r8b, 0x0A; test byte ptr [rsi], 1; je skip; add rax, 0;
+    // cmp byte ptr [rsi], 0; jne ok; mov r9, 999; ok: ret
+    let code = vec![
+        0x0F, 0xC8,                   // bswap eax (2B)
+        0xC1, 0xCB, 0x07,             // ror ebx, 7 (3B)
+        0xC1, 0xC1, 0x05,             // rol ecx, 5 (3B)
+        0x80, 0x3E, 0x01,             // cmp byte ptr [rsi], 1 (3B) -> ZF=1, CF=0
+        0x48, 0x83, 0xD2, 0x0A,       // adc rdx, 10 (4B) -> +10 (CF=0)
+        0x80, 0x3E, 0x02,             // cmp byte ptr [rsi], 2 (3B) -> CF=1
+        0x48, 0x83, 0xD2, 0x00,       // adc rdx, 0 (4B) -> +1 (fast CSINC path!)
+        0x41, 0x80, 0xC8, 0x0A,       // orb r8b, 0x0A (4B) -> preserves upper 56 bits!
+        0xF6, 0x06, 0x01,             // test byte ptr [rsi], 1 (3B) -> ZF=0
+        0x74, 0x07,                   // je +7 (not taken)
+        0x49, 0xC7, 0xC1, 0x37, 0x00, 0x00, 0x00, // mov r9, 55 (7B)
+        0xC3,                         // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0xF100, 0xF100, GuestArch::X86_64).unwrap();
+    let mut st = CpuState::new(0xF100, false);
+    st.regs[REG_RAX as usize] = 0x1122_3344;
+    st.regs[REG_RBX as usize] = 0x1234_5678;
+    st.regs[REG_RCX as usize] = 0x8765_4321;
+    st.regs[REG_RDX as usize] = 100;
+    st.regs[REG_RSI as usize] = (&byte_mem as *const u8) as u64;
+    st.regs[8] = 0xABCD_EF00_1234_5605;
+    reg.execute_once(&mut st);
+
+    assert_eq!(byte_mem, 1, "CMP [mem], imm must NEVER write to memory!");
+    assert_eq!(st.regs[REG_RAX as usize] as u32, 0x4433_2211);
+    assert_eq!(st.regs[REG_RBX as usize] as u32, 0x1234_5678u32.rotate_right(7));
+    assert_eq!(st.regs[REG_RCX as usize] as u32, 0x8765_4321u32.rotate_left(5));
+    assert_eq!(st.regs[REG_RDX as usize], 111);
+    assert_eq!(st.regs[8], 0xABCD_EF00_1234_560F);
+    assert_eq!(st.regs[9], 55);
+}
+
+#[test]
+fn test_sse2_pshufd_pcmpeq_punpck_and_movd_mem() {
+    let word_mem: u32 = 0x0403_0201;
+    let code = vec![
+        // movd xmm0, [rsi]
+        0x66, 0x0F, 0x6E, 0x06,
+        // pshufd xmm1, xmm0, 0x00 (broadcast lane 0)
+        0x66, 0x0F, 0x70, 0xC8, 0x00,
+        // pshufd xmm2, xmm0, 0xD4 (general mask: [0, 1, 1, 3])
+        0x66, 0x0F, 0x70, 0xD0, 0xD4,
+        // punpcklbw xmm0, xmm0
+        0x66, 0x0F, 0x60, 0xC0,
+        // pcmpeqb xmm1, xmm2
+        0x66, 0x0F, 0x74, 0xCA,
+        // pshufd xmm3, xmm3, 0xEE (dup d1)
+        0x66, 0x0F, 0x70, 0xDB, 0xEE,
+        // pcmpeqd xmm4, xmm4 (all 1s)
+        0x66, 0x0F, 0x76, 0xE4,
+        // punpcklwd xmm0, xmm0
+        0x66, 0x0F, 0x61, 0xC0,
+        // ret
+        0xC3,
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0xF200, 0xF200, GuestArch::X86_64).unwrap();
+    let mut st = CpuState::new(0xF200, false);
+    st.regs[REG_RSI as usize] = (&word_mem as *const u32) as u64;
+    st.xmm[3] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+    reg.execute_once(&mut st);
+
+    // punpcklbw then punpcklwd duplicates bytes 0x01, 0x02, 0x03, 0x04 each 4x.
+    assert_eq!(st.xmm[0], [0x0202_0202_0101_0101, 0x0404_0404_0303_0303]);
+    // xmm1 = [w0, w0, w0, w0], xmm2 = [w0, 0, 0, 0] -> pcmpeqb: lanes 0 equal (0xFFFFFFFF), lanes 1..3 differ (0x00 -> equal? wait: byte 0 of xmm1 is 0x01, xmm2 is 0x00!)
+    assert_eq!(st.xmm[1][0] & 0xFFFF_FFFF, 0xFFFF_FFFF);
+    assert_eq!(st.xmm[2], [0x0000_0000_0403_0201, 0x0000_0000_0000_0000]);
+    assert_eq!(st.xmm[3], [0x5555_6666_7777_8888, 0x5555_6666_7777_8888]);
+    assert_eq!(st.xmm[4], [u64::MAX, u64::MAX]);
+}
