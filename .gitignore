@@ -1,0 +1,4 @@
+/target
+.a2xcache/
+logs/
+.DS_Store

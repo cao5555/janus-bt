@@ -1,0 +1,8 @@
+[package]
+name = "a2x-os"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+a2x-core = { path = "../a2x-core" }

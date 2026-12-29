@@ -1,0 +1,10 @@
+[package]
+name = "a2x-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+a2x-core = { path = "../a2x-core" }
+a2x-os = { path = "../a2x-os" }
+a2x-thunk = { path = "../a2x-thunk" }

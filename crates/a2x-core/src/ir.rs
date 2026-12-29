@@ -1,0 +1,210 @@
+//! Guest-agnostic multi-block CFG IR with explicit memory ordering and flag metadata.
+
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GuestArch {
+    X86_64,
+    I386,
+    Arm64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostArch {
+    Arm64,
+    X86_64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Width {
+    B8 = 1,
+    B16 = 2,
+    B32 = 4,
+    B64 = 8,
+}
+
+impl Width {
+    pub fn is_64(self) -> bool {
+        matches!(self, Width::B64)
+    }
+
+    pub fn bytes(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Memory ordering lives in IR so Apple Silicon TSO and non-TSO ARM64 share one frontend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemOrder {
+    Relaxed,
+    Tso,
+    Acquire,
+    Release,
+    SeqCst,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CondCode {
+    E,
+    Ne,
+    L,
+    Le,
+    G,
+    Ge,
+    B,
+    Be,
+    A,
+    Ae,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AluBinOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Sar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Operand {
+    Reg(u8),
+    Imm(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemAddr {
+    pub base: Option<u8>,
+    pub index: Option<u8>,
+    pub scale: u8,
+    pub disp: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrInst {
+    GuestPc(u64),
+    Mov {
+        dst: u8,
+        src: Operand,
+        width: Width,
+    },
+    MovZx {
+        dst: u8,
+        src: u8,
+        src_width: Width,
+    },
+    Lea {
+        dst: u8,
+        addr: MemAddr,
+        width: Width,
+    },
+    Alu {
+        op: AluBinOp,
+        dst: u8,
+        src: Operand,
+        width: Width,
+        set_flags: bool,
+    },
+    Cmp {
+        lhs: u8,
+        rhs: Operand,
+        width: Width,
+    },
+    Test {
+        lhs: u8,
+        rhs: Operand,
+        width: Width,
+    },
+    Load {
+        dst: u8,
+        addr: MemAddr,
+        width: Width,
+        order: MemOrder,
+    },
+    Store {
+        addr: MemAddr,
+        src: Operand,
+        width: Width,
+        order: MemOrder,
+    },
+    Push {
+        src: Operand,
+        width: Width,
+    },
+    Pop {
+        dst: u8,
+        width: Width,
+    },
+    Syscall {
+        next_rip: u64,
+    },
+    Int {
+        vec: u8,
+        next_rip: u64,
+    },
+    Nop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Terminator {
+    Branch {
+        target: usize,
+    },
+    CondBranch {
+        cc: CondCode,
+        target: usize,
+        fallthrough: usize,
+    },
+    Return,
+    Exit {
+        next_rip: u64,
+        reason: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct BasicBlock {
+    pub id: usize,
+    pub start_va: u64,
+    pub insts: Vec<IrInst>,
+    pub term: Terminator,
+}
+
+/// Side-table entry mapping native code offset -> guest PC for precise fault/SMC recovery.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SideTableEntry {
+    pub host_offset: u32,
+    pub guest_pc: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrRegion {
+    pub arch: GuestArch,
+    pub entry_va: u64,
+    pub blocks: Vec<BasicBlock>,
+}
+
+impl IrRegion {
+    pub fn total_insts(&self) -> usize {
+        self.blocks.iter().map(|b| b.insts.len()).sum()
+    }
+}
+
+impl fmt::Display for IrRegion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "IrRegion {:?} entry=0x{:x} ({} blocks)", self.arch, self.entry_va, self.blocks.len())?;
+        for b in &self.blocks {
+            writeln!(f, "  bb{} @ 0x{:x}:", b.id, b.start_va)?;
+            for inst in &b.insts {
+                writeln!(f, "    {:?}", inst)?;
+            }
+            writeln!(f, "    -> {:?}", b.term)?;
+        }
+        Ok(())
+    }
+}
