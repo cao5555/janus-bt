@@ -7,7 +7,10 @@
 //! 6. Post-index `LDR/STR` fusion (when `has_tso` is enabled)
 //! 7. `TEST r, r; JE/JNE -> CBZ/CBNZ` fusion
 
-use crate::ir::{AluBinOp, CondCode, IrInst, IrRegion, MemAddr, MemOrder, Operand, SegBase, Terminator, Width};
+use crate::ir::{
+    AluBinOp, CondCode, IrInst, IrRegion, MemAddr, MemOrder, Operand, SegBase, ShiftKind,
+    Terminator, Width,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OptStats {
@@ -80,6 +83,7 @@ pub fn optimize_region_full(
     // 4. Per-block peepholes (redundant mov/zero-alu, strength reduction, MADD, post-index).
     for bb in &mut region.blocks {
         run_block_peepholes(&mut bb.insts, has_tso, &mut stats);
+        fuse_shifted_alu_in_block(&mut bb.insts);
     }
 
     // 5. 2x unroll small register/read-only counted NE self-loops (e.g. SGEMM inner loop).
@@ -1139,6 +1143,197 @@ fn run_block_peepholes(insts: &mut Vec<IrInst>, has_tso: bool, stats: &mut OptSt
         i += 1;
     }
     *insts = out;
+}
+
+fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
+    let bit = |r: u8| if r < 31 { 1u32 << r } else { 0 };
+    let op_r = |op: &Operand| match *op {
+        Operand::Reg(r) => bit(r),
+        Operand::Imm(_) => 0,
+        Operand::Mem(a) => a.base.map_or(0, bit) | a.index.map_or(0, bit),
+    };
+    let xmm_r = |s: &crate::ir::XmmSrc| match *s {
+        crate::ir::XmmSrc::Reg(_) => 0,
+        crate::ir::XmmSrc::Mem(a) => a.base.map_or(0, bit) | a.index.map_or(0, bit),
+    };
+    match inst {
+        IrInst::GuestPc(_) | IrInst::Nop => (0, 0),
+        IrInst::Mov { dst, src, width } => {
+            let partial = if matches!(width, Width::B8 | Width::B16) { bit(*dst) } else { 0 };
+            (op_r(src) | partial, bit(*dst))
+        }
+        IrInst::MovZx { dst, src, .. } | IrInst::MovSx { dst, src, .. } => (op_r(src), bit(*dst)),
+        IrInst::Lea { dst, addr, .. } | IrInst::Load { dst, addr, .. } => {
+            (addr.base.map_or(0, bit) | addr.index.map_or(0, bit), bit(*dst))
+        }
+        IrInst::Alu { dst, src, .. }
+        | IrInst::Adc { dst, src, .. }
+        | IrInst::Sbb { dst, src, .. }
+        | IrInst::Rotate { dst, count: src, .. } => (bit(*dst) | op_r(src), bit(*dst)),
+        IrInst::Alu3 { dst, lhs, rhs, .. } => (bit(*lhs) | op_r(rhs), bit(*dst)),
+        IrInst::Alu3Shifted { dst, lhs, rhs, .. } => (bit(*lhs) | bit(*rhs), bit(*dst)),
+        IrInst::Rotate3 { dst, src, .. } => (bit(*src), bit(*dst)),
+        IrInst::Neg { dst, .. } | IrInst::Not { dst, .. } | IrInst::Bswap { dst, .. } => {
+            (bit(*dst), bit(*dst))
+        }
+        IrInst::Store { addr, src, .. } => (
+            addr.base.map_or(0, bit) | addr.index.map_or(0, bit) | op_r(src),
+            0,
+        ),
+        IrInst::Cmp { lhs, rhs, .. } | IrInst::Test { lhs, rhs, .. } => (bit(*lhs) | op_r(rhs), 0),
+        IrInst::Madd { dst, mul_lhs, mul_rhs, addend, .. } => {
+            (bit(*mul_lhs) | bit(*mul_rhs) | bit(*addend), bit(*dst))
+        }
+        IrInst::Msub { dst, mul_lhs, mul_rhs, minuend, .. } => {
+            (bit(*mul_lhs) | bit(*mul_rhs) | bit(*minuend), bit(*dst))
+        }
+        IrInst::XmmMov { src, .. }
+        | IrInst::XmmFpBin { src, .. }
+        | IrInst::XmmSqrt { src, .. }
+        | IrInst::XmmIntBin { src, .. }
+        | IrInst::XmmBit { src, .. }
+        | IrInst::XmmPshufd { src, .. }
+        | IrInst::XmmCmpEq { src, .. }
+        | IrInst::XmmUnpack { src, .. }
+        | IrInst::XmmPackUsWb { src, .. }
+        | IrInst::XmmMulW { src, .. }
+        | IrInst::XmmPshufw { src, .. }
+        | IrInst::XmmCvtIntToFpPacked { src, .. } => (xmm_r(src), 0),
+        IrInst::XmmStore { addr, .. } => {
+            (addr.base.map_or(0, bit) | addr.index.map_or(0, bit), 0)
+        }
+        IrInst::XmmCmp { rhs, .. } => (xmm_r(rhs), 0),
+        IrInst::XmmFpBin3 { .. }
+        | IrInst::XmmIntBin3 { .. }
+        | IrInst::XmmBit3 { .. }
+        | IrInst::XmmFma { .. }
+        | IrInst::XmmConst { .. }
+        | IrInst::XmmShiftImm { .. } => (0, 0),
+        _ => (u32::MAX, u32::MAX),
+    }
+}
+
+/// Fuse `Rotate / Shift` followed (within a 10-inst window) by `Xor / Or / And / Add`
+/// into a single `IrInst::Alu3Shifted` (native 1-ins ARM64 `EOR/ORR/AND/ADD/SUB shifted`).
+fn fuse_shifted_alu_in_block(insts: &mut Vec<IrInst>) {
+    let n = insts.len();
+    if n < 2 {
+        return;
+    }
+    let mut removed = vec![false; n];
+    for j in 1..n {
+        if removed[j] {
+            continue;
+        }
+        let (op, d, other, w) = match insts[j] {
+            IrInst::Alu {
+                op: op @ (AluBinOp::Xor | AluBinOp::Or | AluBinOp::And | AluBinOp::Add),
+                dst: d,
+                src: Operand::Reg(other),
+                width: w @ (Width::B32 | Width::B64),
+                set_flags: false,
+            } if d < 31 && other < 31 && d != other => (op, d, other, w),
+            _ => continue,
+        };
+        let d_bit = 1u32 << d;
+        let bits = if w.is_64() { 64u32 } else { 32u32 };
+        let mut written_between = 0u32;
+        let mut steps = 0usize;
+        let mut i = j;
+        while i > 0 && steps < 10 {
+            i -= 1;
+            if removed[i] || matches!(insts[i], IrInst::GuestPc(_)) {
+                continue;
+            }
+            steps += 1;
+            let cand = match insts[i] {
+                IrInst::Rotate3 {
+                    dst,
+                    src,
+                    count,
+                    width,
+                    left,
+                } if dst == d && width == w && op != AluBinOp::Add => {
+                    let m = (count as u32) & (bits - 1);
+                    let rot = if left { (bits - m) & (bits - 1) } else { m };
+                    Some((src, ShiftKind::Ror, rot as u8))
+                }
+                IrInst::Rotate {
+                    dst,
+                    count: Operand::Imm(k),
+                    width,
+                    left,
+                } if dst == d && width == w && op != AluBinOp::Add => {
+                    let m = (k as u32) & (bits - 1);
+                    let rot = if left { (bits - m) & (bits - 1) } else { m };
+                    Some((d, ShiftKind::Ror, rot as u8))
+                }
+                IrInst::Alu3 {
+                    op: sop @ (AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar),
+                    dst,
+                    lhs: src,
+                    rhs: Operand::Imm(k),
+                    width,
+                    set_flags: false,
+                } if dst == d && width == w => {
+                    let sk = match sop {
+                        AluBinOp::Shl => ShiftKind::Lsl,
+                        AluBinOp::Shr => ShiftKind::Lsr,
+                        AluBinOp::Sar => ShiftKind::Asr,
+                        _ => unreachable!(),
+                    };
+                    Some((src, sk, ((k as u32) & (bits - 1)) as u8))
+                }
+                IrInst::Alu {
+                    op: sop @ (AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar),
+                    dst,
+                    src: Operand::Imm(k),
+                    width,
+                    set_flags: false,
+                } if dst == d && width == w => {
+                    let sk = match sop {
+                        AluBinOp::Shl => ShiftKind::Lsl,
+                        AluBinOp::Shr => ShiftKind::Lsr,
+                        AluBinOp::Sar => ShiftKind::Asr,
+                        _ => unreachable!(),
+                    };
+                    Some((d, sk, ((k as u32) & (bits - 1)) as u8))
+                }
+                _ => None,
+            };
+            if let Some((src, shift, shift_amt)) = cand {
+                if src < 31 && (written_between & (1u32 << src)) == 0 {
+                    insts[j] = IrInst::Alu3Shifted {
+                        op,
+                        dst: d,
+                        lhs: other,
+                        rhs: src,
+                        shift,
+                        shift_amt,
+                        invert_rhs: false,
+                        width: w,
+                        set_flags: false,
+                    };
+                    removed[i] = true;
+                }
+                break;
+            }
+            let (rm, wm) = inst_gpr_rw(&insts[i]);
+            if (rm | wm) & d_bit != 0 {
+                break;
+            }
+            written_between |= wm;
+        }
+    }
+    if removed.iter().any(|&r| r) {
+        let mut out = Vec::with_capacity(insts.len());
+        for (idx, inst) in insts.drain(..).enumerate() {
+            if !removed[idx] {
+                out.push(inst);
+            }
+        }
+        *insts = out;
+    }
 }
 
 fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {

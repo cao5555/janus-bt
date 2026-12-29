@@ -2155,3 +2155,163 @@ fn test_mov_rotate_and_alu3_fusion_and_stp_q_pairing() {
     let count_add_r6 = fast_bb.insts.iter().filter(|i| matches!(i, IrInst::Alu { op: AluBinOp::Add, dst: 6, .. })).count();
     assert!(has_disp4 && has_add8 && count_add_r6 == 1, "expected IV disp folding in fast_bb: {:?}", fast_bb.insts);
 }
+
+#[test]
+fn test_phase51_zero_idioms_shifted_alu_fusion_licm_base_disp_and_push_pop_pair() {
+    use a2x_core::backend::arm64::Arm64Backend;
+    use a2x_core::backend::HostBackend;
+    use a2x_core::ir::{AluBinOp, IrInst, ShiftKind, Width};
+    use a2x_core::opt::optimize_region_full;
+
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let caps = TargetCaps::detect_host();
+
+    // 1. SIMD zero-idiom + SHA-256-style rotate/shift+XOR chains (including non-adjacent intervening mov).
+    let sha_code: Vec<u8> = vec![
+        // xorps xmm0, xmm0  -> MOVI V0.2D, #0 (0x6F00_E400)
+        0x0F, 0x57, 0xC0,
+        // mov r8d, ecx
+        0x41, 0x89, 0xC8,
+        // rol r8d, 25  (ror 7)
+        0x41, 0xC1, 0xC0, 0x19,
+        // mov r9d, ecx
+        0x41, 0x89, 0xC9,
+        // rol r9d, 14  (ror 18)
+        0x41, 0xC1, 0xC1, 0x0E,
+        // xor r9d, r8d  -> EOR W9, W8, W9? (or W9 = W8 ^ ROR(W1, 18))
+        0x45, 0x31, 0xC1,
+        // mov r8d, ecx
+        0x41, 0x89, 0xC8,
+        // mov r11d, edx (intervening unrelated instruction!)
+        0x41, 0x89, 0xD3,
+        // shr r8d, 3
+        0x41, 0xC1, 0xE8, 0x03,
+        // xor r8d, r9d  -> EOR W8, W9, W1, LSR #3
+        0x45, 0x31, 0xC8,
+        // xor r10d, r10d (kills flags after shr/xor)
+        0x45, 0x31, 0xD2,
+        // ret
+        0xC3,
+    ];
+    let mut ir = eng.lift(&sha_code, 0x40000, 0x40000, GuestArch::X86_64).unwrap();
+    optimize_region_full(&mut ir, true, true, false);
+    let insts = &ir.blocks[0].insts;
+    let shifted_count = insts
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                IrInst::Alu3Shifted {
+                    op: AluBinOp::Xor,
+                    shift: ShiftKind::Ror | ShiftKind::Lsr,
+                    width: Width::B32,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(
+        shifted_count >= 2,
+        "expected >=2 fused Alu3Shifted ops in {insts:?}"
+    );
+    let compiled = Arm64Backend.compile(&ir, caps).unwrap();
+    let words: Vec<u32> = compiled
+        .code
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert!(
+        words.contains(&0x6F00_E400),
+        "expected MOVI V0.2D, #0 (0x6F00E400) for xorps xmm0, xmm0"
+    );
+    // ARM64 32-bit EOR shifted-register: (opc=10 << 29) | 0x0A00_0000 = 0x4A00_0000 (mask 0xFF20_0000)
+    let has_eor_shifted = words
+        .iter()
+        .any(|&w| (w & 0xFF20_0000) == 0x4A00_0000 && ((w >> 10) & 0x3F) != 0);
+    assert!(has_eor_shifted, "expected native 1-ins EOR shifted-register");
+
+    let reg = eng.compile_region(&sha_code, 0x40000, 0x40000, GuestArch::X86_64).unwrap();
+    let mut st = CpuState::new(0x40000, false);
+    st.regs[REG_RCX as usize] = 0xDEADBEEF;
+    st.regs[REG_RDX as usize] = 0x1234_5678;
+    st.xmm[0] = [0xFFFF_FFFF_FFFF_FFFF, 0xAAAA_BBBB_CCCC_DDDD];
+    reg.execute_once(&mut st);
+    let x = 0xDEADBEEFu32;
+    let exp_s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+    assert_eq!(st.xmm[0], [0, 0]);
+    assert_eq!(st.regs[8], exp_s0 as u64);
+    assert_eq!(st.regs[10], 0);
+    assert_eq!(st.regs[11], 0x1234_5678);
+
+    // 2. Consecutive push/pop pairing into STP / LDP.
+    let pp_code: Vec<u8> = vec![
+        0x41, 0x57, // push r15
+        0x41, 0x56, // push r14
+        0x49, 0xC7, 0xC7, 0x00, 0x00, 0x00, 0x00, // mov r15, 0
+        0x49, 0xC7, 0xC6, 0x00, 0x00, 0x00, 0x00, // mov r14, 0
+        0x41, 0x5E, // pop r14
+        0x41, 0x5F, // pop r15
+        0xC3,       // ret
+    ];
+    let mut pp_ir = eng.lift(&pp_code, 0x41000, 0x41000, GuestArch::X86_64).unwrap();
+    optimize_region_full(&mut pp_ir, true, true, false);
+    let pp_compiled = Arm64Backend.compile(&pp_ir, caps).unwrap();
+    let pp_words: Vec<u32> = pp_compiled
+        .code
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // STP pre-index 64-bit: 0xA980_0000 mask 0xFFC0_0000; LDP post-index 64-bit: 0xA8C0_0000
+    assert!(
+        pp_words.iter().any(|&w| (w & 0xFFC0_0000) == 0xA980_0000 && ((w >> 5) & 0x1F) == REG_RSP as u32),
+        "expected STP pre-index on guest RSP"
+    );
+    assert!(
+        pp_words.iter().any(|&w| (w & 0xFFC0_0000) == 0xA8C0_0000 && ((w >> 5) & 0x1F) == REG_RSP as u32),
+        "expected LDP post-index on guest RSP"
+    );
+    let mut stack = vec![0u8; 256];
+    stack[128..136].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+    let sp0 = stack.as_ptr() as u64 + 128;
+    let pp_reg = eng.compile_region(&pp_code, 0x41000, 0x41000, GuestArch::X86_64).unwrap();
+    let mut st_pp = CpuState::new(0x41000, false);
+    st_pp.regs[REG_RSP as usize] = sp0;
+    st_pp.regs[14] = 0x1122_3344_5566_7788;
+    st_pp.regs[15] = 0x99AA_BBCC_DDEE_FF00;
+    pp_reg.execute_once(&mut st_pp);
+    assert_eq!(st_pp.regs[14], 0x1122_3344_5566_7788);
+    assert_eq!(st_pp.regs[15], 0x99AA_BBCC_DDEE_FF00);
+    assert_eq!(st_pp.regs[REG_RSP as usize], sp0 + 8);
+
+    // 3. qsort-style self-loop `movq -8(%r14,%rsi,8), %r8; dec %rsi; cmp %rax, %r8; ja loop` hoists r14-8.
+    let q_arr: [u64; 8] = [1, 2, 3, 5, 10, 20, 30, 40];
+    let q_code: Vec<u8> = vec![
+        // mov r8, [r14 + rsi*8 - 8]
+        0x4D, 0x8B, 0x44, 0xF6, 0xF8,
+        // dec rsi
+        0x48, 0xFF, 0xCE,
+        // cmp r8, rax
+        0x49, 0x39, 0xC0,
+        // ja loop (-13)
+        0x77, 0xF3,
+        // ret
+        0xC3,
+    ];
+    let mut q_ir = eng.lift(&q_code, 0x42000, 0x42000, GuestArch::X86_64).unwrap();
+    optimize_region_full(&mut q_ir, true, true, false);
+    let q_compiled = Arm64Backend.compile(&q_ir, caps).unwrap();
+    assert!(
+        q_compiled.licm_consts_hoisted >= 1 && q_compiled.ea_cse_hits >= 1,
+        "expected base+disp LICM hoist in qsort scan loop (hoisted={}, cse={})",
+        q_compiled.licm_consts_hoisted,
+        q_compiled.ea_cse_hits
+    );
+    let q_reg = eng.compile_region(&q_code, 0x42000, 0x42000, GuestArch::X86_64).unwrap();
+    let mut st_q = CpuState::new(0x42000, false);
+    st_q.regs[14] = q_arr.as_ptr() as u64;
+    st_q.regs[REG_RSI as usize] = 8;
+    st_q.regs[REG_RAX as usize] = 5;
+    q_reg.execute_once(&mut st_q);
+    assert_eq!(st_q.regs[8], 5);
+    assert_eq!(st_q.regs[REG_RSI as usize], 3);
+}

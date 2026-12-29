@@ -78,6 +78,7 @@ impl Arm64Backend {
             side_table: Vec::new(),
             patch_sites: Vec::new(),
             hoisted_consts: Vec::new(),
+            hoisted_base_disps: Vec::new(),
             ea_cache: None,
             neg_base_cache: None,
             vscr_cursor: 0,
@@ -149,6 +150,7 @@ impl Arm64Backend {
         for (idx, bb) in region.blocks.iter().enumerate() {
             bb_offsets[idx] = em.words.len();
             em.hoisted_consts.clear();
+            em.hoisted_base_disps.clear();
             em.ea_cache = None;
             em.neg_base_cache = None;
             em.vscr_cursor = 0;
@@ -190,15 +192,18 @@ impl Arm64Backend {
                             src: Operand::Imm(v),
                             width: Width::B32 | Width::B64,
                             ..
-                        } if v > 0xFFF
-                            || !matches!(
-                                op,
-                                AluBinOp::Add
-                                    | AluBinOp::Sub
-                                    | AluBinOp::Shl
-                                    | AluBinOp::Shr
-                                    | AluBinOp::Sar
-                            ) =>
+                        } if !(matches!(op, AluBinOp::Add | AluBinOp::Sub)
+                            && v <= 0xFFF_000
+                            && (v & 0xFFF) == 0)
+                            && (v > 0xFFF
+                                || !matches!(
+                                    op,
+                                    AluBinOp::Add
+                                        | AluBinOp::Sub
+                                        | AluBinOp::Shl
+                                        | AluBinOp::Shr
+                                        | AluBinOp::Sar
+                                )) =>
                         {
                             Some(v)
                         }
@@ -215,6 +220,67 @@ impl Arm64Backend {
                     em.emit_mov_imm64(r, val);
                     em.hoisted_consts.push((val, r));
                     em.licm_consts_hoisted += 1;
+                }
+                // Hoist loop-invariant `base + disp` for indexed TSO loads (e.g. qsort `movq -8(%r14,%rsi,8), %r8`).
+                let mut slot = em.hoisted_consts.len();
+                if caps.has_tso && slot < HOIST_REGS.len() {
+                    let written_mask: u16 = bb
+                        .insts
+                        .iter()
+                        .fold(0u16, |m, inst| m | inst_written_gpr_mask(inst));
+                    for inst in &bb.insts {
+                        if slot >= HOIST_REGS.len() {
+                            break;
+                        }
+                        if let IrInst::Load {
+                            addr,
+                            width,
+                            order: MemOrder::Tso | MemOrder::Relaxed,
+                            ..
+                        } = *inst
+                        {
+                            if addr.seg == SegBase::None
+                                && addr.abs_base.is_none()
+                                && addr.disp != 0
+                                && (-4095..=4095).contains(&addr.disp)
+                                && (addr.scale == 1 || addr.scale as u32 == width.bytes())
+                            {
+                                if let (Some(base), Some(idx)) = (addr.base, addr.index) {
+                                    if (base as usize) < 16
+                                        && (idx as usize) < 16
+                                        && (written_mask & (1u16 << base)) == 0
+                                        && (written_mask & (1u16 << idx)) != 0
+                                        && !em
+                                            .hoisted_base_disps
+                                            .iter()
+                                            .any(|&(b, d, _)| b == base && d == addr.disp)
+                                    {
+                                        let r = HOIST_REGS[slot];
+                                        slot += 1;
+                                        if addr.disp > 0 {
+                                            em.emit(add_imm12(
+                                                true,
+                                                false,
+                                                r,
+                                                base as u32,
+                                                addr.disp as u32,
+                                            ));
+                                        } else {
+                                            em.emit(sub_imm12(
+                                                true,
+                                                false,
+                                                r,
+                                                base as u32,
+                                                (-addr.disp) as u32,
+                                            ));
+                                        }
+                                        em.hoisted_base_disps.push((base, addr.disp, r));
+                                        em.licm_consts_hoisted += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             bb_loop_body[idx] = em.words.len();
@@ -403,11 +469,35 @@ impl Arm64Backend {
                             }
                             continue;
                         }
+                        if op == AluBinOp::Xor && !set_flags && src == Operand::Reg(dst) {
+                            em.emit(movz(is64, d, 0, 0));
+                            continue;
+                        }
                         if let Operand::Imm(imm) = src {
                             if imm <= 0xFFF && matches!(op, AluBinOp::Add | AluBinOp::Sub) {
                                 let ins = match op {
                                     AluBinOp::Add => add_imm12(is64, set_flags, d, d, imm as u32),
                                     AluBinOp::Sub => sub_imm12(is64, set_flags, d, d, imm as u32),
+                                    _ => unreachable!(),
+                                };
+                                em.emit(ins);
+                                if set_flags {
+                                    cf_inverted = op == AluBinOp::Sub;
+                                }
+                                continue;
+                            }
+                            if imm <= 0xFFF_000
+                                && (imm & 0xFFF) == 0
+                                && matches!(op, AluBinOp::Add | AluBinOp::Sub)
+                            {
+                                let shifted = (imm >> 12) as u32;
+                                let ins = match op {
+                                    AluBinOp::Add => {
+                                        add_imm12(is64, set_flags, d, d, shifted) | (1 << 22)
+                                    }
+                                    AluBinOp::Sub => {
+                                        sub_imm12(is64, set_flags, d, d, shifted) | (1 << 22)
+                                    }
                                     _ => unreachable!(),
                                 };
                                 em.emit(ins);
@@ -531,6 +621,70 @@ impl Arm64Backend {
                         let l_in = if lhs == 31 { XZR } else { lhs as u32 };
                         let d = if dst == 31 { XZR } else { dst as u32 };
                         let s = (shift_amt as u32) & (bits - 1);
+                        let sh_bits = match shift {
+                            crate::ir::ShiftKind::Lsl => 0u32,
+                            crate::ir::ShiftKind::Lsr => 1u32,
+                            crate::ir::ShiftKind::Asr => 2u32,
+                            crate::ir::ShiftKind::Ror => 3u32,
+                        };
+                        // Native 1-instruction ARM64 logical shifted-register (AND/ORR/EOR/ANDS/BIC/ORN/EON/BICS).
+                        if matches!(op, AluBinOp::And | AluBinOp::Or | AluBinOp::Xor)
+                            && (!set_flags || op == AluBinOp::And)
+                        {
+                            let opc = match (op, set_flags) {
+                                (AluBinOp::And, false) => 0b00u32,
+                                (AluBinOp::Or, false) => 0b01u32,
+                                (AluBinOp::Xor, false) => 0b10u32,
+                                (AluBinOp::And, true) => 0b11u32,
+                                _ => unreachable!(),
+                            };
+                            em.emit(
+                                sf(is64)
+                                    | (opc << 29)
+                                    | 0x0A00_0000
+                                    | (sh_bits << 22)
+                                    | ((invert_rhs as u32) << 21)
+                                    | (r_in << 16)
+                                    | (s << 10)
+                                    | (l_in << 5)
+                                    | d,
+                            );
+                            if s != 0 {
+                                em.imm_shifts_emitted += 1;
+                            }
+                            if set_flags {
+                                cf_inverted = false;
+                            }
+                            continue;
+                        }
+                        // Native 1-instruction ARM64 add/sub shifted-register (LSL/LSR/ASR only).
+                        if matches!(op, AluBinOp::Add | AluBinOp::Sub)
+                            && !invert_rhs
+                            && shift != crate::ir::ShiftKind::Ror
+                        {
+                            let base = if op == AluBinOp::Add {
+                                0x0B00_0000u32
+                            } else {
+                                0x4B00_0000u32
+                            };
+                            em.emit(
+                                sf(is64)
+                                    | ((set_flags as u32) << 29)
+                                    | base
+                                    | (sh_bits << 22)
+                                    | (r_in << 16)
+                                    | (s << 10)
+                                    | (l_in << 5)
+                                    | d,
+                            );
+                            if s != 0 {
+                                em.imm_shifts_emitted += 1;
+                            }
+                            if set_flags {
+                                cf_inverted = op == AluBinOp::Sub;
+                            }
+                            continue;
+                        }
                         let mut r = r_in;
                         if s != 0 {
                             let ins = match shift {
@@ -1143,6 +1297,39 @@ impl Arm64Backend {
                     }
                     IrInst::Push { src, width } => {
                         let rsp = REG_RSP as u32;
+                        if width == Width::B64 {
+                            if let Operand::Reg(r1) = src {
+                                if r1 != REG_RSP {
+                                    let mut next_bi = cur_bi + 1;
+                                    while next_bi < bb.insts.len()
+                                        && matches!(bb.insts[next_bi], IrInst::GuestPc(_))
+                                    {
+                                        next_bi += 1;
+                                    }
+                                    if next_bi < bb.insts.len() {
+                                        if let IrInst::Push {
+                                            src: Operand::Reg(r2),
+                                            width: Width::B64,
+                                        } = bb.insts[next_bi]
+                                        {
+                                            if r2 != REG_RSP {
+                                                em.emit(stp_pre(r2 as u32, r1 as u32, rsp, -16));
+                                                for k in (cur_bi + 1)..next_bi {
+                                                    if let IrInst::GuestPc(va) = bb.insts[k] {
+                                                        em.side_table.push(SideTableEntry {
+                                                            host_offset: (em.words.len() * 4) as u32,
+                                                            guest_pc: va,
+                                                        });
+                                                    }
+                                                }
+                                                bi = next_bi + 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let sz = width.bytes() as i16;
                         let val_reg = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
                         let store_reg = if val_reg == rsp {
@@ -1156,6 +1343,38 @@ impl Arm64Backend {
                     IrInst::Pop { dst, width } => {
                         let rsp = REG_RSP as u32;
                         let d = dst as u32;
+                        if width == Width::B64 && dst != REG_RSP {
+                            let mut next_bi = cur_bi + 1;
+                            while next_bi < bb.insts.len()
+                                && matches!(bb.insts[next_bi], IrInst::GuestPc(_))
+                            {
+                                next_bi += 1;
+                            }
+                            if next_bi < bb.insts.len() {
+                                if let IrInst::Pop {
+                                    dst: r2,
+                                    width: Width::B64,
+                                } = bb.insts[next_bi]
+                                {
+                                    if r2 != REG_RSP && r2 != dst {
+                                        em.emit(ldp_post(d, r2 as u32, rsp, 16));
+                                        if r2 < 16 {
+                                            pending_inval_mask |= 1u16 << r2;
+                                        }
+                                        for k in (cur_bi + 1)..next_bi {
+                                            if let IrInst::GuestPc(va) = bb.insts[k] {
+                                                em.side_table.push(SideTableEntry {
+                                                    host_offset: (em.words.len() * 4) as u32,
+                                                    guest_pc: va,
+                                                });
+                                            }
+                                        }
+                                        bi = next_bi + 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         if d == rsp {
                             em.emit(ldr_uimm0(width, rsp, rsp));
                         } else {
@@ -1318,6 +1537,11 @@ impl Arm64Backend {
                     }
                     IrInst::XmmBit { op, dst, src } => {
                         let d = dst as u32;
+                        if op == SimdBitOp::Xor && matches!(src, XmmSrc::Reg(s) if s == dst) {
+                            // MOVI Vd.2D, #0 breaks OOO false dependency chains (e.g. xorps xmm0, xmm0 in SGEMM).
+                            em.emit(0x6F00_E400 | d);
+                            continue;
+                        }
                         let vscr = em.next_vscr();
                         let r = em.load_xmm_src(vscr, src, SimdElem::Bits128);
                         em.emit(match op {
@@ -2125,6 +2349,7 @@ struct Emitter {
     side_table: Vec<SideTableEntry>,
     patch_sites: Vec<DirectPatchSite>,
     hoisted_consts: Vec<(u64, u32)>,
+    hoisted_base_disps: Vec<(u8, i32, u32)>,
     ea_cache: Option<(u8, u8, u8)>,
     neg_base_cache: Option<(u8, i32)>,
     vscr_cursor: u32,
@@ -2306,6 +2531,19 @@ impl Emitter {
                 }
             }
             if let (Some(base), Some(idx)) = (addr.base, addr.index) {
+                if addr.scale == 1 || addr.scale as u32 == width.bytes() {
+                    if let Some(&(_, _, hr)) = self
+                        .hoisted_base_disps
+                        .iter()
+                        .find(|&&(b, d, _)| b == base && d == addr.disp)
+                    {
+                        self.tso_plain_loads += 1;
+                        self.addr_modes_fused += 1;
+                        self.ea_cse_hits += 1;
+                        self.emit(ldr_reg_idx(width, dst, hr, idx as u32, addr.scale > 1));
+                        return;
+                    }
+                }
                 let sh = match addr.scale {
                     2 => 1,
                     4 => 2,
