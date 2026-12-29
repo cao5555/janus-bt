@@ -1233,13 +1233,8 @@ impl X64Emitter {
                         if (i32::MIN as i64..=i32::MAX as i64).contains(&simm) {
                             let l_hr = self.load_guest_gpr(RCX, lhs, Width::B64);
                             let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
-                            if d_hr != l_hr {
-                                self.lea_disp(d_hr, l_hr, simm as i32);
-                            } else if simm >= 0 {
-                                self.add_r64_imm32(d_hr, simm as u32);
-                            } else {
-                                self.sub_r64_imm32(d_hr, (simm as i32).unsigned_abs());
-                            }
+                            // Always use LEA so non-flag ADD/SUB never clobbers EFLAGS across sched reordering.
+                            self.lea_disp(d_hr, l_hr, simm as i32);
                             if self.pinned_gpr(dst).is_none() {
                                 self.store_guest_gpr(dst, d_hr, Width::B64);
                             }
@@ -1560,11 +1555,7 @@ impl X64Emitter {
                     self.store_guest_gpr(dst, d_hr, width);
                 }
                 let b_hr2 = self.load_guest_gpr(RDX, base, Width::B64);
-                if delta >= 0 {
-                    self.add_r64_imm32(b_hr2, delta as u32);
-                } else {
-                    self.sub_r64_imm32(b_hr2, (delta as i32).unsigned_abs());
-                }
+                self.lea_disp(b_hr2, b_hr2, delta as i32); // flag-preserving post-index increment
                 if self.pinned_gpr(base).is_none() {
                     self.store_guest_gpr(base, b_hr2, Width::B64);
                 }
@@ -1578,11 +1569,7 @@ impl X64Emitter {
                 let s_hr = self.load_operand(RCX, src, width);
                 let b_hr = self.load_guest_gpr(RDX, base, Width::B64);
                 self.mov_store_mr(width, b_hr, 0, s_hr);
-                if delta >= 0 {
-                    self.add_r64_imm32(b_hr, delta as u32);
-                } else {
-                    self.sub_r64_imm32(b_hr, (delta as i32).unsigned_abs());
-                }
+                self.lea_disp(b_hr, b_hr, delta as i32); // flag-preserving post-index increment
                 if self.pinned_gpr(base).is_none() {
                     self.store_guest_gpr(base, b_hr, Width::B64);
                 }

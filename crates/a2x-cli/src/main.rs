@@ -7,7 +7,7 @@ use a2x_core::runtime::{EngineConfig, ExecutionEngine};
 use a2x_core::state::{
     CpuState, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP, SENTINEL_RETURN_VA,
 };
-use a2x_os::darwin_macho::MappedMachO;
+use a2x_os::darwin_macho::{run_macho_arm64, MappedMachO};
 use a2x_os::linux_elf::{LinuxSyscallHandler, MappedElf};
 use a2x_thunk::darwin_arm64::{
     collect_darwin_stub_thunks, darwin_arm64_thunk_count, lookup_darwin_arm64_thunk,
@@ -43,6 +43,7 @@ fn main() {
         "run" => cmd_run(&args[2..]),
         "macho-info" => cmd_macho_info(&args[2..]),
         "macho-audit" => cmd_macho_audit(&args[2..]),
+        "run-macho" => cmd_run_macho(&args[2..]),
         "-h" | "--help" => print_usage(),
         _ => cmd_run(&args[1..]),
     }
@@ -55,6 +56,7 @@ fn print_usage() {
     println!("  a2x bench [--iters N]");
     println!("  a2x macho-info <mach-o>");
     println!("  a2x macho-audit [--abi win64|sysv] [--avx2] <mach-o>");
+    println!("  a2x run-macho [--no-dfe] [--no-ibc] [--no-sched] <mach-o>");
     println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--no-sched] [--aot-cache <dir>] [--dump-ir] <elf>");
 }
 
@@ -646,6 +648,40 @@ fn cmd_macho_audit(args: &[String]) {
         bound.len(),
         mapped.macho.stubs.len()
     );
+}
+
+fn cmd_run_macho(args: &[String]) {
+    let mut enable_dfe = true;
+    let mut enable_ibc = true;
+    let mut enable_sched = true;
+    let mut path: Option<String> = None;
+
+    for arg in args {
+        match arg.as_str() {
+            "--no-dfe" => enable_dfe = false,
+            "--no-ibc" => enable_ibc = false,
+            "--no-sched" => enable_sched = false,
+            s => path = Some(s.to_string()),
+        }
+    }
+
+    let Some(path) = path else {
+        print_usage();
+        std::process::exit(2);
+    };
+    let data = fs::read(&path).expect("failed to read Mach-O");
+    let mapped = MappedMachO::from_bytes(&data).expect("failed to parse/map Mach-O");
+    let cfg = EngineConfig {
+        caps: TargetCaps::detect_host(),
+        enable_dfe,
+        enable_ibc,
+        enable_inline: true,
+        enable_sched,
+        count_ibc_hits: false,
+        aot_cache: None,
+    };
+    let rc = run_macho_arm64(&mapped, cfg).expect("Mach-O execution failed");
+    std::process::exit(rc as i32);
 }
 
 fn cmd_run(args: &[String]) {

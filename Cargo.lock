@@ -19,15 +19,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "a2x-ffi"
+version = "0.1.0"
+dependencies = [
+ "a2x-core",
+ "a2x-os",
+ "a2x-thunk",
+]
+
+[[package]]
 name = "a2x-os"
 version = "0.1.0"
 dependencies = [
  "a2x-core",
+ "a2x-thunk",
 ]
 
 [[package]]
 name = "a2x-thunk"
 version = "0.1.0"
+dependencies = [
+ "a2x-core",
+]
 
 [[package]]
 name = "iced-x86"

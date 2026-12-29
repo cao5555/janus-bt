@@ -5,6 +5,7 @@ members = [
     "crates/a2x-thunk",
     "crates/a2x-os",
     "crates/a2x-cli",
+    "crates/a2x-ffi",
 ]
 
 [workspace.package]

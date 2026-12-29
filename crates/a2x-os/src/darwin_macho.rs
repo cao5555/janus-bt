@@ -2,6 +2,16 @@
 //! 4 KiB-aligned memory mapper (`MappedMachO`) for `arm64`/`arm64e` guests.
 
 use a2x_core::ir::GuestArch;
+use a2x_core::runtime::EngineConfig;
+#[cfg(not(target_arch = "x86_64"))]
+use a2x_core::runtime::ExecutionEngine;
+use a2x_core::runtime::X86_64Runtime;
+use a2x_core::backend::X86HostAbi;
+use a2x_core::state::{
+    CpuState, EXIT_BRANCH, EXIT_HALT, EXIT_RETURN, SENTINEL_RETURN_VA,
+};
+#[cfg(not(target_arch = "x86_64"))]
+use a2x_core::state::{REG_RDI, REG_RSP};
 use a2x_thunk::darwin_arm64::{DARWIN_FAKE_STDERR, DARWIN_FAKE_STDOUT};
 use std::collections::HashMap;
 
@@ -521,6 +531,96 @@ fn parse_cstr(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).to_string()
 }
 
+/// Execute a mapped ARM64 Mach-O binary from `mapped.initial_pc` to `SENTINEL_RETURN_VA`.
+///
+/// - On native `x86_64` hosts (Windows x64 `reimsgo` / Linux x64), runs directly inside
+///   `X86_64Runtime`'s executable arena with inline IBC + hardware `CALL`/`RET` shadow RAS.
+/// - On `aarch64` hosts, runs the linked `x86_64` arena via portable round-trip execution
+///   (`ARM64 -> x86_64 -> ARM64`) with auto-bound Darwin `libSystem` thunks.
+pub fn run_macho_arm64(mapped: &MappedMachO, config: EngineConfig) -> Result<u64, String> {
+    let mut arm_st = CpuState::new(mapped.initial_pc, false);
+    arm_st.set_arm64_reg(30, SENTINEL_RETURN_VA);
+    arm_st.set_arm64_reg(31, mapped.initial_sp);
+    arm_st.tpidrro_el0 = mapped.tpidrro_el0;
+
+    let mapped_stubs = mapped.mapped_stubs();
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut rt = X86_64Runtime::new(config, X86HostAbi::host_default())?;
+        a2x_thunk::darwin_arm64::bind_darwin_stubs_to_x64_runtime(&mapped_stubs, &mut rt);
+        rt.run_arm64_native(mapped.image(), mapped.guest_base, &mut arm_st)?;
+        Ok(arm_st.arm64_reg(0))
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut rt = X86_64Runtime::new(config, X86HostAbi::SysV)?;
+        let thunks = a2x_thunk::darwin_arm64::collect_darwin_stub_thunks(&mapped_stubs);
+        a2x_thunk::darwin_arm64::bind_darwin_stubs_to_x64_runtime(&mapped_stubs, &mut rt);
+        arm_st.ibc_ptr = rt.ibc_mut_ptr();
+
+        let mut host_stack = vec![0u8; 128 * 1024];
+        let sp_off = 128 * 1024 - 128;
+        host_stack[sp_off..sp_off + 8].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+        let sp = unsafe { host_stack.as_mut_ptr().add(sp_off) } as u64;
+
+        let mut host_eng = ExecutionEngine::new(EngineConfig {
+            enable_sched: false,
+            count_ibc_hits: false,
+            ..EngineConfig::default()
+        });
+        let mut last_patches = 0usize;
+
+        for _ in 0..500_000usize {
+            let pc = arm_st.rip;
+            if pc == SENTINEL_RETURN_VA {
+                return Ok(arm_st.arm64_reg(0));
+            }
+            if let Some(&thunk) = thunks.get(&pc) {
+                thunk(&mut arm_st);
+                if arm_st.exit_reason == EXIT_HALT {
+                    return Err("guest called abort / __stack_chk_fail".to_string());
+                }
+                arm_st.rip = arm_st.arm64_reg(30);
+                continue;
+            }
+            let host_entry = rt.compile_and_link(mapped.image(), mapped.guest_base, pc)?;
+            if rt.direct_patches_applied != last_patches {
+                host_eng.reset_ibc();
+                last_patches = rt.direct_patches_applied;
+            }
+            let (arena_base, arena_used) = rt.arena_base_and_used();
+            let arena_slice = unsafe { std::slice::from_raw_parts(arena_base, arena_used) };
+
+            let mut host_st = CpuState::new(host_entry as u64, false);
+            host_st.regs[REG_RDI as usize] = (&mut arm_st as *mut CpuState) as u64;
+            host_st.regs[REG_RSP as usize] = sp;
+            host_eng.call_guest_fn(
+                arena_slice,
+                arena_base as u64,
+                GuestArch::X86_64,
+                &mut host_st,
+            )?;
+            match arm_st.exit_reason {
+                EXIT_RETURN => return Ok(arm_st.arm64_reg(0)),
+                EXIT_BRANCH => {
+                    if arm_st.rip == SENTINEL_RETURN_VA {
+                        return Ok(arm_st.arm64_reg(0));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "ARM64 Mach-O exited with reason={other} imm={} pc=0x{:x}",
+                        arm_st.exit_imm, arm_st.rip
+                    ));
+                }
+            }
+        }
+        Err("exceeded max ARM64 Mach-O transitions".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,5 +1047,19 @@ mod tests {
         st.set_arm64_reg(31, mapped.initial_sp);
         run_arm64_macho_fn_via_x86_64_roundtrip(&mapped, print_ms_va, &mut st, &thunks, &mut cache);
         assert_eq!(st.rip, 0xDEAD_BEEF_7777);
+    }
+
+    #[test]
+    fn test_run_macho_arm64_synthetic_entry() {
+        // Synthetic ARM64 Mach-O whose entry point returns 0x2A (42).
+        let mut buf = build_synthetic_macho64();
+        let insns: [u32; 2] = [0xD280_0540, 0xD65F_03C0]; // mov x0, #42; ret
+        for (i, w) in insns.iter().enumerate() {
+            buf[0x200 + i * 4..0x200 + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mapped = MappedMachO::from_bytes(&buf).unwrap();
+        let rc = run_macho_arm64(&mapped, EngineConfig::default())
+            .expect("synthetic run_macho_arm64 failed");
+        assert_eq!(rc, 42);
     }
 }

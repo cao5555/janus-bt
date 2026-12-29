@@ -60,6 +60,11 @@ void a2x_state_set_tpidrro_el0(A2xCpuState *state, uint64_t val);
 uint64_t a2x_state_get_rip(const A2xCpuState *state);
 uint32_t a2x_state_get_exit_reason(const A2xCpuState *state);
 
+/* High-level Darwin ARM64 Mach-O runner & thunk inventory (liba2x_ffi). */
+size_t a2x_darwin_thunk_count(void);
+int32_t a2x_run_macho_arm64_bytes(const uint8_t *data, size_t len, uint64_t *out_exit_code);
+int32_t a2x_run_macho_arm64_file(const uint8_t *path_utf8, size_t path_len, uint64_t *out_exit_code);
+
 #ifdef __cplusplus
 }
 #endif

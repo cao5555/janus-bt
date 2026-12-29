@@ -4,7 +4,8 @@
 //! (e.g., 2x SGEMM) can hoist independent loads ahead of multiply-add latency chains.
 
 use crate::ir::{
-    FpBinOp, IrInst, IrRegion, MemAddr, Operand, SegBase, SimdElem, Width, XmmSrc,
+    AluBinOp, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, Operand, SegBase, SimdElem, Width,
+    XmmSrc,
 };
 use crate::state::{REG_RAX, REG_RDX, REG_RSP};
 use std::cmp::Reverse;
@@ -64,8 +65,10 @@ struct SchedItem {
 
 pub fn schedule_region(region: &mut IrRegion) -> SchedStats {
     let mut stats = SchedStats::default();
+    // On ARM64 -> x86_64, non-flag guest ops lowered to x86 ALU/IMUL/shift/loop clobber EFLAGS.
+    let x86_host_flags = region.arch == GuestArch::Arm64;
     for bb in &mut region.blocks {
-        let reordered = schedule_block(&mut bb.insts);
+        let reordered = schedule_block(&mut bb.insts, x86_host_flags);
         if reordered > 0 {
             stats.blocks_scheduled += 1;
             stats.insts_reordered += reordered;
@@ -90,7 +93,7 @@ fn is_barrier(inst: &IrInst) -> bool {
     )
 }
 
-fn schedule_block(insts: &mut Vec<IrInst>) -> usize {
+fn schedule_block(insts: &mut Vec<IrInst>, x86_host_flags: bool) -> usize {
     if insts.len() < 3 {
         return 0;
     }
@@ -104,7 +107,7 @@ fn schedule_block(insts: &mut Vec<IrInst>) -> usize {
             return;
         }
         if seg.len() >= 3 {
-            let (order, moved) = list_schedule_segment(seg);
+            let (order, moved) = list_schedule_segment(seg, x86_host_flags);
             *total += moved;
             for idx in order {
                 for pc in seg[idx].pcs.drain(..) {
@@ -776,9 +779,69 @@ fn mem_disjoint(a: Option<(u8, u32, i32, u8)>, b: Option<(u8, u32, i32, u8)>) ->
     false
 }
 
-fn list_schedule_segment(seg: &[SchedItem]) -> (Vec<usize>, usize) {
+fn x86_lowering_clobbers_flags(inst: &IrInst) -> bool {
+    match *inst {
+        // Guaranteed EFLAGS-clean under X86_64Backend:
+        IrInst::Nop
+        | IrInst::GuestPc(_)
+        | IrInst::Mov { src: Operand::Reg(_) | Operand::Imm(_), .. }
+        | IrInst::LoadPostIdx { .. }
+        | IrInst::StorePostIdx { .. }
+        | IrInst::CondSelect { .. }
+        | IrInst::CMov { .. }
+        | IrInst::SetCc { .. }
+        | IrInst::XmmMov { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmConst { .. }
+        | IrInst::XmmFpBin { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmFpBin3 { .. }
+        | IrInst::XmmIntBin { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmIntBin3 { .. }
+        | IrInst::XmmBit { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmBit3 { .. }
+        | IrInst::XmmFma { .. }
+        | IrInst::XmmSqrt { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmPshufd { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmCmpEq { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmCmpEqZero { .. }
+        | IrInst::XmmZeroExt { .. }
+        | IrInst::XmmPairAddU64 { .. }
+        | IrInst::XmmCvtIntToFpPacked { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmShiftImm { .. }
+        | IrInst::XmmNarrowU32ToU16 { .. }
+        | IrInst::XmmAddWidenU16 { .. }
+        | IrInst::CvtIntToFp { .. }
+        | IrInst::CvtFpToInt { .. }
+        | IrInst::CvtFpToFp { .. }
+        | IrInst::GprToXmm { .. }
+        | IrInst::XmmToGpr { .. }
+        | IrInst::ReadSysReg { .. } => false,
+        IrInst::Alu3 {
+            op: AluBinOp::Add,
+            rhs: Operand::Imm(imm),
+            width: Width::B64,
+            set_flags: false,
+            ..
+        } => {
+            let s = imm as i64;
+            !(i32::MIN as i64..=i32::MAX as i64).contains(&s)
+        }
+        // Any MemAddr (emit_addr emits add/sub/shl), ALU, IMUL, shift, bswap, TBL, etc.:
+        _ => true,
+    }
+}
+
+fn list_schedule_segment(seg: &[SchedItem], x86_host_flags: bool) -> (Vec<usize>, usize) {
     let n = seg.len();
-    let effs: Vec<InstEffects> = seg.iter().map(|it| effects_of(&it.inst)).collect();
+    let effs: Vec<InstEffects> = seg
+        .iter()
+        .map(|it| {
+            let mut e = effects_of(&it.inst);
+            if x86_host_flags && x86_lowering_clobbers_flags(&it.inst) {
+                e.flags_write = true;
+            }
+            e
+        })
+        .collect();
 
     // Versioned base GPR tracking for sound alias disambiguation.
     let mut gpr_ver = [0u32; 32];
