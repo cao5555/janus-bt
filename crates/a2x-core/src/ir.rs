@@ -327,6 +327,25 @@ pub enum IrInst {
         src_reg: u8,
         width: Width,
     },
+    LoadPostIdx {
+        dst: u8,
+        base: u8,
+        delta: i16,
+        width: Width,
+    },
+    StorePostIdx {
+        base: u8,
+        src: Operand,
+        delta: i16,
+        width: Width,
+    },
+    Madd {
+        dst: u8,
+        mul_lhs: u8,
+        mul_rhs: u8,
+        addend: u8,
+        width: Width,
+    },
     Fence,
     Nop,
 }
@@ -338,6 +357,13 @@ pub enum Terminator {
     },
     CondBranch {
         cc: CondCode,
+        target: usize,
+        fallthrough: usize,
+    },
+    CbzBranch {
+        reg: u8,
+        is_nz: bool,
+        is64: bool,
         target: usize,
         fallthrough: usize,
     },

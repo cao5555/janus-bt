@@ -14,7 +14,7 @@
 //! - `X21`     : Scratch 3 (for memory-ALU / div / cmov)
 //! - `X29/X30` : Frame pointer / Link register
 
-use crate::backend::{CompiledCode, HostBackend};
+use crate::backend::{CompileOpts, CompiledCode, HostBackend};
 use crate::caps::TargetCaps;
 use crate::ir::{
     AluBinOp, CondCode, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand,
@@ -39,12 +39,6 @@ const SP: u32 = 31;
 /// IBC entries jump straight to `host_base + BODY_ENTRY_OFFSET`.
 pub const BODY_ENTRY_OFFSET: usize = 24 * 4;
 
-enum FixupKind {
-    B,
-    BCond(u32),
-    Cbz(u32),
-}
-
 struct Fixup {
     word_idx: usize,
     target_bb: usize,
@@ -60,11 +54,26 @@ pub struct Arm64Backend;
 
 impl HostBackend for Arm64Backend {
     fn compile(&self, region: &IrRegion, caps: TargetCaps) -> Result<CompiledCode, String> {
+        self.compile_with_opts(
+            region,
+            CompileOpts {
+                caps,
+                count_ibc_hits: true,
+            },
+        )
+    }
+}
+
+impl Arm64Backend {
+    pub fn compile_with_opts(&self, region: &IrRegion, opts: CompileOpts) -> Result<CompiledCode, String> {
+        let caps = opts.caps;
         let mut em = Emitter {
             words: Vec::with_capacity(320),
             side_table: Vec::new(),
             tso_plain_loads: 0,
             ordered_loads: 0,
+            addr_modes_fused: 0,
+            imm_shifts_emitted: 0,
         };
 
         // --- Prologue (24 words = 96 bytes = BODY_ENTRY_OFFSET) ---
@@ -192,6 +201,23 @@ impl HostBackend for Arm64Backend {
                                 em.emit(ins);
                                 continue;
                             }
+                            // 1-instruction immediate shift folding via UBFM / SBFM when flags are dead.
+                            if !set_flags && matches!(op, AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar) {
+                                let bits = if is64 { 64u32 } else { 32u32 };
+                                let s = (imm as u32) & (bits - 1);
+                                if s == 0 {
+                                    continue;
+                                }
+                                let ins = match op {
+                                    AluBinOp::Shl => ubfm(is64, d, d, bits - s, bits - 1 - s),
+                                    AluBinOp::Shr => ubfm(is64, d, d, s, bits - 1),
+                                    AluBinOp::Sar => sbfm(is64, d, d, s, bits - 1),
+                                    _ => unreachable!(),
+                                };
+                                em.imm_shifts_emitted += 1;
+                                em.emit(ins);
+                                continue;
+                            }
                         }
                         let rhs = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
                         em.emit_alu(op, is64, set_flags, d, d, rhs);
@@ -298,8 +324,7 @@ impl HostBackend for Arm64Backend {
                         width,
                         order,
                     } => {
-                        em.emit_addr(SCR0, addr);
-                        em.emit_load_from(dst as u32, SCR0, width, order, caps);
+                        em.emit_load_mem(dst as u32, addr, width, order, caps);
                     }
                     IrInst::Store {
                         addr,
@@ -307,9 +332,43 @@ impl HostBackend for Arm64Backend {
                         width,
                         order,
                     } => {
-                        em.emit_addr(SCR0, addr);
                         let val_reg = em.load_operand(SCR1, src, width, order, caps);
-                        em.emit_store_to(val_reg, SCR0, width, order, caps);
+                        em.emit_store_mem(val_reg, addr, width, order, caps);
+                    }
+                    IrInst::LoadPostIdx {
+                        dst,
+                        base,
+                        delta,
+                        width,
+                    } => {
+                        em.tso_plain_loads += 1;
+                        em.addr_modes_fused += 1;
+                        em.emit(ldr_post_idx(width, dst as u32, base as u32, delta));
+                    }
+                    IrInst::StorePostIdx {
+                        base,
+                        src,
+                        delta,
+                        width,
+                    } => {
+                        let val_reg = em.load_operand(SCR1, src, width, MemOrder::Tso, caps);
+                        em.addr_modes_fused += 1;
+                        em.emit(str_post_idx(width, val_reg, base as u32, delta));
+                    }
+                    IrInst::Madd {
+                        dst,
+                        mul_lhs,
+                        mul_rhs,
+                        addend,
+                        width,
+                    } => {
+                        em.emit(madd_reg(
+                            width.is_64(),
+                            dst as u32,
+                            mul_lhs as u32,
+                            mul_rhs as u32,
+                            addend as u32,
+                        ));
                     }
                     IrInst::Push { src, width } => {
                         let rsp = REG_RSP as u32;
@@ -596,6 +655,34 @@ impl HostBackend for Arm64Backend {
                         });
                     }
                 }
+                Terminator::CbzBranch {
+                    reg,
+                    is_nz,
+                    is64,
+                    target,
+                    fallthrough,
+                } => {
+                    let wi = em.words.len();
+                    em.emit(0x3400_0000);
+                    fixups.push(Fixup {
+                        word_idx: wi,
+                        target_bb: target,
+                        kind: FixupKind::CbzCond {
+                            rn: reg as u32,
+                            is_nz,
+                            is64,
+                        },
+                    });
+                    if fallthrough != idx + 1 {
+                        let wf = em.words.len();
+                        em.emit(0x1400_0000);
+                        fixups.push(Fixup {
+                            word_idx: wf,
+                            target_bb: fallthrough,
+                            kind: FixupKind::B,
+                        });
+                    }
+                }
                 Terminator::DirectBranchExt { target_va } => {
                     em.emit_mov_imm64(SCR0, target_va);
                     let wi = em.words.len();
@@ -668,10 +755,12 @@ impl HostBackend for Arm64Backend {
         em.emit(sub_reg(true, true, XZR, SCR2, SCR0)); // cmp entry.guest_rip, target
         let wi_miss_ibc = em.words.len();
         em.emit(0x5400_0000); // b.ne ibc_miss
-        // IBC hit: increment hit counter and BR directly into target body_entry!
-        em.emit(ldr_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
-        em.emit(add_imm12(true, false, SCR2, SCR2, 1));
-        em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+        // IBC hit: optional counter + direct BR into target body_entry (zero writes when count_ibc_hits=false!).
+        if opts.count_ibc_hits {
+            em.emit(ldr_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+            em.emit(add_imm12(true, false, SCR2, SCR2, 1));
+            em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+        }
         em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8)); // entry.host_ptr
         em.emit(br_reg(SCR1));
 
@@ -738,8 +827,17 @@ impl HostBackend for Arm64Backend {
             side_table: em.side_table,
             tso_plain_loads: em.tso_plain_loads,
             ordered_loads: em.ordered_loads,
+            addr_modes_fused: em.addr_modes_fused,
+            imm_shifts_emitted: em.imm_shifts_emitted,
         })
     }
+}
+
+enum FixupKind {
+    B,
+    BCond(u32),
+    Cbz(u32),
+    CbzCond { rn: u32, is_nz: bool, is64: bool },
 }
 
 fn encode_branch(kind: FixupKind, rel_words: isize) -> u32 {
@@ -747,6 +845,9 @@ fn encode_branch(kind: FixupKind, rel_words: isize) -> u32 {
         FixupKind::B => 0x1400_0000 | ((rel_words as u32) & 0x03FF_FFFF),
         FixupKind::BCond(cond) => 0x5400_0000 | (((rel_words as u32) & 0x0007_FFFF) << 5) | cond,
         FixupKind::Cbz(rn) => 0xB400_0000 | (((rel_words as u32) & 0x0007_FFFF) << 5) | rn,
+        FixupKind::CbzCond { rn, is_nz, is64 } => {
+            sf(is64) | 0x3400_0000 | ((is_nz as u32) << 24) | (((rel_words as u32) & 0x0007_FFFF) << 5) | rn
+        }
     }
 }
 
@@ -755,6 +856,8 @@ struct Emitter {
     side_table: Vec<SideTableEntry>,
     tso_plain_loads: usize,
     ordered_loads: usize,
+    addr_modes_fused: usize,
+    imm_shifts_emitted: usize,
 }
 
 impl Emitter {
@@ -844,6 +947,75 @@ impl Emitter {
                 scratch
             }
         }
+    }
+
+    fn emit_load_mem(&mut self, dst: u32, addr: MemAddr, width: Width, order: MemOrder, caps: TargetCaps) {
+        let use_acquire = match order {
+            MemOrder::Acquire | MemOrder::SeqCst => true,
+            MemOrder::Tso => !caps.has_tso,
+            MemOrder::Relaxed | MemOrder::Release => false,
+        };
+        if !use_acquire && addr.seg == SegBase::None && addr.abs_base.is_none() {
+            if let (Some(base), None) = (addr.base, addr.index) {
+                let bytes = width.bytes() as i32;
+                if addr.disp >= 0 && addr.disp % bytes == 0 && (addr.disp / bytes) <= 4095 {
+                    self.tso_plain_loads += 1;
+                    self.addr_modes_fused += 1;
+                    self.emit(ldr_uimm(width, dst, base as u32, addr.disp as u32));
+                    return;
+                }
+                if (-256..=255).contains(&addr.disp) {
+                    self.tso_plain_loads += 1;
+                    self.addr_modes_fused += 1;
+                    self.emit(ldur(width, dst, base as u32, addr.disp));
+                    return;
+                }
+            }
+            if let (Some(base), Some(idx), 0) = (addr.base, addr.index, addr.disp) {
+                if addr.scale == 1 || addr.scale as u32 == width.bytes() {
+                    let s_bit = addr.scale > 1 && addr.scale as u32 == width.bytes();
+                    self.tso_plain_loads += 1;
+                    self.addr_modes_fused += 1;
+                    self.emit(ldr_reg_idx(width, dst, base as u32, idx as u32, s_bit));
+                    return;
+                }
+            }
+        }
+        self.emit_addr(SCR0, addr);
+        self.emit_load_from(dst, SCR0, width, order, caps);
+    }
+
+    fn emit_store_mem(&mut self, val_reg: u32, addr: MemAddr, width: Width, order: MemOrder, caps: TargetCaps) {
+        let use_release = match order {
+            MemOrder::Release | MemOrder::SeqCst => true,
+            MemOrder::Tso => !caps.has_tso,
+            MemOrder::Relaxed | MemOrder::Acquire => false,
+        };
+        if !use_release && addr.seg == SegBase::None && addr.abs_base.is_none() {
+            if let (Some(base), None) = (addr.base, addr.index) {
+                let bytes = width.bytes() as i32;
+                if addr.disp >= 0 && addr.disp % bytes == 0 && (addr.disp / bytes) <= 4095 {
+                    self.addr_modes_fused += 1;
+                    self.emit(str_uimm(width, val_reg, base as u32, addr.disp as u32));
+                    return;
+                }
+                if (-256..=255).contains(&addr.disp) {
+                    self.addr_modes_fused += 1;
+                    self.emit(stur(width, val_reg, base as u32, addr.disp));
+                    return;
+                }
+            }
+            if let (Some(base), Some(idx), 0) = (addr.base, addr.index, addr.disp) {
+                if addr.scale == 1 || addr.scale as u32 == width.bytes() {
+                    let s_bit = addr.scale > 1 && addr.scale as u32 == width.bytes();
+                    self.addr_modes_fused += 1;
+                    self.emit(str_reg_idx(width, val_reg, base as u32, idx as u32, s_bit));
+                    return;
+                }
+            }
+        }
+        self.emit_addr(SCR0, addr);
+        self.emit_store_to(val_reg, SCR0, width, order, caps);
     }
 
     fn emit_load_from(&mut self, dst: u32, addr_reg: u32, width: Width, order: MemOrder, caps: TargetCaps) {
@@ -1238,4 +1410,32 @@ fn casal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
 
 fn ldaddal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (size_bits(w) << 30) | 0x38E0_0000 | (rs << 16) | (rn << 5) | rt
+}
+
+fn ldur(w: Width, rt: u32, rn: u32, simm9: i32) -> u32 {
+    (size_bits(w) << 30) | 0x3840_0000 | (((simm9 as u32) & 0x1FF) << 12) | (rn << 5) | rt
+}
+
+fn stur(w: Width, rt: u32, rn: u32, simm9: i32) -> u32 {
+    (size_bits(w) << 30) | 0x3800_0000 | (((simm9 as u32) & 0x1FF) << 12) | (rn << 5) | rt
+}
+
+fn ldr_post_idx(w: Width, rt: u32, rn: u32, simm9: i16) -> u32 {
+    (size_bits(w) << 30) | 0x3840_0400 | (((simm9 as i32 as u32) & 0x1FF) << 12) | (rn << 5) | rt
+}
+
+fn str_post_idx(w: Width, rt: u32, rn: u32, simm9: i16) -> u32 {
+    (size_bits(w) << 30) | 0x3800_0400 | (((simm9 as i32 as u32) & 0x1FF) << 12) | (rn << 5) | rt
+}
+
+fn ldr_reg_idx(w: Width, rt: u32, rn: u32, rm: u32, scaled: bool) -> u32 {
+    (size_bits(w) << 30) | 0x3860_6800 | (rm << 16) | ((scaled as u32) << 12) | (rn << 5) | rt
+}
+
+fn str_reg_idx(w: Width, rt: u32, rn: u32, rm: u32, scaled: bool) -> u32 {
+    (size_bits(w) << 30) | 0x3820_6800 | (rm << 16) | ((scaled as u32) << 12) | (rn << 5) | rt
+}
+
+fn madd_reg(is64: bool, rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    sf(is64) | 0x1B00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
 }

@@ -10,6 +10,14 @@ pub struct CompiledCode {
     pub side_table: Vec<SideTableEntry>,
     pub tso_plain_loads: usize,
     pub ordered_loads: usize,
+    pub addr_modes_fused: usize,
+    pub imm_shifts_emitted: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CompileOpts {
+    pub caps: TargetCaps,
+    pub count_ibc_hits: bool,
 }
 
 pub trait HostBackend {

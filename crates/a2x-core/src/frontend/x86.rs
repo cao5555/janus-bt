@@ -24,6 +24,20 @@ impl GuestFrontend for X86Frontend {
         entry_va: u64,
         arch: GuestArch,
     ) -> Result<IrRegion, String> {
+        Ok(self.lift_region_with_opts(code, base_va, entry_va, arch, false)?.0)
+    }
+}
+
+impl X86Frontend {
+    pub fn lift_region_with_opts(
+        &self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+        arch: GuestArch,
+        enable_inline: bool,
+    ) -> Result<(IrRegion, usize), String> {
+        let mut inlined_calls = 0usize;
         let bitness = match arch {
             GuestArch::X86_64 => 64,
             GuestArch::I386 => 32,
@@ -81,9 +95,21 @@ impl GuestFrontend for X86Frontend {
                         }
                         break;
                     }
-                    // Keep CALL targets as separate regions so they chain cleanly through IBC.
-                    Mnemonic::Call
-                    | Mnemonic::Ret
+                    // Keep CALL targets as separate regions for IBC, except safe small leaf helpers when inlining is enabled.
+                    Mnemonic::Call => {
+                        if enable_inline && is_near_branch(inst.op_kind(0)) {
+                            let target = inst.near_branch_target();
+                            if is_safe_leaf_callee(code, base_va, end_va, target, bitness) {
+                                va = next_va;
+                                if leaders.contains(&va) {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    Mnemonic::Ret
                     | Mnemonic::Syscall
                     | Mnemonic::Int
                     | Mnemonic::Hlt
@@ -389,6 +415,21 @@ impl GuestFrontend for X86Frontend {
                         break;
                     }
                     Mnemonic::Call => {
+                        if enable_inline && is_near_branch(inst.op_kind(0)) {
+                            let target_va = inst.near_branch_target();
+                            if let Some(leaf_insts) =
+                                try_lift_leaf_callee(code, base_va, end_va, target_va, bitness, ptr_w)
+                            {
+                                insts.extend(leaf_insts);
+                                inlined_calls += 1;
+                                va = next_va;
+                                if let Some(&next_bb) = va_to_id.get(&va) {
+                                    term = Terminator::Branch { target: next_bb };
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
                         insts.push(IrInst::Push {
                             src: Operand::Imm(next_va),
                             width: ptr_w,
@@ -651,12 +692,106 @@ impl GuestFrontend for X86Frontend {
             });
         }
 
-        Ok(IrRegion {
-            arch,
-            entry_va,
-            blocks,
-        })
+        Ok((
+            IrRegion {
+                arch,
+                entry_va,
+                blocks,
+            },
+            inlined_calls,
+        ))
     }
+}
+
+fn is_safe_leaf_callee(code: &[u8], base_va: u64, end_va: u64, target_va: u64, bitness: u32) -> bool {
+    let ptr_w = if bitness == 64 { Width::B64 } else { Width::B32 };
+    try_lift_leaf_callee(code, base_va, end_va, target_va, bitness, ptr_w).is_some()
+}
+
+fn try_lift_leaf_callee(
+    code: &[u8],
+    base_va: u64,
+    end_va: u64,
+    target_va: u64,
+    bitness: u32,
+    _ptr_w: Width,
+) -> Option<Vec<IrInst>> {
+    if target_va < base_va || target_va >= end_va {
+        return None;
+    }
+    let mut va = target_va;
+    let mut out = Vec::new();
+    for _ in 0..24 {
+        if va < base_va || va >= end_va {
+            return None;
+        }
+        let off = (va - base_va) as usize;
+        let mut dec = Decoder::with_ip(bitness, &code[off..], va, DecoderOptions::NONE);
+        let inst = dec.decode();
+        if inst.is_invalid() {
+            return None;
+        }
+        let m = inst.mnemonic();
+        if m == Mnemonic::Ret {
+            return Some(out);
+        }
+        if mnemonic_to_cc(m).is_some()
+            || matches!(
+                m,
+                Mnemonic::Call
+                    | Mnemonic::Jmp
+                    | Mnemonic::Push
+                    | Mnemonic::Pop
+                    | Mnemonic::Leave
+                    | Mnemonic::Syscall
+                    | Mnemonic::Int
+                    | Mnemonic::Hlt
+                    | Mnemonic::Ud2
+            )
+        {
+            return None;
+        }
+        // Reject leaf helpers that write RSP.
+        if inst.op_count() > 0 && inst.op_kind(0) == OpKind::Register {
+            if matches!(inst.op_register(0), Register::RSP | Register::ESP) {
+                return None;
+            }
+        }
+        let before_len = out.len();
+        out.push(IrInst::GuestPc(va));
+        let ok = match m {
+            Mnemonic::Nop => true,
+            Mnemonic::Mov => lift_mov(&inst, &mut out).is_ok(),
+            Mnemonic::Add => lift_alu(&inst, AluBinOp::Add, &mut out, true).is_ok(),
+            Mnemonic::Sub => lift_alu(&inst, AluBinOp::Sub, &mut out, true).is_ok(),
+            Mnemonic::Imul => lift_imul(&inst, &mut out).is_ok(),
+            Mnemonic::And => lift_alu(&inst, AluBinOp::And, &mut out, true).is_ok(),
+            Mnemonic::Or => lift_alu(&inst, AluBinOp::Or, &mut out, true).is_ok(),
+            Mnemonic::Xor => lift_alu(&inst, AluBinOp::Xor, &mut out, true).is_ok(),
+            Mnemonic::Shl | Mnemonic::Sal => lift_alu(&inst, AluBinOp::Shl, &mut out, true).is_ok(),
+            Mnemonic::Shr => lift_alu(&inst, AluBinOp::Shr, &mut out, true).is_ok(),
+            Mnemonic::Sar => lift_alu(&inst, AluBinOp::Sar, &mut out, true).is_ok(),
+            Mnemonic::Lea => {
+                if let (Ok(dst), Ok(addr)) = (reg_index(inst.op_register(0)), extract_mem_addr(&inst)) {
+                    out.push(IrInst::Lea {
+                        dst,
+                        addr,
+                        width: reg_width(inst.op_register(0)),
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !ok {
+            out.truncate(before_len);
+            return None;
+        }
+        va = inst.next_ip();
+    }
+    None
 }
 
 fn is_near_branch(k: OpKind) -> bool {

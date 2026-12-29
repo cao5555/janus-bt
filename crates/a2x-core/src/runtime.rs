@@ -2,14 +2,14 @@
 //! persistent region registry, inline ARM64 IBC, and `Side-Table`.
 
 use crate::backend::arm64::{Arm64Backend, BODY_ENTRY_OFFSET};
-use crate::backend::HostBackend;
+use crate::backend::CompileOpts;
 use crate::cache::{AotCache, CachedArtifact};
 use crate::caps::TargetCaps;
 use crate::frontend::x86::X86Frontend;
 use crate::frontend::GuestFrontend;
 use crate::ir::{GuestArch, IrRegion, SideTableEntry};
 use crate::jit_mem::JitMemory;
-use crate::opt::{optimize_region, OptStats};
+use crate::opt::{optimize_region_with_caps, OptStats};
 use crate::state::{
     CpuState, IbcEntry, EXIT_BRANCH, EXIT_INT, EXIT_RETURN, EXIT_SYSCALL, IBC_MASK, IBC_SIZE,
     SENTINEL_RETURN_VA, SENTINEL_RETURN_VA_32,
@@ -30,6 +30,8 @@ pub struct CompiledRegion {
     pub cache_hit: bool,
     pub tso_plain_loads: usize,
     pub ordered_loads: usize,
+    pub addr_modes_fused: usize,
+    pub imm_shifts_emitted: usize,
 }
 
 impl CompiledRegion {
@@ -61,6 +63,8 @@ pub struct EngineConfig {
     pub caps: TargetCaps,
     pub enable_dfe: bool,
     pub enable_ibc: bool,
+    pub enable_inline: bool,
+    pub count_ibc_hits: bool,
     pub aot_cache: Option<AotCache>,
 }
 
@@ -70,6 +74,8 @@ impl Default for EngineConfig {
             caps: TargetCaps::detect_host(),
             enable_dfe: true,
             enable_ibc: true,
+            enable_inline: true,
+            count_ibc_hits: true,
             aot_cache: None,
         }
     }
@@ -126,17 +132,38 @@ impl ExecutionEngine {
                     opt_stats: OptStats {
                         flags_before: hit.flags_before as usize,
                         flags_eliminated: hit.flags_eliminated as usize,
+                        ..OptStats::default()
                     },
                     cache_hit: true,
                     tso_plain_loads: 0,
                     ordered_loads: 0,
+                    addr_modes_fused: 0,
+                    imm_shifts_emitted: 0,
                 });
             }
         }
 
-        let mut region = self.lift(code, base_va, entry_va, arch)?;
-        let opt_stats = optimize_region(&mut region, self.config.enable_dfe);
-        let compiled = Arm64Backend.compile(&region, self.config.caps)?;
+        let (mut region, inlined_calls) = X86Frontend.lift_region_with_opts(
+            code,
+            base_va,
+            entry_va,
+            arch,
+            self.config.enable_inline && self.config.enable_dfe,
+        )?;
+        let mut opt_stats = optimize_region_with_caps(
+            &mut region,
+            self.config.enable_dfe,
+            self.config.caps.has_tso,
+        );
+        opt_stats.inlined_calls = inlined_calls;
+        let compiled = Arm64Backend.compile_with_opts(
+            &region,
+            CompileOpts {
+                caps: self.config.caps,
+                count_ibc_hits: self.config.count_ibc_hits,
+            },
+        )?;
+        opt_stats.addr_modes_fused = compiled.addr_modes_fused;
 
         if let Some(cache) = self.config.aot_cache.as_mut() {
             let art = CachedArtifact {
@@ -157,6 +184,8 @@ impl ExecutionEngine {
             cache_hit: false,
             tso_plain_loads: compiled.tso_plain_loads,
             ordered_loads: compiled.ordered_loads,
+            addr_modes_fused: compiled.addr_modes_fused,
+            imm_shifts_emitted: compiled.imm_shifts_emitted,
         })
     }
 

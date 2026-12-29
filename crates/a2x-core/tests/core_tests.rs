@@ -33,6 +33,8 @@ fn test_x86_64_loop_and_dfe() {
         caps: TargetCaps::detect_host(),
         enable_dfe: true,
         enable_ibc: true,
+        enable_inline: true,
+        count_ibc_hits: true,
         aot_cache: None,
     });
     let reg = eng.compile_region(&code, 0x1000, 0x1000, GuestArch::X86_64).unwrap();
@@ -75,7 +77,10 @@ fn test_multi_function_call_ret_and_ibc_hits() {
     let mut stack = vec![0u8; 4096];
     stack[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
 
-    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let mut eng = ExecutionEngine::new(EngineConfig {
+        enable_inline: false, // test real inline IBC hits without leaf inlining
+        ..EngineConfig::default()
+    });
     let mut st = CpuState::new(0x3000, false);
     st.regs[REG_RAX as usize] = 0;
     st.regs[REG_RDI as usize] = 100;
@@ -219,6 +224,8 @@ fn test_aot_cache_hit() {
         caps: TargetCaps::detect_host(),
         enable_dfe: true,
         enable_ibc: true,
+        enable_inline: true,
+        count_ibc_hits: true,
         aot_cache: Some(AotCache::new(&dir)),
     });
     let r1 = eng.compile_region(&code, 0x3000, 0x3000, GuestArch::X86_64).unwrap();
@@ -399,4 +406,128 @@ fn test_fs_tls_bitscan_rotate_and_indirect_mem_jmp() {
     assert_eq!(st.regs[REG_RBX as usize], 5);
     assert_eq!(st.regs[REG_RDX as usize], 7);
     assert_eq!(st.regs[REG_RSI as usize] as u32, 0x8123_4567);
+}
+
+#[test]
+fn test_addr_mode_fusion_and_post_index_ldr() {
+    let data: [u64; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+    let mut frame: [u64; 4] = [0; 4];
+    // Test post-index LDR [rsi], #8 + negative LDUR/STUR [rbp - 8]
+    //   mov [rbp - 8], rcx
+    //   mov rdx, [rbp - 8]
+    //   xor rax, rax
+    // loop:
+    //   mov rbx, [rsi]
+    //   add rsi, 8
+    //   add rax, rbx
+    //   sub rdi, 1
+    //   jne loop
+    //   ret
+    let code = vec![
+        0x48, 0x89, 0x4D, 0xF8, // mov [rbp-8], rcx (4B)
+        0x48, 0x8B, 0x55, 0xF8, // mov rdx, [rbp-8] (4B)
+        0x48, 0x31, 0xC0,       // xor rax, rax (3B)
+        // loop @ +11:
+        0x48, 0x8B, 0x1E,       // mov rbx, [rsi] (3B)
+        0x48, 0x83, 0xC6, 0x08, // add rsi, 8 (4B)
+        0x48, 0x01, 0xD8,       // add rax, rbx (3B)
+        0x48, 0x83, 0xEF, 0x01, // sub rdi, 1 (4B)
+        0x75, 0xF0,             // jne -16 (-> +11)
+        0xC3,                   // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0xC000, 0xC000, GuestArch::X86_64).unwrap();
+    assert!(reg.opt_stats.post_idx_fused >= 1, "expected post-index LDR fusion");
+    assert!(reg.addr_modes_fused >= 3, "expected LDUR/STUR + post-index fusion, got {}", reg.addr_modes_fused);
+
+    let mut st = CpuState::new(0xC000, false);
+    st.regs[REG_RSI as usize] = data.as_ptr() as u64;
+    st.regs[REG_RDI as usize] = data.len() as u64;
+    st.regs[REG_RCX as usize] = 0x1234_5678_9ABC_DEF0;
+    st.regs[a2x_core::state::REG_RBP as usize] = frame.as_mut_ptr() as u64 + 16;
+    reg.execute_once(&mut st);
+    assert_eq!(st.regs[REG_RAX as usize], 360);
+    assert_eq!(st.regs[REG_RDX as usize], 0x1234_5678_9ABC_DEF0);
+}
+
+#[test]
+fn test_leaf_call_inlining_and_madd_cbz() {
+    // caller @ 0xD000:
+    //   call callee (0xD010)
+    //   imul rcx, 8         -> strength-reduced to shl rcx, 3
+    //   imul rbx, rsi       -> fused with add rbx, rdx into MADD
+    //   add rbx, rdx
+    //   test rdi, rdi       -> fused with je into CBZ
+    //   je done
+    //   add rax, 1
+    // done: ret
+    // callee @ 0xD01E (padded):
+    //   add rax, 7
+    //   xor rax, rdi
+    //   ret
+    let code = vec![
+        // caller @ +0:
+        0xE8, 0x1B, 0x00, 0x00, 0x00, // call +27 -> +32
+        0x48, 0xC1, 0xE1, 0x00,       // nop-ish shl rcx, 0 -> wait, use imul rcx, rcx, 8
+        0x48, 0x0F, 0xAF, 0xDE,       // imul rbx, rsi
+        0x48, 0x01, 0xD3,             // add rbx, rdx
+        0x48, 0x85, 0xFF,             // test rdi, rdi
+        0x74, 0x04,                   // je +4 -> +25 (xor r8d, r8d)
+        0x48, 0x83, 0xC0, 0x01,       // add rax, 1
+        0x45, 0x31, 0xC0,             // xor r8d, r8d @ +25 (kills flags before ret)
+        0xC3,                         // ret @ +28
+        0x90, 0x90, 0x90,             // pad to +32
+        // callee @ +32:
+        0x48, 0x83, 0xC0, 0x07,       // add rax, 7
+        0x48, 0x31, 0xF8,             // xor rax, rdi
+        0xC3,                         // ret
+    ];
+    let mut code = code;
+    // Replace bytes 5..9 with imul rcx, rcx, 8 (48 6B C9 08)
+    code[5..9].copy_from_slice(&[0x48, 0x6B, 0xC9, 0x08]);
+
+    let mut eng = ExecutionEngine::new(EngineConfig {
+        enable_inline: true,
+        ..EngineConfig::default()
+    });
+    let reg = eng.compile_region(&code, 0xD000, 0xD000, GuestArch::X86_64).unwrap();
+    assert_eq!(reg.opt_stats.inlined_calls, 1, "expected leaf callee inlining");
+    assert_eq!(reg.opt_stats.cbz_fused, 1, "expected TEST+JE -> CBZ fusion");
+    assert_eq!(reg.opt_stats.madd_fused, 1, "expected MUL+ADD -> MADD fusion");
+    assert_eq!(reg.opt_stats.strength_reduced, 1, "expected MUL 8 -> SHL 3");
+
+    let mut st = CpuState::new(0xD000, false);
+    st.regs[REG_RAX as usize] = 10;
+    st.regs[REG_RDI as usize] = 3;
+    st.regs[REG_RCX as usize] = 5;
+    st.regs[REG_RBX as usize] = 6;
+    st.regs[REG_RSI as usize] = 7;
+    st.regs[REG_RDX as usize] = 2;
+    reg.execute_once(&mut st);
+    assert_eq!(st.regs[REG_RAX as usize], ((10u64 + 7) ^ 3) + 1);
+    assert_eq!(st.regs[REG_RCX as usize], 40);
+    assert_eq!(st.regs[REG_RBX as usize], 6 * 7 + 2);
+}
+
+#[test]
+fn test_imm_shift_encoding() {
+    // shl rax, 3; shr rbx, 5; sar ecx, 4; xor r8d, r8d; ret
+    let code = vec![
+        0x48, 0xC1, 0xE0, 0x03, // shl rax, 3
+        0x48, 0xC1, 0xEB, 0x05, // shr rbx, 5
+        0xC1, 0xF9, 0x04,       // sar ecx, 4
+        0x45, 0x31, 0xC0,       // xor r8d, r8d (kills flags before ret)
+        0xC3,                   // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng.compile_region(&code, 0xE000, 0xE000, GuestArch::X86_64).unwrap();
+    assert_eq!(reg.imm_shifts_emitted, 3);
+    let mut st = CpuState::new(0xE000, false);
+    st.regs[REG_RAX as usize] = 0x123;
+    st.regs[REG_RBX as usize] = 0xF000;
+    st.regs[REG_RCX as usize] = (-320i32) as u32 as u64;
+    reg.execute_once(&mut st);
+    assert_eq!(st.regs[REG_RAX as usize], 0x123 << 3);
+    assert_eq!(st.regs[REG_RBX as usize], 0xF000 >> 5);
+    assert_eq!(st.regs[REG_RCX as usize] as i32, -20);
 }

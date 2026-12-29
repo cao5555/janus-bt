@@ -3,7 +3,7 @@ use a2x_core::caps::TargetCaps;
 use a2x_core::ir::GuestArch;
 use a2x_core::runtime::{EngineConfig, ExecutionEngine};
 use a2x_core::state::{
-    CpuState, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP, SENTINEL_RETURN_VA,
+    CpuState, REG_RAX, REG_RDI, REG_RDX, REG_RSI, REG_RSP, SENTINEL_RETURN_VA,
 };
 use a2x_os::linux_elf::{LinuxSyscallHandler, MappedElf};
 use a2x_thunk::{BuiltinThunk, ThunkRegistry};
@@ -41,7 +41,7 @@ fn main() {
 }
 
 fn print_usage() {
-    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 2.2)");
+    println!("a2x — Apple Silicon-first decoupled bidirectional binary translator (Phase 2.4)");
     println!("Usage:");
     println!("  a2x info");
     println!("  a2x bench [--iters N]");
@@ -53,103 +53,58 @@ fn cmd_info() {
     println!("Host CPU  : {}", TargetCaps::host_brand());
     println!("Host Arch : {}", env::consts::ARCH);
     println!("TargetCaps: {caps}");
-    println!("Backends  : arm64 (active + inline IBC + 1:1 NEON/SSE2), x86_64 (Phase 4 placeholder)");
-    println!("Frontends : x86_64 + i386 (GPR + SSE/SSE2) via iced-x86, arm64 (Phase 4 placeholder)");
+    println!("Backends  : arm64 (active + addr-mode/post-idx + leaf-inline + zero-write IBC + NEON), x86_64 (Phase 4)");
+    println!("Frontends : x86_64 + i386 (GPR + LSE + TLS + REP + SSE/SSE2) via iced-x86, arm64 (Phase 4)");
 }
 
-fn x86_64_alu_loop() -> Vec<u8> {
+// --- Guest x86_64 benchmarks ---
+
+/// ALU + immediate shifts loop (50M iters):
+///   add rax, rcx; xor rax, rdx; shl rdx, 1; add rcx, 1; cmp rcx, rdi; jb loop; ret
+fn x86_64_alu_shift_loop() -> Vec<u8> {
     vec![
         0x48, 0x31, 0xC0,       // xor rax, rax
-        0x48, 0x01, 0xC8,       // add rax, rcx
-        0x48, 0x31, 0xD0,       // xor rax, rdx
-        0x48, 0x83, 0xC1, 0x01, // add rcx, 1
-        0x48, 0x83, 0xC2, 0x03, // add rdx, 3
-        0x48, 0x39, 0xF9,       // cmp rcx, rdi
+        // loop @ +3:
+        0x48, 0x01, 0xC8,       // add rax, rcx (3B)
+        0x48, 0x31, 0xD0,       // xor rax, rdx (3B)
+        0x48, 0xC1, 0xE2, 0x01, // shl rdx, 1   (4B)
+        0x48, 0x83, 0xC1, 0x01, // add rcx, 1   (4B)
+        0x48, 0x39, 0xF9,       // cmp rcx, rdi (3B)
         0x72, 0xED,             // jb -19 (-> +3)
         0xC3,                   // ret
     ]
 }
 
+/// Memory array sum loop (tests TSO + Post-Index LDR [X6], #8 fusion):
 fn x86_64_mem_sum_loop() -> Vec<u8> {
     vec![
         0x48, 0x31, 0xC0,       // xor rax, rax
+        // loop @ +3:
         0x48, 0x8B, 0x16,       // mov rdx, [rsi]
+        0x48, 0x83, 0xC6, 0x08, // add rsi, 8      <- fused with mov into LDR [X6], #8!
         0x48, 0x01, 0xD0,       // add rax, rdx
-        0x48, 0x83, 0xC6, 0x08, // add rsi, 8
         0x48, 0x83, 0xEF, 0x01, // sub rdi, 1
         0x75, 0xF0,             // jne -16 (-> +3)
         0xC3,                   // ret
     ]
 }
 
-/// Multi-function x86_64 CALL/RET workload for inline IBC benchmark:
-///   caller @ +0:
-///     call +13 (callee @ +16)
-///     sub rdi, 1
-///     jne caller
-///     ret
-///   callee @ +16:
-///     add rax, 7
-///     xor rax, rdi
-///     ret
+/// Multi-function CALL/RET workload (tests Leaf Inlining vs Zero-Write Fast IBC vs IBC OFF):
 fn x86_64_call_ret_code() -> Vec<u8> {
     vec![
-        // caller @ +0 (11 bytes)
+        // caller @ +0:
         0xE8, 0x0B, 0x00, 0x00, 0x00, // call +11 -> +16
         0x48, 0x83, 0xEF, 0x01,       // sub rdi, 1
         0x75, 0xF5,                   // jne -11 -> +0
-        0xC3,                         // ret @ +11
+        0xC3,                         // ret
         0x90, 0x90, 0x90, 0x90,       // pad to +16
-        // callee @ +16
+        // callee @ +16 (safe leaf helper):
         0x48, 0x83, 0xC0, 0x07,       // add rax, 7
         0x48, 0x31, 0xF8,             // xor rax, rdi
         0xC3,                         // ret
     ]
 }
 
-fn native_alu_loop(iters: u64) -> u64 {
-    let mut rax: u64 = 0;
-    let mut rcx: u64 = 0;
-    let mut rdx: u64 = 1;
-    while rcx < iters {
-        rax = rax.wrapping_add(rcx);
-        rax ^= rdx;
-        rcx = rcx.wrapping_add(1);
-        rdx = rdx.wrapping_add(3);
-    }
-    black_box(rax)
-}
-
-fn native_mem_sum(buf: &[u64]) -> u64 {
-    let mut sum = 0u64;
-    for &x in buf {
-        sum = sum.wrapping_add(x);
-    }
-    black_box(sum)
-}
-
-#[inline(never)]
-fn native_callee(rax: u64, rdi: u64) -> u64 {
-    black_box(rax.wrapping_add(7) ^ rdi)
-}
-
-fn native_call_ret_loop(iters: u64) -> u64 {
-    let mut rax: u64 = 0;
-    let mut rdi = iters;
-    while rdi > 0 {
-        rax = native_callee(rax, rdi);
-        rdi -= 1;
-    }
-    black_box(rax)
-}
-
-/// x86_64 SSE2 scalar f64 loop:
-///   loop:
-///     addsd xmm0, xmm1
-///     mulsd xmm0, xmm2
-///     sub rdi, 1
-///     jne loop
-///   ret
 fn x86_64_sse2_scalar_f64_loop() -> Vec<u8> {
     vec![
         0xF2, 0x0F, 0x58, 0xC1, // addsd xmm0, xmm1
@@ -160,13 +115,6 @@ fn x86_64_sse2_scalar_f64_loop() -> Vec<u8> {
     ]
 }
 
-/// x86_64 SSE 128-bit packed 4xf32 SIMD loop:
-///   loop:
-///     addps xmm0, xmm1
-///     mulps xmm0, xmm2
-///     sub rdi, 1
-///     jne loop
-///   ret
 fn x86_64_sse_simd_4xf32_loop() -> Vec<u8> {
     vec![
         0x0F, 0x58, 0xC1,       // addps xmm0, xmm1
@@ -177,39 +125,69 @@ fn x86_64_sse_simd_4xf32_loop() -> Vec<u8> {
     ]
 }
 
-fn native_scalar_f64_loop(iters: u64) -> f64 {
-    let mut x = 1.0f64;
-    let a = 0.5f64;
-    let b = 0.999999f64;
+// --- Honest native -O3 ARM64 baselines (NO black_box inside loops!) ---
+
+#[inline(never)]
+fn native_alu_shift_loop(iters: u64, mut rdx: u64) -> u64 {
+    let mut rax: u64 = 0;
+    let mut rcx: u64 = 0;
+    while rcx < iters {
+        rax = rax.wrapping_add(rcx);
+        rax ^= rdx;
+        rdx = rdx.wrapping_shl(1);
+        rcx = rcx.wrapping_add(1);
+    }
+    rax
+}
+
+#[inline(never)]
+fn native_mem_sum(buf: &[u64]) -> u64 {
+    let mut sum = 0u64;
+    for &x in buf {
+        sum = sum.wrapping_add(x);
+    }
+    sum
+}
+
+#[inline(never)]
+fn native_call_ret_loop(iters: u64) -> u64 {
+    let mut rax: u64 = 0;
+    let mut rdi = iters;
+    while rdi > 0 {
+        rax = rax.wrapping_add(7) ^ rdi;
+        rdi -= 1;
+    }
+    rax
+}
+
+#[inline(never)]
+fn native_scalar_f64_loop(iters: u64, mut x: f64, a: f64, b: f64) -> f64 {
     for _ in 0..iters {
-        x = black_box((x + a) * b);
+        x = (x + a) * b;
     }
     x
 }
 
-fn native_simd_4xf32_loop(iters: u64) -> [f32; 4] {
-    let mut x = [1.0f32, 2.0, 3.0, 4.0];
-    let a = [0.25f32, 0.5, 0.75, 1.0];
-    let b = [0.999f32, 0.998, 0.997, 0.996];
+#[inline(never)]
+fn native_simd_4xf32_loop(iters: u64, mut x: [f32; 4], a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     for _ in 0..iters {
-        for k in 0..4 {
-            x[k] = (x[k] + a[k]) * b[k];
-        }
-        black_box(&mut x);
+        x[0] = (x[0] + a[0]) * b[0];
+        x[1] = (x[1] + a[1]) * b[1];
+        x[2] = (x[2] + a[2]) * b[2];
+        x[3] = (x[3] + a[3]) * b[3];
     }
     x
+}
+
+fn pct(native_ms: f64, a2x_ms: f64) -> f64 {
+    (native_ms / a2x_ms.max(0.0001)) * 100.0
 }
 
 fn cmd_bench(iters: u64) {
     let caps = TargetCaps::detect_host();
-    println!("=== a2x Phase 2.1 Apple Silicon Benchmark ===");
+    println!("=== a2x Phase 2.4 Honest Apples-to-Apples Benchmark ===");
     println!("Host: {} | {caps}", TargetCaps::host_brand());
-    println!("ALU loop iterations: {iters}");
-
-    let alu_code = x86_64_alu_loop();
-    let t0 = Instant::now();
-    let expected = native_alu_loop(iters);
-    let native_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("(Native baselines use -O3 with NO black_box inside loops; higher % = closer to native)\n");
 
     let cache_dir = std::env::temp_dir().join("a2x-bench-cache");
     let _ = fs::remove_dir_all(&cache_dir);
@@ -217,206 +195,194 @@ fn cmd_bench(iters: u64) {
         caps,
         enable_dfe: true,
         enable_ibc: true,
+        enable_inline: true,
+        count_ibc_hits: false,
         aot_cache: Some(AotCache::new(&cache_dir)),
     });
-    let tc = Instant::now();
-    let reg_cold = eng_opt
-        .compile_region(&alu_code, 0x1000, 0x1000, GuestArch::X86_64)
-        .expect("compile alu opt");
-    let cold_compile_us = tc.elapsed().as_secs_f64() * 1e6;
-
-    let th = Instant::now();
-    let reg_hot = eng_opt
-        .compile_region(&alu_code, 0x1000, 0x1000, GuestArch::X86_64)
-        .expect("compile alu hot");
-    let hot_load_us = th.elapsed().as_secs_f64() * 1e6;
-
-    let mut st = CpuState::new(0x1000, false);
-    st.regs[REG_RCX as usize] = 0;
-    st.regs[REG_RDX as usize] = 1;
-    st.regs[REG_RDI as usize] = iters;
-    let t1 = Instant::now();
-    reg_hot.execute_once(&mut st);
-    let a2x_opt_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(st.regs[REG_RAX as usize], expected, "ALU loop mismatch!");
-
     let mut no_tso = caps;
     no_tso.has_tso = false;
-    let mut eng_base = ExecutionEngine::new(EngineConfig {
+    let mut eng_unopt = ExecutionEngine::new(EngineConfig {
         caps: no_tso,
         enable_dfe: false,
         enable_ibc: false,
+        enable_inline: false,
+        count_ibc_hits: false,
         aot_cache: None,
     });
-    let reg_base = eng_base
-        .compile_region(&alu_code, 0x1000, 0x1000, GuestArch::X86_64)
-        .expect("compile alu base");
-    let mut st2 = CpuState::new(0x1000, false);
-    st2.regs[REG_RCX as usize] = 0;
-    st2.regs[REG_RDX as usize] = 1;
-    st2.regs[REG_RDI as usize] = iters;
-    let t2 = Instant::now();
-    reg_base.execute_once(&mut st2);
-    let a2x_base_ms = t2.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(st2.regs[REG_RAX as usize], expected, "ALU base mismatch!");
 
-    println!(
-        "  [ALU] Native ARM64         : {:8.2} ms (result=0x{:x})",
-        native_ms, expected
-    );
-    println!(
-        "  [ALU] a2x (DFE+TSO)        : {:8.2} ms ({:.2}x native time | code={}B | flags_elim={}/{})",
-        a2x_opt_ms,
-        a2x_opt_ms / native_ms.max(0.001),
-        reg_cold.code_len,
-        reg_cold.opt_stats.flags_eliminated,
-        reg_cold.opt_stats.flags_before
-    );
-    println!(
-        "  [ALU] a2x (no-DFE, no-TSO) : {:8.2} ms ({:.2}x native time | code={}B)",
-        a2x_base_ms,
-        a2x_base_ms / native_ms.max(0.001),
-        reg_base.code_len
-    );
-    println!(
-        "  [AOT] cold compile={cold_compile_us:.1} us | hot .a2xcache load={hot_load_us:.1} us (cache_hit={})",
-        reg_hot.cache_hit
-    );
+    // 1. ALU + Immediate Shifts
+    let alu_code = x86_64_alu_shift_loop();
+    let t0 = Instant::now();
+    let exp_alu = black_box(native_alu_shift_loop(black_box(iters), black_box(1)));
+    let nat_alu_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Memory-sum loop: TSO plain LDR vs weak-memory LDAR
-    let mem_len: usize = 16_384;
-    let data: Vec<u64> = (0..mem_len as u64).map(|i| i.wrapping_mul(31).wrapping_add(7)).collect();
-    let expected_sum = native_mem_sum(&data);
+    let tc = Instant::now();
+    let reg_alu_cold = eng_opt.compile_region(&alu_code, 0x1000, 0x1000, GuestArch::X86_64).unwrap();
+    let cold_us = tc.elapsed().as_secs_f64() * 1e6;
+    let th = Instant::now();
+    let reg_alu_hot = eng_opt.compile_region(&alu_code, 0x1000, 0x1000, GuestArch::X86_64).unwrap();
+    let hot_us = th.elapsed().as_secs_f64() * 1e6;
+    let reg_alu_unopt = eng_unopt.compile_region(&alu_code, 0x1000, 0x1000, GuestArch::X86_64).unwrap();
+
+    let mut s1 = CpuState::new(0x1000, false);
+    s1.regs[REG_RDX as usize] = 1;
+    s1.regs[REG_RDI as usize] = iters;
+    let ta1 = Instant::now();
+    reg_alu_hot.execute_once(&mut s1);
+    let a2x_alu_ms = ta1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(s1.regs[REG_RAX as usize], exp_alu);
+
+    let mut s2 = CpuState::new(0x1000, false);
+    s2.regs[REG_RDX as usize] = 1;
+    s2.regs[REG_RDI as usize] = iters;
+    let ta2 = Instant::now();
+    reg_alu_unopt.execute_once(&mut s2);
+    let unopt_alu_ms = ta2.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(s2.regs[REG_RAX as usize], exp_alu);
+
+    println!("[1. ALU + Imm Shifts] ({iters} iters)");
+    println!("  Native ARM64 (-O3)       : {:7.2} ms (100.0%)", nat_alu_ms);
+    println!(
+        "  a2x Optimized (DFE+UBFM) : {:7.2} ms ({:5.1}% of native | flags_elim={}/{} | imm_shifts={})",
+        a2x_alu_ms,
+        pct(nat_alu_ms, a2x_alu_ms),
+        reg_alu_cold.opt_stats.flags_eliminated,
+        reg_alu_cold.opt_stats.flags_before,
+        reg_alu_cold.imm_shifts_emitted
+    );
+    println!(
+        "  a2x Unoptimized          : {:7.2} ms ({:5.1}% of native)",
+        unopt_alu_ms,
+        pct(nat_alu_ms, unopt_alu_ms)
+    );
+    println!("  .a2xcache cold -> hot    : {cold_us:.1} us -> {hot_us:.1} us ({:.1}x faster)", cold_us / hot_us.max(0.1));
+
+    // 2. Memory Array Sum (TSO + Post-Index LDR [X6], #8 vs LDAR)
+    let data: Vec<u64> = (0..16_384u64).map(|i| i.wrapping_mul(31).wrapping_add(7)).collect();
+    let repeats = 1000u32;
+    let tm_nat = Instant::now();
+    let mut exp_sum = 0u64;
+    for _ in 0..repeats {
+        exp_sum = black_box(native_mem_sum(black_box(&data)));
+    }
+    let nat_mem_ms = tm_nat.elapsed().as_secs_f64() * 1000.0;
+
     let mem_code = x86_64_mem_sum_loop();
-    let repeats = 500u32;
-
-    let reg_mem_tso = eng_opt
-        .compile_region(&mem_code, 0x2000, 0x2000, GuestArch::X86_64)
-        .expect("compile mem tso");
+    let reg_mem_opt = eng_opt.compile_region(&mem_code, 0x2000, 0x2000, GuestArch::X86_64).unwrap();
     let tm1 = Instant::now();
     for _ in 0..repeats {
         let mut s = CpuState::new(0x2000, false);
         s.regs[REG_RSI as usize] = data.as_ptr() as u64;
         s.regs[REG_RDI as usize] = data.len() as u64;
-        reg_mem_tso.execute_once(&mut s);
-        assert_eq!(s.regs[REG_RAX as usize], expected_sum);
+        reg_mem_opt.execute_once(&mut s);
+        assert_eq!(s.regs[REG_RAX as usize], exp_sum);
     }
-    let mem_tso_ms = tm1.elapsed().as_secs_f64() * 1000.0;
+    let opt_mem_ms = tm1.elapsed().as_secs_f64() * 1000.0;
 
-    let reg_mem_ldar = eng_base
-        .compile_region(&mem_code, 0x2000, 0x2000, GuestArch::X86_64)
-        .expect("compile mem ldar");
+    let reg_mem_unopt = eng_unopt.compile_region(&mem_code, 0x2000, 0x2000, GuestArch::X86_64).unwrap();
     let tm2 = Instant::now();
     for _ in 0..repeats {
         let mut s = CpuState::new(0x2000, false);
         s.regs[REG_RSI as usize] = data.as_ptr() as u64;
         s.regs[REG_RDI as usize] = data.len() as u64;
-        reg_mem_ldar.execute_once(&mut s);
-        assert_eq!(s.regs[REG_RAX as usize], expected_sum);
+        reg_mem_unopt.execute_once(&mut s);
+        assert_eq!(s.regs[REG_RAX as usize], exp_sum);
     }
-    let mem_ldar_ms = tm2.elapsed().as_secs_f64() * 1000.0;
+    let unopt_mem_ms = tm2.elapsed().as_secs_f64() * 1000.0;
 
+    println!("\n[2. Memory Array Sum] (16.4M u64 loads)");
+    println!("  Native ARM64 (-O3)       : {:7.2} ms (100.0%)", nat_mem_ms);
     println!(
-        "  [MEM] a2x TSO plain LDR    : {:8.2} ms (plain_loads={}, ldar={})",
-        mem_tso_ms, reg_mem_tso.tso_plain_loads, reg_mem_tso.ordered_loads
+        "  a2x TSO + Post-Index LDR : {:7.2} ms ({:5.1}% of native | post_idx_fused={})",
+        opt_mem_ms,
+        pct(nat_mem_ms, opt_mem_ms),
+        reg_mem_opt.opt_stats.post_idx_fused
     );
     println!(
-        "  [MEM] a2x non-TSO LDAR     : {:8.2} ms ({:.2}x slower | plain_loads={}, ldar={})",
-        mem_ldar_ms,
-        mem_ldar_ms / mem_tso_ms.max(0.001),
-        reg_mem_ldar.tso_plain_loads,
-        reg_mem_ldar.ordered_loads
+        "  a2x non-TSO LDAR         : {:7.2} ms ({:5.1}% of native | ldar={})",
+        unopt_mem_ms,
+        pct(nat_mem_ms, unopt_mem_ms),
+        reg_mem_unopt.ordered_loads
     );
 
-    // 3. Multi-function CALL/RET inline IBC benchmark
-    let call_iters: u64 = 2_000_000;
+    // 3. Multi-function CALL/RET (Leaf Inlined vs Zero-Write Fast IBC vs IBC OFF)
+    let call_iters = 5_000_000u64;
     let tc_nat = Instant::now();
-    let expected_call = native_call_ret_loop(call_iters);
-    let call_nat_ms = tc_nat.elapsed().as_secs_f64() * 1000.0;
+    let exp_call = black_box(native_call_ret_loop(black_box(call_iters)));
+    let nat_call_ms = tc_nat.elapsed().as_secs_f64() * 1000.0;
 
     let call_code = x86_64_call_ret_code();
-    let mut stack_buf = vec![0u8; 4096];
-    let sp_init = stack_buf.as_ptr() as u64 + 4080;
-    stack_buf[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+    let mut stack = vec![0u8; 4096];
+    let sp_init = stack.as_ptr() as u64 + 4080;
 
-    let mut eng_ibc = ExecutionEngine::new(EngineConfig {
+    stack[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+    let mut s_inl = CpuState::new(0x3000, false);
+    s_inl.regs[REG_RDI as usize] = call_iters;
+    s_inl.regs[REG_RSP as usize] = sp_init;
+    let tc_inl = Instant::now();
+    eng_opt.call_guest_fn(&call_code, 0x3000, GuestArch::X86_64, &mut s_inl).unwrap();
+    let inl_call_ms = tc_inl.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(s_inl.regs[REG_RAX as usize], exp_call);
+
+    let mut eng_fast_ibc = ExecutionEngine::new(EngineConfig {
         caps,
         enable_dfe: true,
         enable_ibc: true,
+        enable_inline: false,
+        count_ibc_hits: false,
         aot_cache: None,
     });
+    stack[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
     let mut s_ibc = CpuState::new(0x3000, false);
-    s_ibc.regs[REG_RAX as usize] = 0;
     s_ibc.regs[REG_RDI as usize] = call_iters;
     s_ibc.regs[REG_RSP as usize] = sp_init;
     let tc_ibc = Instant::now();
-    eng_ibc
-        .call_guest_fn(&call_code, 0x3000, GuestArch::X86_64, &mut s_ibc)
-        .expect("call/ret ibc on");
-    let call_ibc_ms = tc_ibc.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(s_ibc.regs[REG_RAX as usize], expected_call, "CALL/RET IBC mismatch!");
+    eng_fast_ibc.call_guest_fn(&call_code, 0x3000, GuestArch::X86_64, &mut s_ibc).unwrap();
+    let fast_ibc_ms = tc_ibc.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(s_ibc.regs[REG_RAX as usize], exp_call);
 
-    stack_buf[4080..4088].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
-    let mut eng_noibc = ExecutionEngine::new(EngineConfig {
-        caps,
-        enable_dfe: true,
-        enable_ibc: false,
-        aot_cache: None,
-    });
-    let mut s_noibc = CpuState::new(0x3000, false);
-    s_noibc.regs[REG_RAX as usize] = 0;
-    s_noibc.regs[REG_RDI as usize] = call_iters;
-    s_noibc.regs[REG_RSP as usize] = sp_init;
-    let tc_noibc = Instant::now();
-    eng_noibc
-        .call_guest_fn(&call_code, 0x3000, GuestArch::X86_64, &mut s_noibc)
-        .expect("call/ret ibc off");
-    let call_noibc_ms = tc_noibc.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(s_noibc.regs[REG_RAX as usize], expected_call, "CALL/RET no-IBC mismatch!");
-
-    println!("  [CALL/IBC] ({call_iters} CALL+RET pairs across 2 x86_64 functions)");
-    println!("    Native ARM64 (no-inline) : {:8.2} ms", call_nat_ms);
+    println!("\n[3. Multi-Fn CALL/RET] ({call_iters} pairs)");
+    println!("  Native ARM64 (-O3)       : {:7.2} ms (100.0%)", nat_call_ms);
     println!(
-        "    a2x Inline IBC ON        : {:8.2} ms ({:.2}x native | ibc_hits={})",
-        call_ibc_ms,
-        call_ibc_ms / call_nat_ms.max(0.001),
-        s_ibc.ibc_hits
+        "  a2x Leaf-Inlined         : {:7.2} ms ({:5.1}% of native)",
+        inl_call_ms,
+        pct(nat_call_ms, inl_call_ms)
     );
     println!(
-        "    a2x IBC OFF (dispatcher) : {:8.2} ms ({:.2}x slower than IBC ON)",
-        call_noibc_ms,
-        call_noibc_ms / call_ibc_ms.max(0.001)
+        "  a2x Zero-Write Fast IBC  : {:7.2} ms ({:5.1}% of native)",
+        fast_ibc_ms,
+        pct(nat_call_ms, fast_ibc_ms)
     );
 
-    // 4. SSE2 scalar f64 & 128-bit 4xf32 SIMD benchmarks
-    let fp_iters: u64 = 20_000_000;
+    // 4. SSE2 Scalar f64 & 128-bit 4xf32 SIMD (BIT-EXACT)
+    let fp_iters = 20_000_000u64;
     let tf_nat = Instant::now();
-    let exp_f64 = native_scalar_f64_loop(fp_iters);
-    let f64_nat_ms = tf_nat.elapsed().as_secs_f64() * 1000.0;
+    let exp_f64 = black_box(native_scalar_f64_loop(black_box(fp_iters), black_box(1.0), black_box(0.5), black_box(0.999999)));
+    let nat_f64_ms = tf_nat.elapsed().as_secs_f64() * 1000.0;
 
     let f64_code = x86_64_sse2_scalar_f64_loop();
-    let reg_f64 = eng_opt
-        .compile_region(&f64_code, 0x4000, 0x4000, GuestArch::X86_64)
-        .expect("compile sse2 f64");
+    let reg_f64 = eng_opt.compile_region(&f64_code, 0x4000, 0x4000, GuestArch::X86_64).unwrap();
     let mut sf = CpuState::new(0x4000, false);
     sf.regs[REG_RDI as usize] = fp_iters;
     sf.xmm[0][0] = 1.0f64.to_bits();
     sf.xmm[1][0] = 0.5f64.to_bits();
     sf.xmm[2][0] = 0.999999f64.to_bits();
-    let tf_a2x = Instant::now();
+    let tf_a = Instant::now();
     reg_f64.execute_once(&mut sf);
-    let f64_a2x_ms = tf_a2x.elapsed().as_secs_f64() * 1000.0;
-    let got_f64 = f64::from_bits(sf.xmm[0][0]);
-    assert_eq!(got_f64.to_bits(), exp_f64.to_bits(), "SSE2 f64 bit mismatch!");
+    let a2x_f64_ms = tf_a.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(sf.xmm[0][0], exp_f64.to_bits());
 
     let ts_nat = Instant::now();
-    let exp_simd = native_simd_4xf32_loop(fp_iters);
-    let simd_nat_ms = ts_nat.elapsed().as_secs_f64() * 1000.0;
+    let exp_simd = black_box(native_simd_4xf32_loop(
+        black_box(fp_iters),
+        black_box([1.0, 2.0, 3.0, 4.0]),
+        black_box([0.25, 0.5, 0.75, 1.0]),
+        black_box([0.999, 0.998, 0.997, 0.996]),
+    ));
+    let nat_simd_ms = ts_nat.elapsed().as_secs_f64() * 1000.0;
 
     let simd_code = x86_64_sse_simd_4xf32_loop();
-    let reg_simd = eng_opt
-        .compile_region(&simd_code, 0x5000, 0x5000, GuestArch::X86_64)
-        .expect("compile sse 4xf32");
+    let reg_simd = eng_opt.compile_region(&simd_code, 0x5000, 0x5000, GuestArch::X86_64).unwrap();
     let pack4 = |v: [f32; 4]| -> [u64; 2] {
         [
             (v[0].to_bits() as u64) | ((v[1].to_bits() as u64) << 32),
@@ -436,29 +402,23 @@ fn cmd_bench(iters: u64) {
     ss.xmm[0] = pack4([1.0, 2.0, 3.0, 4.0]);
     ss.xmm[1] = pack4([0.25, 0.5, 0.75, 1.0]);
     ss.xmm[2] = pack4([0.999, 0.998, 0.997, 0.996]);
-    let ts_a2x = Instant::now();
+    let ts_a = Instant::now();
     reg_simd.execute_once(&mut ss);
-    let simd_a2x_ms = ts_a2x.elapsed().as_secs_f64() * 1000.0;
+    let a2x_simd_ms = ts_a.elapsed().as_secs_f64() * 1000.0;
     let got_simd = unpack4(ss.xmm[0]);
     for k in 0..4 {
-        assert_eq!(got_simd[k].to_bits(), exp_simd[k].to_bits(), "SSE lane {k} mismatch!");
+        assert_eq!(got_simd[k].to_bits(), exp_simd[k].to_bits());
     }
 
-    println!("  [SSE2/FP] ({fp_iters} iters, BIT-EXACT)");
-    println!("    Scalar f64 Native ARM64  : {:8.2} ms", f64_nat_ms);
-    println!(
-        "    Scalar f64 a2x (V0..V15) : {:8.2} ms ({:.2}x native)",
-        f64_a2x_ms,
-        f64_a2x_ms / f64_nat_ms.max(0.001)
-    );
-    println!("    SIMD 4xf32 Native ARM64  : {:8.2} ms", simd_nat_ms);
-    println!(
-        "    SIMD 4xf32 a2x (NEON)    : {:8.2} ms ({:.2}x native)",
-        simd_a2x_ms,
-        simd_a2x_ms / simd_nat_ms.max(0.001)
-    );
+    println!("\n[4. SSE2 Scalar f64] ({fp_iters} iters, BIT-EXACT)");
+    println!("  Native ARM64 (-O3)       : {:7.2} ms (100.0%)", nat_f64_ms);
+    println!("  a2x (pinned V0..V15)     : {:7.2} ms ({:5.1}% of native)", a2x_f64_ms, pct(nat_f64_ms, a2x_f64_ms));
 
-    // 5. Native Thunk smoke check
+    println!("\n[5. SSE2 SIMD 4xf32] ({fp_iters} iters, BIT-EXACT)");
+    println!("  Native ARM64 (-O3)       : {:7.2} ms (100.0%)", nat_simd_ms);
+    println!("  a2x (128-bit NEON)       : {:7.2} ms ({:5.1}% of native)", a2x_simd_ms, pct(nat_simd_ms, a2x_simd_ms));
+
+    // Native Thunk smoke check
     let mut thunks = ThunkRegistry::new();
     thunks.bind_symbol("memcpy", 0x9000);
     let src = vec![0xABu8; 64];
@@ -469,7 +429,7 @@ fn cmd_bench(iters: u64) {
     }
     assert_eq!(src, dst);
     let _ = BuiltinThunk::Memcpy;
-    println!("  [THUNK] native memcpy verified (calls={})", thunks.calls_memcpy);
+    println!("\n[THUNK] native memcpy verified (calls={})", thunks.calls_memcpy);
     let _ = fs::remove_dir_all(&cache_dir);
 }
 
@@ -507,6 +467,8 @@ fn cmd_run(args: &[String]) {
         caps,
         enable_dfe,
         enable_ibc,
+        enable_inline: true,
+        count_ibc_hits: false,
         aot_cache: cache_dir.map(AotCache::new),
     });
 

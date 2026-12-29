@@ -1,19 +1,32 @@
-//! Optimizer passes operating on guest-agnostic `IrRegion`.
-//!
-//! Dead Flag Elimination (DFE) uses backward CFG liveness analysis so ALU ops
-//! whose condition flags are overwritten before any `CondBranch`, `CMov`, `SetCc`,
-//! or region exit stop computing NZCV flags.
+//! Optimizer passes operating on guest-agnostic `IrRegion`:
+//! 1. Dead Flag Elimination (DFE) via backward CFG liveness
+//! 2. Redundant `MOV r, r` & zero-op `ADD/SUB/OR/XOR r, 0` elimination
+//! 3. Power-of-2 `MUL` strength reduction (`-> SHL`)
+//! 4. Integer `MADD` fusion (`MUL; ADD -> MADD`)
+//! 5. Post-index `LDR/STR` fusion (when `has_tso` is enabled)
+//! 6. `TEST r, r; JE/JNE -> CBZ/CBNZ` fusion
 
-use crate::ir::{AluBinOp, IrInst, IrRegion, Terminator};
+use crate::ir::{AluBinOp, CondCode, IrInst, IrRegion, MemOrder, Operand, SegBase, Terminator, Width};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OptStats {
     pub flags_before: usize,
     pub flags_eliminated: usize,
+    pub addr_modes_fused: usize,
+    pub post_idx_fused: usize,
+    pub inlined_calls: usize,
+    pub strength_reduced: usize,
+    pub cbz_fused: usize,
+    pub madd_fused: usize,
+    pub dead_insts_removed: usize,
 }
 
 pub fn optimize_region(region: &mut IrRegion, enable_dfe: bool) -> OptStats {
-    if !enable_dfe {
+    optimize_region_with_caps(region, enable_dfe, true)
+}
+
+pub fn optimize_region_with_caps(region: &mut IrRegion, enable_opt: bool, has_tso: bool) -> OptStats {
+    if !enable_opt {
         let mut before = 0;
         for b in &region.blocks {
             for inst in &b.insts {
@@ -27,16 +40,262 @@ pub fn optimize_region(region: &mut IrRegion, enable_dfe: bool) -> OptStats {
         }
         return OptStats {
             flags_before: before,
-            flags_eliminated: 0,
+            ..OptStats::default()
         };
     }
-    dead_flag_elimination(region)
+
+    // 1. Fuse TEST r, r; JE/JNE -> CBZ/CBNZ first so dead flags feeding the old TEST can be removed.
+    let cbz_fused = fuse_cbz_branches(region);
+
+    // 2. Backward CFG Dead Flag Elimination.
+    let mut stats = dead_flag_elimination(region);
+    stats.cbz_fused = cbz_fused;
+
+    // 3. Per-block peepholes (redundant mov/zero-alu, strength reduction, MADD, post-index).
+    for bb in &mut region.blocks {
+        run_block_peepholes(&mut bb.insts, has_tso, &mut stats);
+    }
+
+    stats
+}
+
+fn fuse_cbz_branches(region: &mut IrRegion) -> usize {
+    let mut fused = 0;
+    for bb in &mut region.blocks {
+        let (cc, target, fallthrough) = match bb.term {
+            Terminator::CondBranch {
+                cc: cc @ (CondCode::E | CondCode::Ne),
+                target,
+                fallthrough,
+            } => (cc, target, fallthrough),
+            _ => continue,
+        };
+        // Find last non-GuestPc instruction.
+        let mut pos = bb.insts.len();
+        while pos > 0 {
+            pos -= 1;
+            if !matches!(bb.insts[pos], IrInst::GuestPc(_)) {
+                break;
+            }
+        }
+        if pos < bb.insts.len() {
+            if let IrInst::Test {
+                lhs,
+                rhs: Operand::Reg(r2),
+                width,
+            } = bb.insts[pos]
+            {
+                if lhs == r2 && matches!(width, Width::B32 | Width::B64) {
+                    bb.insts.remove(pos);
+                    bb.term = Terminator::CbzBranch {
+                        reg: lhs,
+                        is_nz: cc == CondCode::Ne,
+                        is64: width.is_64(),
+                        target,
+                        fallthrough,
+                    };
+                    fused += 1;
+                }
+            }
+        }
+    }
+    fused
+}
+
+fn run_block_peepholes(insts: &mut Vec<IrInst>, has_tso: bool, stats: &mut OptStats) {
+    let mut out = Vec::with_capacity(insts.len());
+    let mut i = 0;
+    while i < insts.len() {
+        let cur = insts[i].clone();
+
+        // Redundant self-move (64-bit)
+        if let IrInst::Mov {
+            dst,
+            src: Operand::Reg(s),
+            width: Width::B64,
+        } = cur
+        {
+            if dst == s {
+                stats.dead_insts_removed += 1;
+                i += 1;
+                continue;
+            }
+        }
+
+        // Dead zero ALU (when flags are dead)
+        if let IrInst::Alu {
+            op: AluBinOp::Add | AluBinOp::Sub | AluBinOp::Or | AluBinOp::Xor | AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar,
+            src: Operand::Imm(0),
+            set_flags: false,
+            width: Width::B64,
+            ..
+        } = cur
+        {
+            stats.dead_insts_removed += 1;
+            i += 1;
+            continue;
+        }
+
+        // Strength reduction: MUL dst, 2^k (flags dead) -> SHL dst, k
+        let cur = if let IrInst::Alu {
+            op: AluBinOp::Mul,
+            dst,
+            src: Operand::Imm(k),
+            width,
+            set_flags: false,
+        } = cur
+        {
+            if k > 1 && k.is_power_of_two() {
+                stats.strength_reduced += 1;
+                IrInst::Alu {
+                    op: AluBinOp::Shl,
+                    dst,
+                    src: Operand::Imm(k.trailing_zeros() as u64),
+                    width,
+                    set_flags: false,
+                }
+            } else {
+                cur
+            }
+        } else {
+            cur
+        };
+
+        // Helper: find next non-GuestPc index.
+        let mut next_idx = i + 1;
+        while next_idx < insts.len() && matches!(insts[next_idx], IrInst::GuestPc(_)) {
+            next_idx += 1;
+        }
+
+        // Integer MADD fusion: MUL d, m; ADD d, a -> MADD d, d, m, a
+        if next_idx < insts.len() {
+            if let (
+                IrInst::Alu {
+                    op: AluBinOp::Mul,
+                    dst: d,
+                    src: Operand::Reg(m),
+                    width: w1,
+                    set_flags: false,
+                },
+                IrInst::Alu {
+                    op: AluBinOp::Add,
+                    dst: d2,
+                    src: Operand::Reg(a),
+                    width: w2,
+                    set_flags: false,
+                },
+            ) = (cur.clone(), insts[next_idx].clone())
+            {
+                if d == d2 && w1 == w2 && a != d && a != m && matches!(w1, Width::B32 | Width::B64) {
+                    out.push(IrInst::Madd {
+                        dst: d,
+                        mul_lhs: d,
+                        mul_rhs: m,
+                        addend: a,
+                        width: w1,
+                    });
+                    stats.madd_fused += 1;
+                    i = next_idx + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Post-index Load/Store fusion (when TSO allows plain LDR/STR)
+        if has_tso && next_idx < insts.len() {
+            if let (
+                IrInst::Load {
+                    dst,
+                    addr,
+                    width,
+                    order: MemOrder::Tso | MemOrder::Relaxed,
+                },
+                IrInst::Alu {
+                    op: op @ (AluBinOp::Add | AluBinOp::Sub),
+                    dst: b2,
+                    src: Operand::Imm(delta),
+                    width: Width::B64,
+                    set_flags: false,
+                },
+            ) = (cur.clone(), insts[next_idx].clone())
+            {
+                if addr.seg == SegBase::None
+                    && addr.abs_base.is_none()
+                    && addr.index.is_none()
+                    && addr.disp == 0
+                    && addr.base == Some(b2)
+                    && dst != b2
+                    && delta <= 255
+                {
+                    let signed_delta = if op == AluBinOp::Add {
+                        delta as i16
+                    } else {
+                        -(delta as i16)
+                    };
+                    out.push(IrInst::LoadPostIdx {
+                        dst,
+                        base: b2,
+                        delta: signed_delta,
+                        width,
+                    });
+                    stats.post_idx_fused += 1;
+                    i = next_idx + 1;
+                    continue;
+                }
+            }
+
+            if let (
+                IrInst::Store {
+                    addr,
+                    src,
+                    width,
+                    order: MemOrder::Tso | MemOrder::Relaxed,
+                },
+                IrInst::Alu {
+                    op: op @ (AluBinOp::Add | AluBinOp::Sub),
+                    dst: b2,
+                    src: Operand::Imm(delta),
+                    width: Width::B64,
+                    set_flags: false,
+                },
+            ) = (cur.clone(), insts[next_idx].clone())
+            {
+                let src_clobbers_base = matches!(src, Operand::Reg(r) if r == b2);
+                if !src_clobbers_base
+                    && addr.seg == SegBase::None
+                    && addr.abs_base.is_none()
+                    && addr.index.is_none()
+                    && addr.disp == 0
+                    && addr.base == Some(b2)
+                    && delta <= 255
+                {
+                    let signed_delta = if op == AluBinOp::Add {
+                        delta as i16
+                    } else {
+                        -(delta as i16)
+                    };
+                    out.push(IrInst::StorePostIdx {
+                        base: b2,
+                        src,
+                        delta: signed_delta,
+                        width,
+                    });
+                    stats.post_idx_fused += 1;
+                    i = next_idx + 1;
+                    continue;
+                }
+            }
+        }
+
+        out.push(cur);
+        i += 1;
+    }
+    *insts = out;
 }
 
 fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
     let n = region.blocks.len();
     let mut live_in = vec![false; n];
-    let mut live_out = vec![false; n];
 
     let mut changed = true;
     while changed {
@@ -45,17 +304,16 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             let b = &region.blocks[i];
             let mut out = match b.term {
                 Terminator::Branch { target } => live_in[target],
-                Terminator::CondBranch { target, fallthrough, .. } => {
-                    let _ = (live_in[target], live_in[fallthrough]);
-                    true
+                Terminator::CbzBranch { target, fallthrough, .. } => {
+                    live_in[target] || live_in[fallthrough]
                 }
-                Terminator::DirectBranchExt { .. }
+                Terminator::CondBranch { .. }
+                | Terminator::DirectBranchExt { .. }
                 | Terminator::IndirectBranch { .. }
                 | Terminator::IndirectMemBranch { .. }
                 | Terminator::Return
                 | Terminator::Exit { .. } => true,
             };
-            live_out[i] = out;
             for inst in b.insts.iter().rev() {
                 match inst {
                     IrInst::CMov { .. } | IrInst::SetCc { .. } => out = true,
@@ -64,9 +322,11 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                     | IrInst::XmmCmp { .. }
                     | IrInst::AtomicCmpXchg { .. }
                     | IrInst::AtomicXadd { .. }
-                    | IrInst::BitScan { .. } => out = false,
-                    IrInst::Neg { .. } => out = false,
-                    IrInst::Alu { op, .. } | IrInst::AluMem { op, .. } if op_clobbers_flags(*op) => {
+                    | IrInst::BitScan { .. }
+                    | IrInst::Neg { .. } => out = false,
+                    IrInst::Alu { op, .. } | IrInst::AluMem { op, .. }
+                        if op_clobbers_flags(*op) =>
+                    {
                         out = false;
                     }
                     IrInst::Syscall { .. } | IrInst::Int { .. } => out = true,
@@ -87,6 +347,9 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
         let b = &mut region.blocks[i];
         let mut live = match b.term {
             Terminator::Branch { target } => live_in[target],
+            Terminator::CbzBranch { target, fallthrough, .. } => {
+                live_in[target] || live_in[fallthrough]
+            }
             Terminator::CondBranch { .. }
             | Terminator::DirectBranchExt { .. }
             | Terminator::IndirectBranch { .. }
@@ -140,6 +403,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
     OptStats {
         flags_before: before,
         flags_eliminated: eliminated,
+        ..OptStats::default()
     }
 }
 
