@@ -56,8 +56,8 @@ fn print_usage() {
     println!("  a2x bench [--iters N]");
     println!("  a2x macho-info <mach-o>");
     println!("  a2x macho-audit [--abi win64|sysv] [--avx2] <mach-o>");
-    println!("  a2x run-macho [--no-dfe] [--no-ibc] [--no-sched] <mach-o>");
-    println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--no-sched] [--aot-cache <dir>] [--dump-ir] <elf>");
+    println!("  a2x run-macho [--no-dfe] [--no-ibc] [--sched|--no-sched] <mach-o>");
+    println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--sched|--no-sched] [--aot-cache <dir>] [--dump-ir] <elf>");
 }
 
 fn cmd_info() {
@@ -209,7 +209,7 @@ fn cmd_bench(iters: u64) {
         enable_dfe: true,
         enable_ibc: true,
         enable_inline: true,
-        enable_sched: true,
+        enable_sched: false,
         count_ibc_hits: false,
         aot_cache: Some(AotCache::new(&cache_dir)),
     });
@@ -344,7 +344,7 @@ fn cmd_bench(iters: u64) {
         enable_dfe: true,
         enable_ibc: true,
         enable_inline: false,
-        enable_sched: true,
+        enable_sched: false,
         count_ibc_hits: false,
         aot_cache: None,
     });
@@ -653,13 +653,14 @@ fn cmd_macho_audit(args: &[String]) {
 fn cmd_run_macho(args: &[String]) {
     let mut enable_dfe = true;
     let mut enable_ibc = true;
-    let mut enable_sched = true;
+    let mut enable_sched = false;
     let mut path: Option<String> = None;
 
     for arg in args {
         match arg.as_str() {
             "--no-dfe" => enable_dfe = false,
             "--no-ibc" => enable_ibc = false,
+            "--sched" => enable_sched = true,
             "--no-sched" => enable_sched = false,
             s => path = Some(s.to_string()),
         }
@@ -687,7 +688,7 @@ fn cmd_run_macho(args: &[String]) {
 fn cmd_run(args: &[String]) {
     let mut enable_dfe = true;
     let mut enable_ibc = true;
-    let mut enable_sched = true;
+    let mut enable_sched = false;
     let mut caps = TargetCaps::detect_host();
     let mut cache_dir: Option<String> = None;
     let mut dump_ir = false;
@@ -699,6 +700,7 @@ fn cmd_run(args: &[String]) {
             "--no-dfe" => enable_dfe = false,
             "--no-tso" => caps.has_tso = false,
             "--no-ibc" => enable_ibc = false,
+            "--sched" => enable_sched = true,
             "--no-sched" => enable_sched = false,
             "--dump-ir" => dump_ir = true,
             "--aot-cache" if i + 1 < args.len() => {

@@ -230,6 +230,10 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
                     ug(dst, &mut gpr_uses, &mut gpr_score, w);
                     tally_op(src, &mut gpr_uses, &mut gpr_score, w);
                 }
+                IrInst::Rotate3 { dst, src, .. } => {
+                    ug(dst, &mut gpr_uses, &mut gpr_score, w);
+                    ug(src, &mut gpr_uses, &mut gpr_score, w);
+                }
                 IrInst::Alu3 { dst, lhs, rhs, .. } => {
                     ug(dst, &mut gpr_uses, &mut gpr_score, w);
                     ug(lhs, &mut gpr_uses, &mut gpr_score, w);
@@ -1627,6 +1631,24 @@ impl X64Emitter {
                     }
                 }
                 self.store_guest_gpr(dst, d_hr, width);
+            }
+            IrInst::Rotate3 {
+                dst,
+                src,
+                count,
+                width,
+                left,
+            } => {
+                let is64 = width.is_64();
+                self.load_guest_gpr_into(RAX, src, width);
+                let bits = if is64 { 64u8 } else { 32u8 };
+                let m = count & (bits - 1);
+                if m != 0 {
+                    let sub = if left { 0 } else { 1 };
+                    self.rex(is64, sub, RAX, false);
+                    self.emit_bytes(&[0xC1, modrm(3, sub, RAX), m]);
+                }
+                self.store_guest_gpr(dst, RAX, width);
             }
             IrInst::Xchg { a, b, width } => {
                 self.load_guest_gpr_into(RAX, a, width);

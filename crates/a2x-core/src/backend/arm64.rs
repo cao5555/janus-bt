@@ -222,7 +222,11 @@ impl Arm64Backend {
             let mut cf_inverted = true;
             let mut pending_inval_mask: u16 = 0;
 
-            for inst in &bb.insts {
+            let mut bi = 0usize;
+            while bi < bb.insts.len() {
+                let cur_bi = bi;
+                bi += 1;
+                let inst = &bb.insts[cur_bi];
                 if pending_inval_mask != 0 {
                     if let Some((b, i, _)) = em.ea_cache {
                         if (pending_inval_mask & ((1u16 << b) | (1u16 << i))) != 0 {
@@ -453,6 +457,51 @@ impl Arm64Backend {
                         let d = dst as u32;
                         let l = lhs as u32;
                         let is64 = width.is_64();
+                        if let Operand::Imm(imm) = rhs {
+                            if matches!(op, AluBinOp::Add | AluBinOp::Sub) {
+                                if imm <= 0xFFF {
+                                    let ins = match op {
+                                        AluBinOp::Add => add_imm12(is64, set_flags, d, l, imm as u32),
+                                        AluBinOp::Sub => sub_imm12(is64, set_flags, d, l, imm as u32),
+                                        _ => unreachable!(),
+                                    };
+                                    em.emit(ins);
+                                    if set_flags {
+                                        cf_inverted = op == AluBinOp::Sub;
+                                    }
+                                    continue;
+                                } else if imm <= 0xFFF_000 && (imm & 0xFFF) == 0 {
+                                    let shifted = (imm >> 12) as u32;
+                                    let ins = match op {
+                                        AluBinOp::Add => add_imm12(is64, set_flags, d, l, shifted) | (1 << 22),
+                                        AluBinOp::Sub => sub_imm12(is64, set_flags, d, l, shifted) | (1 << 22),
+                                        _ => unreachable!(),
+                                    };
+                                    em.emit(ins);
+                                    if set_flags {
+                                        cf_inverted = op == AluBinOp::Sub;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if !set_flags && matches!(op, AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar) {
+                                let bits = if is64 { 64u32 } else { 32u32 };
+                                let s = (imm as u32) & (bits - 1);
+                                if s == 0 {
+                                    em.emit(mov_reg(is64, d, l));
+                                } else {
+                                    let ins = match op {
+                                        AluBinOp::Shl => ubfm(is64, d, l, bits - s, bits - 1 - s),
+                                        AluBinOp::Shr => ubfm(is64, d, l, s, bits - 1),
+                                        AluBinOp::Sar => sbfm(is64, d, l, s, bits - 1),
+                                        _ => unreachable!(),
+                                    };
+                                    em.imm_shifts_emitted += 1;
+                                    em.emit(ins);
+                                }
+                                continue;
+                            }
+                        }
                         let r = em.load_operand(SCR0, rhs, width, MemOrder::Tso, caps);
                         em.emit_alu(op, is64, set_flags, d, l, r);
                         if set_flags {
@@ -1142,6 +1191,67 @@ impl Arm64Backend {
                         }
                     }
                     IrInst::XmmStore { addr, src, elem } => {
+                        if elem == SimdElem::Bits128
+                            && addr.seg == SegBase::None
+                            && addr.abs_base.is_none()
+                            && addr.base.is_some()
+                            && addr.disp % 16 == 0
+                            && (-1024..=1008).contains(&addr.disp)
+                        {
+                            let mut next_bi = cur_bi + 1;
+                            while next_bi < bb.insts.len()
+                                && matches!(bb.insts[next_bi], IrInst::GuestPc(_))
+                            {
+                                next_bi += 1;
+                            }
+                            if next_bi < bb.insts.len() {
+                                if let IrInst::XmmStore {
+                                    addr: a2,
+                                    src: s2,
+                                    elem: SimdElem::Bits128,
+                                } = bb.insts[next_bi]
+                                {
+                                    if a2.seg == SegBase::None
+                                        && a2.abs_base.is_none()
+                                        && a2.base == addr.base
+                                        && a2.index == addr.index
+                                        && a2.scale == addr.scale
+                                        && a2.disp == addr.disp + 16
+                                    {
+                                        let base = addr.base.unwrap();
+                                        let rn = if let Some(idx) = addr.index {
+                                            let sh = match addr.scale {
+                                                2 => 1,
+                                                4 => 2,
+                                                8 => 3,
+                                                _ => 0,
+                                            };
+                                            if em.ea_cache == Some((base, idx, addr.scale)) {
+                                                em.ea_cse_hits += 1;
+                                            } else {
+                                                em.emit(add_reg_lsl(true, 27, base as u32, idx as u32, sh));
+                                                em.ea_cache = Some((base, idx, addr.scale));
+                                            }
+                                            27u32
+                                        } else {
+                                            base as u32
+                                        };
+                                        em.emit(stp_q_off(src as u32, s2 as u32, rn, addr.disp));
+                                        em.addr_modes_fused += 2;
+                                        for k in (cur_bi + 1)..next_bi {
+                                            if let IrInst::GuestPc(va) = bb.insts[k] {
+                                                em.side_table.push(SideTableEntry {
+                                                    host_offset: (em.words.len() * 4) as u32,
+                                                    guest_pc: va,
+                                                });
+                                            }
+                                        }
+                                        bi = next_bi + 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         em.emit_store_fp_mem(elem, src as u32, addr);
                     }
                     IrInst::XmmFpBin {
@@ -1239,6 +1349,14 @@ impl Arm64Backend {
                             0x1B => {
                                 em.emit(neon_rev64_4s(d, s));
                                 em.emit(neon_ext_16b(d, d, d, 8));
+                            }
+                            0xF6 => {
+                                // [2, 1, 3, 3]: lane 1 and lane 3 stay in place; write lane 0 before lane 2 for d == s safety.
+                                if d != s {
+                                    em.emit(neon_orr_16b(d, s, s));
+                                }
+                                em.emit(neon_ins_s(d, 0, s, 2));
+                                em.emit(neon_ins_s(d, 2, s, 3));
                             }
                             mask if d != s && (mask & 0x0F) == 0x04 => {
                                 // Low 64 bits unchanged (e.g. 0xD4 = [0,1,1,3] in Sieve): ORR + only differing high lanes!
@@ -1459,6 +1577,25 @@ impl Arm64Backend {
                             em.emit(rorv_reg(is64, d, d, SCR1));
                         } else {
                             em.emit(rorv_reg(is64, d, d, cnt));
+                        }
+                    }
+                    IrInst::Rotate3 {
+                        dst,
+                        src,
+                        count,
+                        width,
+                        left,
+                    } => {
+                        let is64 = width.is_64();
+                        let d = dst as u32;
+                        let s = src as u32;
+                        let bits = if is64 { 64u32 } else { 32u32 };
+                        let m = (count as u32) & (bits - 1);
+                        let rot = if left { (bits - m) & (bits - 1) } else { m };
+                        if rot == 0 {
+                            em.emit(mov_reg(is64, d, s));
+                        } else {
+                            em.emit(extr(is64, d, s, s, rot));
                         }
                     }
                     IrInst::RepMovs { elem_size } => {
@@ -2916,6 +3053,7 @@ fn inst_written_gpr_mask(inst: &IrInst) -> u16 {
         | IrInst::XmmToGpr { dst_gpr: dst, .. }
         | IrInst::BitScan { dst, .. }
         | IrInst::Rotate { dst, .. }
+        | IrInst::Rotate3 { dst, .. }
         | IrInst::Madd { dst, .. } => bit(dst),
         IrInst::Xchg { a, b, .. } => bit(a) | bit(b),
         IrInst::SignExtendA { .. } => bit(REG_RDX),

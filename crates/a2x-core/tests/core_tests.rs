@@ -2026,3 +2026,132 @@ fn test_arm64_to_x86_64_neon_movi_ushr_mla_umull_xtn_uaddw_scvtf_rev64_ext_tbl_r
     // mls.4h v1 = 0x0100 - ([0xFFF8, 0xFFFF, 0xFFF8, 0xFFFF] * 2) = [0x0110, 0x0102, 0x0110, 0x0102]
     assert_eq!(st.arm64_v(1), [0x0102_0110_0102_0110, 0]);
 }
+
+#[test]
+fn test_mov_rotate_and_alu3_fusion_and_stp_q_pairing() {
+    use a2x_core::ir::{AluBinOp, CondCode, IrInst, MemAddr, MemOrder, Operand, SegBase, Terminator, Width};
+    use a2x_core::opt::optimize_region_full;
+    use a2x_core::backend::arm64::Arm64Backend;
+    use a2x_core::backend::HostBackend;
+
+    // 1. x86_64 snippet covering MOV+ROR -> Rotate3, MOV+ADD/SHR -> Alu3, STP Q, and PSHUFD 0xF6.
+    let code: Vec<u8> = vec![
+        // mov r8d, eax
+        0x41, 0x89, 0xC0,
+        // ror r8d, 6
+        0x41, 0xC1, 0xC8, 0x06,
+        // mov r9d, eax
+        0x41, 0x89, 0xC1,
+        // add r9d, 0x123
+        0x41, 0x81, 0xC1, 0x23, 0x01, 0x00, 0x00,
+        // mov r10d, eax
+        0x41, 0x89, 0xC2,
+        // shr r10d, 3
+        0x41, 0xC1, 0xEA, 0x03,
+        // xor r11d, r11d (kills flags after shr so DFE clears set_flags)
+        0x45, 0x31, 0xDB,
+        // movdqa [rdi+0], xmm0
+        0x66, 0x0F, 0x7F, 0x07,
+        // movdqa [rdi+16], xmm0
+        0x66, 0x0F, 0x7F, 0x47, 0x10,
+        // pshufd xmm3, xmm3, 0xF6
+        0x66, 0x0F, 0x70, 0xDB, 0xF6,
+        // pshufd xmm4, xmm5, 0xF6
+        0x66, 0x0F, 0x70, 0xE5, 0xF6,
+        // ret
+        0xC3,
+    ];
+
+    let mut eng = ExecutionEngine::new(EngineConfig {
+        caps: TargetCaps::detect_host(),
+        enable_dfe: true,
+        enable_ibc: true,
+        enable_inline: true,
+        enable_sched: false,
+        count_ibc_hits: false,
+        aot_cache: None,
+    });
+    assert!(!EngineConfig::default().enable_sched, "enable_sched should default to false");
+
+    let mut ir = eng.lift(&code, 0x20000, 0x20000, GuestArch::X86_64).unwrap();
+    optimize_region_full(&mut ir, true, true, false);
+    let insts = &ir.blocks[0].insts;
+    assert!(
+        insts.iter().any(|i| matches!(i, IrInst::Rotate3 { dst: 8, src: 0, count: 6, width: Width::B32, left: false })),
+        "expected Rotate3 fusion in {insts:?}"
+    );
+    assert!(
+        insts.iter().any(|i| matches!(i, IrInst::Alu3 { op: AluBinOp::Add, dst: 9, lhs: 0, rhs: Operand::Imm(0x123), width: Width::B32, set_flags: false })),
+        "expected Alu3 Add fusion in {insts:?}"
+    );
+    assert!(
+        insts.iter().any(|i| matches!(i, IrInst::Alu3 { op: AluBinOp::Shr, dst: 10, lhs: 0, rhs: Operand::Imm(3), width: Width::B32, set_flags: false })),
+        "expected Alu3 Shr fusion in {insts:?}"
+    );
+
+    let compiled = Arm64Backend.compile(&ir, TargetCaps::detect_host()).unwrap();
+    assert!(compiled.imm_shifts_emitted >= 1, "expected UBFM for Alu3 Shr");
+    assert!(compiled.addr_modes_fused >= 2, "expected STP Q pairing");
+    let has_stp_q = compiled.code.chunks_exact(4).any(|c| {
+        let w = u32::from_le_bytes(c.try_into().unwrap());
+        (w & 0xFFC0_0000) == 0xAD00_0000
+    });
+    assert!(has_stp_q, "expected ARM64 STP Q instruction in emitted code");
+
+    let reg = eng.compile_region(&code, 0x20000, 0x20000, GuestArch::X86_64).unwrap();
+    let mut buf = [0u64; 4];
+    let mut st = CpuState::new(0x20000, false);
+    st.regs[REG_RAX as usize] = 0x1234_5678;
+    st.regs[REG_RDI as usize] = buf.as_mut_ptr() as u64;
+    st.xmm[0] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+    // [lane0=0xA0, lane1=0xB1, lane2=0xC2, lane3=0xD3]
+    st.xmm[3] = [0x0000_00B1_0000_00A0, 0x0000_00D3_0000_00C2];
+    st.xmm[5] = [0x0000_0022_0000_0011, 0x0000_0044_0000_0033];
+    reg.execute_once(&mut st);
+
+    assert_eq!(st.regs[8], (0x1234_5678u32.rotate_right(6)) as u64);
+    assert_eq!(st.regs[9], 0x1234_5678u32.wrapping_add(0x123) as u64);
+    assert_eq!(st.regs[10], (0x1234_5678u32 >> 3) as u64);
+    assert_eq!(buf, [st.xmm[0][0], st.xmm[0][1], st.xmm[0][0], st.xmm[0][1]]);
+    // 0xF6 = [2, 1, 3, 3]
+    assert_eq!(st.xmm[3], [0x0000_00B1_0000_00C2, 0x0000_00D3_0000_00D3]);
+    assert_eq!(st.xmm[4], [0x0000_0022_0000_0033, 0x0000_0044_0000_0044]);
+
+    // 2. Verify IV displacement folding in unroll_counted_ne_loops.
+    let mut loop_ir = a2x_core::ir::IrRegion {
+        arch: GuestArch::X86_64,
+        entry_va: 0x30000,
+        blocks: vec![
+            a2x_core::ir::BasicBlock {
+                id: 0,
+                start_va: 0x30000,
+                insts: vec![
+                    IrInst::Load {
+                        dst: 0,
+                        addr: MemAddr { seg: SegBase::None, abs_base: None, base: Some(6), index: None, scale: 1, disp: 0 },
+                        width: Width::B32,
+                        order: MemOrder::Tso,
+                    },
+                    IrInst::Alu { op: AluBinOp::Add, dst: 8, src: Operand::Reg(0), width: Width::B64, set_flags: false },
+                    IrInst::Alu { op: AluBinOp::Add, dst: 6, src: Operand::Imm(4), width: Width::B64, set_flags: false },
+                    IrInst::Alu { op: AluBinOp::Add, dst: 7, src: Operand::Imm(1), width: Width::B64, set_flags: false },
+                    IrInst::Cmp { lhs: 7, rhs: Operand::Imm(10), width: Width::B64 },
+                ],
+                term: Terminator::CondBranch { cc: CondCode::Ne, target: 0, fallthrough: 1 },
+            },
+            a2x_core::ir::BasicBlock {
+                id: 1,
+                start_va: 0x30020,
+                insts: vec![],
+                term: Terminator::Return,
+            },
+        ],
+    };
+    optimize_region_full(&mut loop_ir, true, true, false);
+    assert!(loop_ir.blocks.len() >= 4, "expected loop unrolling");
+    let fast_bb = &loop_ir.blocks[2];
+    let has_disp4 = fast_bb.insts.iter().any(|i| matches!(i, IrInst::Load { addr, .. } if addr.base == Some(6) && addr.disp == 4));
+    let has_add8 = fast_bb.insts.iter().any(|i| matches!(i, IrInst::Alu { op: AluBinOp::Add, dst: 6, src: Operand::Imm(8), .. }));
+    let count_add_r6 = fast_bb.insts.iter().filter(|i| matches!(i, IrInst::Alu { op: AluBinOp::Add, dst: 6, .. })).count();
+    assert!(has_disp4 && has_add8 && count_add_r6 == 1, "expected IV disp folding in fast_bb: {:?}", fast_bb.insts);
+}

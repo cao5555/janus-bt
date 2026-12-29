@@ -739,6 +739,10 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             apply_op_read(&mut e, count, width);
             e.gpr_write |= gpr_bit(dst);
         }
+        IrInst::Rotate3 { dst, src, .. } => {
+            e.gpr_read |= gpr_bit(src);
+            e.gpr_write |= gpr_bit(dst);
+        }
         IrInst::Madd {
             dst,
             mul_lhs,

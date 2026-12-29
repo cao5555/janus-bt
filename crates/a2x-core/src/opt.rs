@@ -7,7 +7,7 @@
 //! 6. Post-index `LDR/STR` fusion (when `has_tso` is enabled)
 //! 7. `TEST r, r; JE/JNE -> CBZ/CBNZ` fusion
 
-use crate::ir::{AluBinOp, CondCode, IrInst, IrRegion, MemOrder, Operand, SegBase, Terminator, Width};
+use crate::ir::{AluBinOp, CondCode, IrInst, IrRegion, MemAddr, MemOrder, Operand, SegBase, Terminator, Width};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OptStats {
@@ -310,6 +310,7 @@ fn unroll_counted_ne_loops(region: &mut IrRegion) -> usize {
                 | IrInst::Madd { dst, .. }
                 | IrInst::BitScan { dst, .. }
                 | IrInst::Rotate { dst, .. }
+                | IrInst::Rotate3 { dst, .. }
                 | IrInst::CvtFpToInt { dst_gpr: dst, .. }
                 | IrInst::XmmToGpr { dst_gpr: dst, .. }
                     if dst == iv =>
@@ -360,8 +361,13 @@ fn unroll_counted_ne_loops(region: &mut IrRegion) -> usize {
         };
 
         let mut fast_insts = Vec::with_capacity(body_insts.len() * 2 + 1);
-        fast_insts.extend(body_insts.iter().cloned());
-        fast_insts.extend(body_insts);
+        if let Some((copy1, copy2)) = fold_unrolled_ivs(&body_insts) {
+            fast_insts.extend(copy1);
+            fast_insts.extend(copy2);
+        } else {
+            fast_insts.extend(body_insts.iter().cloned());
+            fast_insts.extend(body_insts);
+        }
         fast_insts.push(IrInst::Cmp {
             lhs: iv,
             rhs: Operand::Imm(fast_limit),
@@ -408,6 +414,307 @@ fn unroll_counted_ne_loops(region: &mut IrRegion) -> usize {
     }
 
     unrolled
+}
+
+fn addr_shift_iv(addr: &MemAddr, ivs: &[(u8, u64)]) -> Option<MemAddr> {
+    let mut new_disp = addr.disp as i64;
+    let mut changed = false;
+    for &(r, delta) in ivs {
+        if addr.base == Some(r) {
+            new_disp = new_disp.checked_add(delta as i64)?;
+            changed = true;
+        }
+        if addr.index == Some(r) {
+            let inc = (delta as i64).checked_mul(addr.scale as i64)?;
+            new_disp = new_disp.checked_add(inc)?;
+            changed = true;
+        }
+    }
+    if changed {
+        let d = i32::try_from(new_disp).ok()?;
+        let mut out = *addr;
+        out.disp = d;
+        Some(out)
+    } else {
+        Some(*addr)
+    }
+}
+
+/// Checks whether `inst` references `r` outside a MemAddr.
+/// Returns `Some(uses_mem)` if safe for IV displacement folding, or `None` if `r` is read/written non-addressably.
+fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
+    let op_safe = |op: &Operand| -> Option<bool> {
+        match op {
+            Operand::Imm(_) => Some(false),
+            Operand::Reg(x) => if *x == r { None } else { Some(false) },
+            Operand::Mem(a) => Some(a.base == Some(r) || a.index == Some(r)),
+        }
+    };
+    let xmm_safe = |s: &crate::ir::XmmSrc| -> bool {
+        match s {
+            crate::ir::XmmSrc::Reg(_) => false,
+            crate::ir::XmmSrc::Mem(a) => a.base == Some(r) || a.index == Some(r),
+        }
+    };
+    match inst {
+        IrInst::GuestPc(_) | IrInst::Nop | IrInst::Fence => Some(false),
+        IrInst::Mov { dst, src, .. }
+        | IrInst::MovZx { dst, src, .. }
+        | IrInst::MovSx { dst, src, .. }
+        | IrInst::Alu { dst, src, .. }
+        | IrInst::CMov { dst, src, .. }
+        | IrInst::Adc { dst, src, .. }
+        | IrInst::Sbb { dst, src, .. }
+        | IrInst::BitScan { dst, src, .. }
+        | IrInst::Rotate { dst, count: src, .. } => {
+            if *dst == r {
+                return None;
+            }
+            op_safe(src)
+        }
+        IrInst::Alu3 { dst, lhs, rhs, .. } => {
+            if *dst == r || *lhs == r {
+                return None;
+            }
+            op_safe(rhs)
+        }
+        IrInst::Alu3Shifted { dst, lhs, rhs, .. } => {
+            if *dst == r || *lhs == r || *rhs == r {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        IrInst::CondSelect { dst, t_reg, f_reg, .. } => {
+            if *dst == r || *t_reg == r || *f_reg == r { None } else { Some(false) }
+        }
+        IrInst::Msub { dst, mul_lhs, mul_rhs, minuend, .. } => {
+            if *dst == r || *mul_lhs == r || *mul_rhs == r || *minuend == r { None } else { Some(false) }
+        }
+        IrInst::Madd { dst, mul_lhs, mul_rhs, addend, .. } => {
+            if *dst == r || *mul_lhs == r || *mul_rhs == r || *addend == r { None } else { Some(false) }
+        }
+        IrInst::MulHigh { dst, lhs, rhs, .. } | IrInst::Div3 { dst, lhs, rhs, .. } => {
+            if *dst == r || *lhs == r || *rhs == r { None } else { Some(false) }
+        }
+        IrInst::Rotate3 { dst, src, .. } => {
+            if *dst == r || *src == r { None } else { Some(false) }
+        }
+        IrInst::Neg { dst, .. } | IrInst::Not { dst, .. } | IrInst::Bswap { dst, .. } | IrInst::SetCc { dst, .. } => {
+            if *dst == r { None } else { Some(false) }
+        }
+        IrInst::Load { dst, addr, .. } => {
+            if *dst == r {
+                return None;
+            }
+            Some(addr.base == Some(r) || addr.index == Some(r))
+        }
+        IrInst::Cmp { lhs, rhs, .. } | IrInst::Test { lhs, rhs, .. } => {
+            if *lhs == r {
+                return None;
+            }
+            op_safe(rhs)
+        }
+        IrInst::CmpMem { lhs_mem, rhs, .. } | IrInst::TestMem { lhs_mem, rhs, .. } => {
+            let m1 = lhs_mem.base == Some(r) || lhs_mem.index == Some(r);
+            let m2 = op_safe(rhs)?;
+            Some(m1 || m2)
+        }
+        IrInst::CondCmp { lhs, rhs, .. } => {
+            if *lhs == r {
+                return None;
+            }
+            op_safe(rhs)
+        }
+        IrInst::XmmMov { src, .. }
+        | IrInst::XmmFpBin { src, .. }
+        | IrInst::XmmSqrt { src, .. }
+        | IrInst::XmmIntBin { src, .. }
+        | IrInst::XmmBit { src, .. }
+        | IrInst::XmmPshufd { src, .. }
+        | IrInst::XmmCmpEq { src, .. }
+        | IrInst::XmmUnpack { src, .. }
+        | IrInst::XmmPackUsWb { src, .. }
+        | IrInst::XmmMulW { src, .. }
+        | IrInst::XmmPshufw { src, .. }
+        | IrInst::XmmCvtIntToFpPacked { src, .. } => Some(xmm_safe(src)),
+        IrInst::XmmCmp { rhs, .. } => Some(xmm_safe(rhs)),
+        IrInst::XmmInsertLaneMem { addr, .. } => Some(addr.base == Some(r) || addr.index == Some(r)),
+        IrInst::XmmDupGpr { src, .. }
+        | IrInst::GprToXmm { src_gpr: src, .. }
+        | IrInst::CvtIntToFp { src_gpr: src, .. } => {
+            if *src == r { None } else { Some(false) }
+        }
+        IrInst::XmmToGpr { dst_gpr, .. } | IrInst::CvtFpToInt { dst_gpr, .. } | IrInst::ReadSysReg { dst: dst_gpr, .. } => {
+            if *dst_gpr == r { None } else { Some(false) }
+        }
+        IrInst::CvtFpToFp { .. }
+        | IrInst::XmmCmpEqZero { .. }
+        | IrInst::XmmZeroExt { .. }
+        | IrInst::XmmPairAddU64 { .. }
+        | IrInst::XmmFpBin3 { .. }
+        | IrInst::XmmIntBin3 { .. }
+        | IrInst::XmmBit3 { .. }
+        | IrInst::XmmFma { .. }
+        | IrInst::XmmConst { .. }
+        | IrInst::XmmIntMla { .. }
+        | IrInst::XmmMulWidenU16 { .. }
+        | IrInst::XmmNarrowU32ToU16 { .. }
+        | IrInst::XmmAddWidenU16 { .. }
+        | IrInst::XmmRev64Bytes { .. }
+        | IrInst::XmmExt { .. }
+        | IrInst::XmmTbl { .. }
+        | IrInst::XmmShiftImm { .. } => Some(false),
+        // Conservatively reject Lea (uses r as value), LoadPostIdx, Div, MulWide, Xchg, etc.
+        _ => None,
+    }
+}
+
+fn shift_inst_mem_addrs(inst: &IrInst, ivs: &[(u8, u64)]) -> Option<IrInst> {
+    let mut out = inst.clone();
+    let shift_op = |op: &mut Operand| -> bool {
+        if let Operand::Mem(a) = op {
+            match addr_shift_iv(a, ivs) {
+                Some(na) => *a = na,
+                None => return false,
+            }
+        }
+        true
+    };
+    let shift_xmm = |s: &mut crate::ir::XmmSrc| -> bool {
+        if let crate::ir::XmmSrc::Mem(a) = s {
+            match addr_shift_iv(a, ivs) {
+                Some(na) => *a = na,
+                None => return false,
+            }
+        }
+        true
+    };
+    let ok = match &mut out {
+        IrInst::Mov { src, .. }
+        | IrInst::MovZx { src, .. }
+        | IrInst::MovSx { src, .. }
+        | IrInst::Alu { src, .. }
+        | IrInst::CMov { src, .. }
+        | IrInst::Adc { src, .. }
+        | IrInst::Sbb { src, .. }
+        | IrInst::BitScan { src, .. }
+        | IrInst::Rotate { count: src, .. }
+        | IrInst::Alu3 { rhs: src, .. }
+        | IrInst::Cmp { rhs: src, .. }
+        | IrInst::Test { rhs: src, .. }
+        | IrInst::CondCmp { rhs: src, .. } => shift_op(src),
+        IrInst::Load { addr, .. } | IrInst::XmmInsertLaneMem { addr, .. } => match addr_shift_iv(addr, ivs) {
+            Some(na) => { *addr = na; true }
+            None => false,
+        },
+        IrInst::CmpMem { lhs_mem, rhs, .. } | IrInst::TestMem { lhs_mem, rhs, .. } => {
+            match addr_shift_iv(lhs_mem, ivs) {
+                Some(na) => { *lhs_mem = na; shift_op(rhs) }
+                None => false,
+            }
+        }
+        IrInst::XmmMov { src, .. }
+        | IrInst::XmmFpBin { src, .. }
+        | IrInst::XmmSqrt { src, .. }
+        | IrInst::XmmIntBin { src, .. }
+        | IrInst::XmmBit { src, .. }
+        | IrInst::XmmPshufd { src, .. }
+        | IrInst::XmmCmpEq { src, .. }
+        | IrInst::XmmUnpack { src, .. }
+        | IrInst::XmmPackUsWb { src, .. }
+        | IrInst::XmmMulW { src, .. }
+        | IrInst::XmmPshufw { src, .. }
+        | IrInst::XmmCvtIntToFpPacked { src, .. } => shift_xmm(src),
+        IrInst::XmmCmp { rhs, .. } => shift_xmm(rhs),
+        _ => true,
+    };
+    if ok { Some(out) } else { None }
+}
+
+fn fold_unrolled_ivs(body: &[IrInst]) -> Option<(Vec<IrInst>, Vec<IrInst>)> {
+    let mut add_counts = [0usize; 32];
+    let mut add_info: Vec<(usize, u8, u64)> = Vec::new();
+    for (idx, inst) in body.iter().enumerate() {
+        if let IrInst::Alu {
+            op: AluBinOp::Add,
+            dst,
+            src: Operand::Imm(delta),
+            width: Width::B64,
+            set_flags: false,
+        } = *inst
+        {
+            if (dst as usize) < 32 && delta > 0 && delta <= 0x10_0000 {
+                add_counts[dst as usize] += 1;
+                add_info.push((idx, dst, delta));
+            }
+        }
+    }
+
+    let mut foldable: Vec<(usize, u8, u64)> = Vec::new();
+    for (add_idx, r, delta) in add_info {
+        if add_counts[r as usize] != 1 {
+            continue;
+        }
+        let mut safe = true;
+        let mut used_mem = false;
+        for (idx, inst) in body.iter().enumerate() {
+            if idx == add_idx {
+                continue;
+            }
+            match check_iv_in_inst(inst, r) {
+                Some(uses_mem) => {
+                    if uses_mem {
+                        used_mem = true;
+                        // All memory uses of `r` must precede its `Add r, delta`.
+                        if idx > add_idx {
+                            safe = false;
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if safe && used_mem {
+            foldable.push((add_idx, r, delta));
+        }
+    }
+
+    if foldable.is_empty() {
+        return None;
+    }
+
+    let iv_deltas: Vec<(u8, u64)> = foldable.iter().map(|&(_, r, d)| (r, d)).collect();
+
+    // First verify displacement shifts fit in i32 for all instructions.
+    let mut copy2 = Vec::with_capacity(body.len());
+    for (idx, inst) in body.iter().enumerate() {
+        if let Some(&(_, r, delta)) = foldable.iter().find(|&&(ai, _, _)| ai == idx) {
+            copy2.push(IrInst::Alu {
+                op: AluBinOp::Add,
+                dst: r,
+                src: Operand::Imm(delta * 2),
+                width: Width::B64,
+                set_flags: false,
+            });
+        } else {
+            copy2.push(shift_inst_mem_addrs(inst, &iv_deltas)?);
+        }
+    }
+
+    let mut copy1 = Vec::with_capacity(body.len());
+    for (idx, inst) in body.iter().enumerate() {
+        if foldable.iter().any(|&(ai, _, _)| ai == idx) {
+            continue;
+        }
+        copy1.push(inst.clone());
+    }
+
+    Some((copy1, copy2))
 }
 
 fn fuse_vec_sum_u64_loops(region: &mut IrRegion) -> usize {
@@ -634,6 +941,82 @@ fn run_block_peepholes(insts: &mut Vec<IrInst>, has_tso: bool, stats: &mut OptSt
 
         // Integer MADD fusion: MUL d, m; ADD d, a -> MADD d, d, m, a
         if next_idx < insts.len() {
+            if let (
+                IrInst::Mov {
+                    dst: d,
+                    src: Operand::Reg(s),
+                    width: w1,
+                },
+                IrInst::Rotate {
+                    dst: d2,
+                    count: Operand::Imm(k),
+                    width: w2,
+                    left,
+                },
+            ) = (cur.clone(), insts[next_idx].clone())
+            {
+                if d == d2 && w1 == w2 && matches!(w1, Width::B32 | Width::B64) {
+                    out.push(IrInst::Rotate3 {
+                        dst: d,
+                        src: s,
+                        count: k as u8,
+                        width: w1,
+                        left,
+                    });
+                    i = next_idx + 1;
+                    continue;
+                }
+            }
+
+            if let (
+                IrInst::Mov {
+                    dst: d,
+                    src: Operand::Reg(s),
+                    width: w1,
+                },
+                IrInst::Alu {
+                    op,
+                    dst: d2,
+                    src: rhs,
+                    width: w2,
+                    set_flags: false,
+                },
+            ) = (cur.clone(), insts[next_idx].clone())
+            {
+                let rhs_reads_d = match rhs {
+                    Operand::Reg(r) => r == d,
+                    Operand::Imm(_) => false,
+                    Operand::Mem(a) => a.base == Some(d) || a.index == Some(d),
+                };
+                if d == d2
+                    && w1 == w2
+                    && matches!(w1, Width::B32 | Width::B64)
+                    && matches!(
+                        op,
+                        AluBinOp::Add
+                            | AluBinOp::Sub
+                            | AluBinOp::And
+                            | AluBinOp::Or
+                            | AluBinOp::Xor
+                            | AluBinOp::Shl
+                            | AluBinOp::Shr
+                            | AluBinOp::Sar
+                    )
+                    && !rhs_reads_d
+                {
+                    out.push(IrInst::Alu3 {
+                        op,
+                        dst: d,
+                        lhs: s,
+                        rhs,
+                        width: w1,
+                        set_flags: false,
+                    });
+                    i = next_idx + 1;
+                    continue;
+                }
+            }
+
             if let (
                 IrInst::Alu {
                     op: AluBinOp::Mul,

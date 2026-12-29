@@ -158,7 +158,7 @@ impl Default for EngineConfig {
             enable_dfe: true,
             enable_ibc: true,
             enable_inline: true,
-            enable_sched: true,
+            enable_sched: false,
             count_ibc_hits: true,
             aot_cache: None,
         }

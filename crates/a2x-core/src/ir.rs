@@ -592,6 +592,14 @@ pub enum IrInst {
         width: Width,
         left: bool,
     },
+    /// 3-operand immediate rotate (`dst = rot(src, count)`), maps to 1-ins ARM64 `EXTR`.
+    Rotate3 {
+        dst: u8,
+        src: u8,
+        count: u8,
+        width: Width,
+        left: bool,
+    },
     RepMovs {
         elem_size: Width,
     },
