@@ -123,6 +123,12 @@ pub enum SimdBitOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SysReg {
+    TpidrEl0,
+    TpidrroEl0,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum XmmSrc {
     Reg(u8),
     Mem(MemAddr),
@@ -158,6 +164,19 @@ pub enum IrInst {
         src: Operand,
         width: Width,
         set_flags: bool,
+    },
+    /// 3-operand ALU eliminating `dst == rhs` hazards (ARM64 native / x86_64 LEA).
+    Alu3 {
+        op: AluBinOp,
+        dst: u8,
+        lhs: u8,
+        rhs: Operand,
+        width: Width,
+        set_flags: bool,
+    },
+    ReadSysReg {
+        dst: u8,
+        sys: SysReg,
     },
     AluMem {
         op: AluBinOp,
@@ -482,6 +501,10 @@ pub enum Terminator {
         addr: MemAddr,
     },
     Return,
+    /// ARM64 `RET [Rn]`: returns to the guest VA held in `reg` (default `X30`) without popping guest stack.
+    Arm64Return {
+        reg: u8,
+    },
     Exit {
         next_rip: u64,
         reason: u32,

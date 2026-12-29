@@ -3,9 +3,11 @@
 //! `B #imm26` direct-branch patching), persistent region registry, inline ARM64 IBC, and `Side-Table`.
 
 use crate::backend::arm64::{Arm64Backend, BODY_ENTRY_OFFSET};
-use crate::backend::{CompileOpts, DirectPatchSite};
+use crate::backend::x86_64::X86_64Backend;
+use crate::backend::{CompileOpts, CompiledCode, DirectPatchSite, X86HostAbi};
 use crate::cache::{AotCache, CachedArtifact};
 use crate::caps::TargetCaps;
+use crate::frontend::arm64::Arm64Frontend;
 use crate::frontend::x86::X86Frontend;
 use crate::frontend::GuestFrontend;
 use crate::ir::{GuestArch, IrRegion, SideTableEntry};
@@ -212,7 +214,31 @@ impl ExecutionEngine {
         entry_va: u64,
         arch: GuestArch,
     ) -> Result<IrRegion, String> {
-        X86Frontend.lift_region(code, base_va, entry_va, arch)
+        match arch {
+            GuestArch::Arm64 => Arm64Frontend.lift_region(code, base_va, entry_va, arch),
+            GuestArch::X86_64 | GuestArch::I386 => {
+                X86Frontend.lift_region(code, base_va, entry_va, arch)
+            }
+        }
+    }
+
+    /// Bidirectional translation helper: `Guest ARM64 -> Shared IR (+ Opt + Sched) -> Host x86_64`.
+    pub fn compile_arm64_to_x86_64(
+        &self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+        abi: X86HostAbi,
+    ) -> Result<(CompiledCode, OptStats), String> {
+        let mut region = Arm64Frontend.lift_region(code, base_va, entry_va, GuestArch::Arm64)?;
+        let opt_stats = optimize_region_full(
+            &mut region,
+            self.config.enable_dfe,
+            true,
+            self.config.enable_sched,
+        );
+        let compiled = X86_64Backend.compile_with_abi(&region, self.config.caps, abi)?;
+        Ok((compiled, opt_stats))
     }
 
     fn compile_to_bytes(

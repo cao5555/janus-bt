@@ -53,8 +53,8 @@ fn cmd_info() {
     println!("Host CPU  : {}", TargetCaps::host_brand());
     println!("Host Arch : {}", env::consts::ARCH);
     println!("TargetCaps: {caps}");
-    println!("Backends  : arm64 (active + 16MiB JitArena + BL/RET RAS + 1-ins PUSH/POP + NEON VecSumU64/REP + leaf-inline + IBC), x86_64 (Phase 4)");
-    println!("Frontends : x86_64 + i386 (GPR + LSE + TLS + REP + SSE/SSE2) via iced-x86, arm64 (Phase 4)");
+    println!("Backends  : arm64 (active + 16MiB JitArena + BL/RET RAS + 1-ins PUSH/POP + NEON VecSumU64/REP + leaf-inline + IBC), x86_64 (active: SysV + Win64 ABI)");
+    println!("Frontends : x86_64 + i386 (GPR + LSE + TLS + REP + SSE/SSE2) via iced-x86, arm64 (active: AArch64 + arm64e hints + TPIDRRO_EL0)");
 }
 
 // --- Guest x86_64 benchmarks ---

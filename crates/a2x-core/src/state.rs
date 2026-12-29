@@ -19,6 +19,9 @@ pub const REG_R13: u8 = 13;
 pub const REG_R14: u8 = 14;
 pub const REG_R15: u8 = 15;
 
+pub const ARM64_REG_LR: u8 = 30;
+pub const ARM64_REG_SP: u8 = 31;
+
 pub const EXIT_RETURN: u32 = 0;
 pub const EXIT_SYSCALL: u32 = 1;
 pub const EXIT_INT: u32 = 2;
@@ -69,6 +72,10 @@ impl Default for IbcEntry {
 /// - `176..432` : `xmm[0..16]` (16-byte aligned for ARM64 `LDP`/`STP Q`)
 /// - `432..440` : `fs_base`
 /// - `440..448` : `gs_base`
+/// - `448..576` : `regs_ext[0..16]` (ARM64 `X16..X30` + `SP` at index 15)
+/// - `576..832` : `xmm_ext[0..16]` (16-byte aligned, ARM64 `V16..V31`)
+/// - `832..840` : `tpidr_el0`
+/// - `840..848` : `tpidrro_el0` (Apple macOS `arm64`/`arm64e` TLS/pthread pointer)
 #[repr(C, align(16))]
 #[derive(Debug, Clone)]
 pub struct CpuState {
@@ -84,6 +91,10 @@ pub struct CpuState {
     pub xmm: [[u64; 2]; 16],
     pub fs_base: u64,
     pub gs_base: u64,
+    pub regs_ext: [u64; 16],
+    pub xmm_ext: [[u64; 2]; 16],
+    pub tpidr_el0: u64,
+    pub tpidrro_el0: u64,
 }
 
 impl Default for CpuState {
@@ -101,6 +112,10 @@ impl Default for CpuState {
             xmm: [[0; 2]; 16],
             fs_base: 0,
             gs_base: 0,
+            regs_ext: [0; 16],
+            xmm_ext: [[0; 2]; 16],
+            tpidr_el0: 0,
+            tpidrro_el0: 0,
         }
     }
 }
@@ -112,6 +127,58 @@ impl CpuState {
             is_32bit: is_32bit as u32,
             ..Self::default()
         }
+    }
+
+    pub fn arm64_reg(&self, r: u8) -> u64 {
+        if r < 16 {
+            self.regs[r as usize]
+        } else if r < 32 {
+            self.regs_ext[(r - 16) as usize]
+        } else {
+            0
+        }
+    }
+
+    pub fn set_arm64_reg(&mut self, r: u8, val: u64) {
+        if r < 16 {
+            self.regs[r as usize] = val;
+        } else if r < 32 {
+            self.regs_ext[(r - 16) as usize] = val;
+        }
+    }
+
+    pub fn arm64_v(&self, v: u8) -> [u64; 2] {
+        if v < 16 {
+            self.xmm[v as usize]
+        } else if v < 32 {
+            self.xmm_ext[(v - 16) as usize]
+        } else {
+            [0, 0]
+        }
+    }
+
+    pub fn set_arm64_v(&mut self, v: u8, val: [u64; 2]) {
+        if v < 16 {
+            self.xmm[v as usize] = val;
+        } else if v < 32 {
+            self.xmm_ext[(v - 16) as usize] = val;
+        }
+    }
+}
+
+pub const fn arm64_reg_offset(r: u8) -> i32 {
+    if r < 16 {
+        (r as i32) * 8
+    } else {
+        448 + ((r as i32 - 16) * 8)
+    }
+}
+
+pub const fn arm64_xmm_offset(v: u8) -> i32 {
+    if v < 16 {
+        176 + (v as i32) * 16
+    } else {
+        576 + ((v as i32 - 16) * 16)
     }
 }
 
@@ -125,3 +192,7 @@ pub const OFF_IBC_HITS: u32 = 168;
 pub const OFF_XMM: u32 = 176;
 pub const OFF_FS_BASE: u32 = 432;
 pub const OFF_GS_BASE: u32 = 440;
+pub const OFF_REGS_EXT: u32 = 448;
+pub const OFF_XMM_EXT: u32 = 576;
+pub const OFF_TPIDR_EL0: u32 = 832;
+pub const OFF_TPIDRRO_EL0: u32 = 840;

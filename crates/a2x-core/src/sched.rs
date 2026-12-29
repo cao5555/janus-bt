@@ -25,10 +25,10 @@ enum Pipe {
 
 #[derive(Debug, Clone, Copy)]
 struct InstEffects {
-    gpr_read: u16,
-    gpr_write: u16,
-    xmm_read: u16,
-    xmm_write: u16,
+    gpr_read: u32,
+    gpr_write: u32,
+    xmm_read: u32,
+    xmm_write: u32,
     flags_read: bool,
     flags_write: bool,
     mem_read: bool,
@@ -143,16 +143,16 @@ fn schedule_block(insts: &mut Vec<IrInst>) -> usize {
     total_reordered
 }
 
-fn gpr_bit(r: u8) -> u16 {
-    if r < 16 { 1u16 << r } else { 0 }
+fn gpr_bit(r: u8) -> u32 {
+    if r < 32 { 1u32 << r } else { 0 }
 }
 
-fn xmm_bit(r: u8) -> u16 {
-    if r < 16 { 1u16 << r } else { 0 }
+fn xmm_bit(r: u8) -> u32 {
+    if r < 32 { 1u32 << r } else { 0 }
 }
 
-fn addr_gpr_reads(addr: MemAddr) -> u16 {
-    let mut m = 0u16;
+fn addr_gpr_reads(addr: MemAddr) -> u32 {
+    let mut m = 0u32;
     if let Some(b) = addr.base {
         m |= gpr_bit(b);
     }
@@ -254,6 +254,25 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             if op == crate::ir::AluBinOp::Mul {
                 e.latency = e.latency.max(3);
             }
+        }
+        IrInst::Alu3 {
+            op,
+            dst,
+            lhs,
+            rhs,
+            width,
+            set_flags,
+        } => {
+            e.gpr_read |= gpr_bit(lhs);
+            apply_op_read(&mut e, rhs, width);
+            e.gpr_write |= gpr_bit(dst);
+            e.flags_write = set_flags;
+            if op == crate::ir::AluBinOp::Mul {
+                e.latency = e.latency.max(3);
+            }
+        }
+        IrInst::ReadSysReg { dst, .. } => {
+            e.gpr_write |= gpr_bit(dst);
         }
         IrInst::AluMem {
             op,
@@ -600,11 +619,11 @@ fn list_schedule_segment(seg: &[SchedItem]) -> (Vec<usize>, usize) {
     let effs: Vec<InstEffects> = seg.iter().map(|it| effects_of(&it.inst)).collect();
 
     // Versioned base GPR tracking for sound alias disambiguation.
-    let mut gpr_ver = [0u32; 16];
+    let mut gpr_ver = [0u32; 32];
     let mut slot_ver: Vec<Option<(u8, u32, i32, u8)>> = Vec::with_capacity(n);
     for e in &effs {
         let sv = e.mem_slot.map(|(b, disp, w)| {
-            let v = if (b as usize) < 16 { gpr_ver[b as usize] } else { 0 };
+            let v = if (b as usize) < 32 { gpr_ver[b as usize] } else { 0 };
             (b, v, disp, w)
         });
         slot_ver.push(sv);
@@ -630,10 +649,10 @@ fn list_schedule_segment(seg: &[SchedItem]) -> (Vec<usize>, usize) {
     };
 
     // Track last writers & readers since last writer for GPRs, XMMs, and flags.
-    let mut last_gpr_w: [Option<usize>; 16] = [None; 16];
-    let mut gpr_readers: [Vec<usize>; 16] = Default::default();
-    let mut last_xmm_w: [Option<usize>; 16] = [None; 16];
-    let mut xmm_readers: [Vec<usize>; 16] = Default::default();
+    let mut last_gpr_w: [Option<usize>; 32] = [None; 32];
+    let mut gpr_readers: [Vec<usize>; 32] = Default::default();
+    let mut last_xmm_w: [Option<usize>; 32] = [None; 32];
+    let mut xmm_readers: [Vec<usize>; 32] = Default::default();
     let mut last_flags_w: Option<usize> = None;
     let mut flags_readers: Vec<usize> = Vec::new();
     let mut mem_ops: Vec<usize> = Vec::new();

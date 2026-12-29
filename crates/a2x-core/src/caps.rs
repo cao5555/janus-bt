@@ -77,13 +77,28 @@ impl TargetCaps {
                 page_size,
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self {
+                has_tso: true,
+                has_flagm: false,
+                has_flagm2: false,
+                has_afp: false,
+                has_lse: false,
+                has_rcpc: false,
+                has_avx2: std::is_x86_feature_detected!("avx2"),
+                has_apx: false,
+                page_size: 4096,
+            }
+        }
         #[cfg(not(any(
             all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "aarch64")
+            all(target_os = "linux", target_arch = "aarch64"),
+            target_arch = "x86_64"
         )))]
         {
             Self {
-                has_tso: cfg!(target_arch = "x86_64"),
+                has_tso: false,
                 has_flagm: false,
                 has_flagm2: false,
                 has_afp: false,
@@ -132,7 +147,11 @@ impl fmt::Display for TargetCaps {
             self.has_lse,
             self.has_rcpc,
             self.page_size
-        )
+        )?;
+        if self.has_avx2 {
+            write!(f, " AVX2=true")?;
+        }
+        Ok(())
     }
 }
 

@@ -296,7 +296,7 @@ fn test_mem_load_executes_on_apple_silicon() {
 }
 
 #[test]
-fn test_arm64_frontend_placeholder_wired() {
+fn test_arm64_frontend_invalid_opcode_rejected() {
     assert!(Arm64Frontend.lift_region(&[0; 4], 0, 0, GuestArch::Arm64).is_err());
 }
 
@@ -1181,4 +1181,274 @@ fn test_scheduler_preserves_flags_movk_bfi_and_aliasing() {
             assert_eq!(s_on.regs[r], s_off.regs[r], "reg {r} mismatch");
         }
     }
+}
+
+fn arm64_words_to_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn assert_valid_x86_64_code(bytes: &[u8]) {
+    use iced_x86::{Decoder, DecoderOptions};
+    let mut dec = Decoder::with_ip(64, bytes, 0x2000_0000, DecoderOptions::NONE);
+    let mut count = 0usize;
+    while dec.can_decode() {
+        let inst = dec.decode();
+        assert!(
+            !inst.is_invalid(),
+            "invalid x86_64 instruction at offset 0x{:x}",
+            inst.ip() - 0x2000_0000
+        );
+        count += 1;
+    }
+    assert!(count > 0, "empty x86_64 code buffer");
+}
+
+fn run_x86_64_sysv_roundtrip(x64_code: &[u8], arm_state: &mut CpuState) {
+    // Round-trip execute emitted x86_64 machine code on host via X86Frontend -> Arm64Backend!
+    let mut stack = vec![0u8; 8192];
+    stack[8000..8008].copy_from_slice(&SENTINEL_RETURN_VA.to_le_bytes());
+    let sp = unsafe { stack.as_mut_ptr().add(8000) } as u64;
+    let mut host_state = CpuState::new(0x2000_0000, false);
+    host_state.regs[REG_RDI as usize] = (arm_state as *mut CpuState) as u64;
+    host_state.regs[REG_RSP as usize] = sp;
+    let mut eng = ExecutionEngine::new(EngineConfig {
+        enable_sched: false,
+        ..EngineConfig::default()
+    });
+    let reg = eng
+        .compile_region(x64_code, 0x2000_0000, 0x2000_0000, GuestArch::X86_64)
+        .expect("round-trip x86_64 -> arm64 compile failed");
+    reg.execute_once(&mut host_state);
+    assert_eq!(
+        host_state.rip, SENTINEL_RETURN_VA,
+        "x86_64 guest did not return to sentinel"
+    );
+    assert_eq!(
+        host_state.regs[REG_RSP as usize],
+        sp + 8,
+        "host RSP not balanced after x86_64 ret"
+    );
+}
+
+#[test]
+fn test_arm64_to_x86_64_roundtrip_alu_loop_and_csel() {
+    // ARM64 function @ 0x1000:
+    //   pacibsp            (0xD503_237F)
+    //   movz x0, #0        (0xD280_0000)
+    //   movz x1, #0        (0xD280_0001)
+    //   movz x3, #7        (0xD280_00E3)
+    //   movk x3, #1, lsl16 (0xF2A0_0023)
+    //   cbz  x2, done      (+24B = +6 words -> 0x102C)
+    // loop @ 0x1018:
+    //   add  x0, x0, x1    (0x8B01_0000)
+    //   eor  x0, x0, x3    (0xCA03_0000)
+    //   add  x1, x1, #1    (0x9100_0421)
+    //   cmp  x1, x2        (0xEB02_003F)
+    //   b.lo loop          (-16B = -4 words -> 0x1018)
+    // done @ 0x102C:
+    //   cmp  x0, x3        (0xEB03_001F)
+    //   csel x4, x0, x3, hi (0x9A83_8004)
+    //   madd x5, x2, x3, x0 (0x9B03_0045)
+    //   ret                (0xD65F_03C0)
+    let code = arm64_words_to_bytes(&[
+        0xD503_237F,
+        0xD280_0000,
+        0xD280_0001,
+        0xD280_00E3,
+        0xF2A0_0023,
+        0xB400_00C2, // cbz x2, +6 words (done)
+        0x8B01_0000,
+        0xCA03_0000,
+        0x9100_0421,
+        0xEB02_003F,
+        0x54FF_FF83, // b.lo -4 words (loop)
+        0xEB03_001F,
+        0x9A83_8004,
+        0x9B03_0045,
+        0xD65F_03C0,
+    ]);
+
+    let eng = ExecutionEngine::new(EngineConfig::default());
+    let (compiled, _stats) = eng
+        .compile_arm64_to_x86_64(&code, 0x1000, 0x1000, a2x_core::backend::X86HostAbi::SysV)
+        .expect("ARM64 -> x86_64 compile failed");
+    assert_valid_x86_64_code(&compiled.code);
+
+    let mut arm_st = CpuState::new(0x1000, false);
+    arm_st.set_arm64_reg(2, 50);
+    arm_st.set_arm64_reg(30, 0xCAFE_1234_5678_9000);
+    run_x86_64_sysv_roundtrip(&compiled.code, &mut arm_st);
+
+    let mut exp_x0 = 0u64;
+    let x3 = (1u64 << 16) | 7u64;
+    for i in 0..50u64 {
+        exp_x0 = exp_x0.wrapping_add(i) ^ x3;
+    }
+    let exp_x4 = if exp_x0 > x3 { exp_x0 } else { x3 };
+    let exp_x5 = 50u64.wrapping_mul(x3).wrapping_add(exp_x0);
+    assert_eq!(arm_st.arm64_reg(0), exp_x0);
+    assert_eq!(arm_st.arm64_reg(1), 50);
+    assert_eq!(arm_st.arm64_reg(3), x3);
+    assert_eq!(arm_st.arm64_reg(4), exp_x4);
+    assert_eq!(arm_st.arm64_reg(5), exp_x5);
+    assert_eq!(arm_st.rip, 0xCAFE_1234_5678_9000);
+}
+
+#[test]
+fn test_arm64_to_x86_64_roundtrip_mem_ldp_stp_stack_and_tpidrro() {
+    let data: [u64; 6] = [10, 20, 30, 40, 50, 60];
+    let mut gstack = vec![0u8; 4096];
+    let gsp_init = unsafe { gstack.as_mut_ptr().add(3968) } as u64;
+
+    // ARM64 @ 0x1000:
+    //   stp x29, x30, [sp, #-32]!  (0xA9BE_7BFD)
+    //   mov x29, sp                (0x9100_03FD)
+    //   mrs x8, tpidrro_el0        (0xD53B_D068)
+    //   movz x0, #0                (0xD280_0000)
+    // loop @ 0x1010:
+    //   ldr x3, [x1], #8           (0xF840_8423)
+    //   add x0, x0, x3             (0x8B03_0000)
+    //   sub x2, x2, #1             (0xD100_0442)
+    //   cbnz x2, loop              (0xB5FF_FFA2 -> -3 words)
+    //   ldp x29, x30, [sp], #32    (0xA8C2_7BFD)
+    //   ret                        (0xD65F_03C0)
+    let code = arm64_words_to_bytes(&[
+        0xA9BE_7BFD,
+        0x9100_03FD,
+        0xD53B_D068,
+        0xD280_0000,
+        0xF840_8423,
+        0x8B03_0000,
+        0xD100_0442,
+        0xB5FF_FFA2,
+        0xA8C2_7BFD,
+        0xD65F_03C0,
+    ]);
+
+    let eng = ExecutionEngine::new(EngineConfig::default());
+    let (compiled, _stats) = eng
+        .compile_arm64_to_x86_64(&code, 0x1000, 0x1000, a2x_core::backend::X86HostAbi::SysV)
+        .expect("ARM64 -> x86_64 mem/TLS compile failed");
+    assert_valid_x86_64_code(&compiled.code);
+
+    let mut arm_st = CpuState::new(0x1000, false);
+    arm_st.set_arm64_reg(1, data.as_ptr() as u64);
+    arm_st.set_arm64_reg(2, data.len() as u64);
+    arm_st.set_arm64_reg(29, 0xAAAA_BBBB_CCCC_DDDD);
+    arm_st.set_arm64_reg(30, 0x1234_5678_9ABC_0000);
+    arm_st.set_arm64_reg(31, gsp_init);
+    arm_st.tpidrro_el0 = 0x7FFF_DEAD_BEEF_0040;
+
+    run_x86_64_sysv_roundtrip(&compiled.code, &mut arm_st);
+
+    assert_eq!(arm_st.arm64_reg(0), data.iter().sum::<u64>());
+    assert_eq!(arm_st.arm64_reg(2), 0);
+    assert_eq!(arm_st.arm64_reg(8), 0x7FFF_DEAD_BEEF_0040);
+    assert_eq!(arm_st.arm64_reg(29), 0xAAAA_BBBB_CCCC_DDDD);
+    assert_eq!(arm_st.arm64_reg(30), 0x1234_5678_9ABC_0000);
+    assert_eq!(arm_st.arm64_reg(31), gsp_init);
+    assert_eq!(arm_st.rip, 0x1234_5678_9ABC_0000);
+}
+
+#[test]
+fn test_arm64_to_x86_64_roundtrip_fp_and_neon() {
+    let vec_a: [f32; 4] = [1.0, 2.5, -3.0, 4.25];
+    let vec_b: [f32; 4] = [2.0, 4.0, 1.5, -2.0];
+    let mut vec_out: [f32; 4] = [0.0; 4];
+
+    // ARM64 @ 0x1000:
+    //   ldr q0, [x0]            (0x3DC0_0000)
+    //   ldr q1, [x1]            (0x3DC0_0021)
+    //   fadd v0.4s, v0.4s, v1.4s (0x4E21_D400)
+    //   fmul v0.4s, v0.4s, v1.4s (0x6E21_DC00)
+    //   str q0, [x2]            (0x3D80_0040)
+    //   scvtf d2, x3            (0x9E62_0062)
+    //   fadd d2, d2, d3         (0x1E63_2842)
+    //   fcvtzs x4, d2           (0x9E78_0044)
+    //   ret                     (0xD65F_03C0)
+    let code = arm64_words_to_bytes(&[
+        0x3DC0_0000,
+        0x3DC0_0021,
+        0x4E21_D400,
+        0x6E21_DC00,
+        0x3D80_0040,
+        0x9E62_0062,
+        0x1E63_2842,
+        0x9E78_0044,
+        0xD65F_03C0,
+    ]);
+
+    let eng = ExecutionEngine::new(EngineConfig::default());
+    let (compiled, _stats) = eng
+        .compile_arm64_to_x86_64(&code, 0x1000, 0x1000, a2x_core::backend::X86HostAbi::SysV)
+        .expect("ARM64 -> x86_64 FP/NEON compile failed");
+    assert_valid_x86_64_code(&compiled.code);
+
+    let mut arm_st = CpuState::new(0x1000, false);
+    arm_st.set_arm64_reg(0, vec_a.as_ptr() as u64);
+    arm_st.set_arm64_reg(1, vec_b.as_ptr() as u64);
+    arm_st.set_arm64_reg(2, vec_out.as_mut_ptr() as u64);
+    arm_st.set_arm64_reg(3, 19);
+    arm_st.set_arm64_v(3, [23.75f64.to_bits(), 0]);
+    arm_st.set_arm64_reg(30, 0x5555_0000);
+
+    run_x86_64_sysv_roundtrip(&compiled.code, &mut arm_st);
+
+    for k in 0..4 {
+        let exp = (vec_a[k] + vec_b[k]) * vec_b[k];
+        assert_eq!(vec_out[k].to_bits(), exp.to_bits(), "NEON lane {k} mismatch");
+    }
+    assert_eq!(arm_st.arm64_reg(4), 42);
+    assert_eq!(f64::from_bits(arm_st.arm64_v(2)[0]), 42.75);
+}
+
+#[test]
+fn test_arm64_to_x86_64_win64_abi_and_encoding() {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
+    // ARM64 function using callee-saved X29/X30 + TPIDRRO_EL0 + NEON
+    let code = arm64_words_to_bytes(&[
+        0xD503_237F, // pacibsp
+        0xD53B_D060, // mrs x0, tpidrro_el0
+        0x4E21_D400, // fadd v0.4s, v0.4s, v1.4s
+        0xD65F_03C0, // ret
+    ]);
+
+    let eng = ExecutionEngine::new(EngineConfig::default());
+    let (compiled, _stats) = eng
+        .compile_arm64_to_x86_64(&code, 0x1000, 0x1000, a2x_core::backend::X86HostAbi::Win64)
+        .expect("ARM64 -> x86_64 Win64 compile failed");
+    assert_valid_x86_64_code(&compiled.code);
+
+    let mut dec = Decoder::with_ip(64, &compiled.code, 0, DecoderOptions::NONE);
+    let mut saw_rcx_state = false;
+    let mut saw_xmm6_save = false;
+    let mut saw_sub_168 = false;
+    while dec.can_decode() {
+        let ins = dec.decode();
+        if ins.mnemonic() == Mnemonic::Mov
+            && ins.op_register(0) == Register::RBP
+            && ins.op_register(1) == Register::RCX
+        {
+            saw_rcx_state = true;
+        }
+        if ins.mnemonic() == Mnemonic::Movups
+            && ins.memory_base() == Register::RSP
+            && ins.op_register(1) == Register::XMM6
+        {
+            saw_xmm6_save = true;
+        }
+        if ins.mnemonic() == Mnemonic::Sub
+            && ins.op_register(0) == Register::RSP
+            && ins.immediate32() == 168
+        {
+            saw_sub_168 = true;
+        }
+    }
+    assert!(saw_rcx_state, "Win64 prologue must load CpuState* from RCX into RBP");
+    assert!(saw_xmm6_save, "Win64 prologue must save callee-saved XMM6..XMM15");
+    assert!(saw_sub_168, "Win64 prologue must allocate 168B (160B XMM + 8B align)");
 }

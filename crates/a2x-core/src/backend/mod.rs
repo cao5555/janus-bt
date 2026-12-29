@@ -27,6 +27,22 @@ pub struct CompiledCode {
     pub arm64_insts_reordered: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X86HostAbi {
+    SysV,
+    Win64,
+}
+
+impl X86HostAbi {
+    pub const fn host_default() -> Self {
+        if cfg!(windows) {
+            Self::Win64
+        } else {
+            Self::SysV
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CompileOpts {
     pub caps: TargetCaps,

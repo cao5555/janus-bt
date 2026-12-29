@@ -442,6 +442,36 @@ impl Arm64Backend {
                             }
                         }
                     }
+                    IrInst::Alu3 {
+                        op,
+                        dst,
+                        lhs,
+                        rhs,
+                        width,
+                        set_flags,
+                    } => {
+                        let d = dst as u32;
+                        let l = lhs as u32;
+                        let is64 = width.is_64();
+                        let r = em.load_operand(SCR0, rhs, width, MemOrder::Tso, caps);
+                        em.emit_alu(op, is64, set_flags, d, l, r);
+                        if set_flags {
+                            match op {
+                                AluBinOp::Sub => cf_inverted = true,
+                                AluBinOp::Add | AluBinOp::And | AluBinOp::Or | AluBinOp::Xor => {
+                                    cf_inverted = false;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    IrInst::ReadSysReg { dst, sys } => {
+                        let off = match sys {
+                            crate::ir::SysReg::TpidrEl0 => crate::state::OFF_TPIDR_EL0,
+                            crate::ir::SysReg::TpidrroEl0 => crate::state::OFF_TPIDRRO_EL0,
+                        };
+                        em.emit(ldr_uimm(Width::B64, dst as u32, STATE_PTR, off));
+                    }
                     IrInst::AluMem {
                         op,
                         dst_mem,
@@ -1590,6 +1620,20 @@ impl Arm64Backend {
                     });
                     em.emit(0xD65F_03C0); // RET (ARM64 hardware Return Address Stack!)
                 }
+                Terminator::Arm64Return { reg } => {
+                    if has_direct_calls {
+                        em.emit(ldp_post(22, 30, SP, 16));
+                    }
+                    em.emit(mov_reg(true, SCR0, reg as u32));
+                    em.emit_mov_imm32(SCR1, EXIT_RETURN);
+                    em.emit_mov_imm32(SCR2, 0);
+                    let wi = em.words.len();
+                    em.emit(0x1400_0000);
+                    epi_fixups.push(LabelFixup {
+                        word_idx: wi,
+                        kind: FixupKind::B,
+                    });
+                }
                 Terminator::Exit { next_rip, reason } => {
                     if reason != EXIT_SYSCALL && reason != EXIT_INT {
                         em.emit_mov_imm64(SCR0, next_rip);
@@ -2664,6 +2708,8 @@ fn inst_written_gpr_mask(inst: &IrInst) -> u16 {
         | IrInst::MovSx { dst, .. }
         | IrInst::Lea { dst, .. }
         | IrInst::Alu { dst, .. }
+        | IrInst::Alu3 { dst, .. }
+        | IrInst::ReadSysReg { dst, .. }
         | IrInst::Neg { dst, .. }
         | IrInst::Not { dst, .. }
         | IrInst::CMov { dst, .. }

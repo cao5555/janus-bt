@@ -1,13 +1,1620 @@
-//! Phase 4 placeholder: x86_64 host backend for bidirectional `ARM64 -> x86_64`.
+//! Portable `x86_64` host backend (`IrRegion -> x86_64` machine code) supporting
+//! both **System V AMD64 ABI** (Linux/macOS) and **Microsoft x64 ABI** (Windows / `reimsgo`).
+//!
+//! ABI of emitted entry point:
+//!   `extern "C" fn(state: *mut CpuState)`
+//!   - SysV : `RDI = state`
+//!   - Win64: `RCX = state`, preserves `XMM6..XMM15`
+//!
+//! Register allocation:
+//! - `RBP (5)`       : `CpuState*` (callee-saved)
+//! - `RAX/RCX/RDX`   : scratch registers
+//! - `RSP (4)`       : host stack pointer (strictly reserved)
+//! - Guest `0..=9`   : pinned to `RDI, RSI, RBX, R8..R14`
+//! - Guest `31` (SP) : pinned to `R15` for `GuestArch::Arm64` (else guest `10 -> R15`)
+//! - Other guest GPRs: spilled cleanly to `[RBP + arm64_reg_offset(r)]`
+//! - Guest `V0..=V13`: pinned to `XMM0..=XMM13` (`XMM14/XMM15` scratch; `V14..=V31` in `[RBP + ...]`)
 
-use crate::backend::{CompiledCode, HostBackend};
+use crate::backend::{CompiledCode, DirectPatchSite, HostBackend, X86HostAbi};
 use crate::caps::TargetCaps;
-use crate::ir::IrRegion;
+use crate::ir::{
+    AluBinOp, CondCode, FpBinOp, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand,
+    SegBase, SideTableEntry, SimdBitOp, SimdElem, SysReg, Terminator, Width, XmmSrc,
+};
+use crate::state::{
+    arm64_reg_offset, arm64_xmm_offset, EXIT_BRANCH, EXIT_RETURN, OFF_EXIT_IMM, OFF_EXIT_REASON,
+    OFF_FS_BASE, OFF_GS_BASE, OFF_RIP, OFF_TPIDRRO_EL0, OFF_TPIDR_EL0, REG_RAX, REG_RDX,
+};
+
+// Hardware x86_64 register indices
+const RAX: u8 = 0;
+const RCX: u8 = 1;
+const RDX: u8 = 2;
+const RBX: u8 = 3;
+const RSP: u8 = 4;
+const RBP: u8 = 5; // STATE_PTR
+const RSI: u8 = 6;
+const RDI: u8 = 7;
+const R8: u8 = 8;
+const R9: u8 = 9;
+const R10: u8 = 10;
+const R11: u8 = 11;
+const R12: u8 = 12;
+const R13: u8 = 13;
+const R14: u8 = 14;
+const R15: u8 = 15;
+
+const XSCR0: u8 = 14;
+const XSCR1: u8 = 15;
+
+const PINNED_GPRS: [(u8, u8); 10] = [
+    (0, RDI),
+    (1, RSI),
+    (2, RBX),
+    (3, R8),
+    (4, R9),
+    (5, R10),
+    (6, R11),
+    (7, R12),
+    (8, R13),
+    (9, R14),
+];
 
 pub struct X86_64Backend;
 
 impl HostBackend for X86_64Backend {
-    fn compile(&self, _region: &IrRegion, _caps: TargetCaps) -> Result<CompiledCode, String> {
-        Err("X86_64Backend is scheduled for Phase 4 (bidirectional ARM64 -> x86_64)".to_string())
+    fn compile(&self, region: &IrRegion, caps: TargetCaps) -> Result<CompiledCode, String> {
+        self.compile_with_abi(region, caps, X86HostAbi::host_default())
+    }
+}
+
+struct Rel32Fixup {
+    disp_off: usize,
+    target_bb: usize,
+}
+
+struct LabelFixup {
+    disp_off: usize,
+}
+
+impl X86_64Backend {
+    pub fn compile_with_abi(
+        &self,
+        region: &IrRegion,
+        _caps: TargetCaps,
+        abi: X86HostAbi,
+    ) -> Result<CompiledCode, String> {
+        let is_arm64 = region.arch == GuestArch::Arm64;
+        let mut em = X64Emitter {
+            code: Vec::with_capacity(1024),
+            side_table: Vec::new(),
+            patch_sites: Vec::new(),
+            is_arm64,
+            tso_plain_loads: 0,
+            addr_modes_fused: 0,
+            imm_shifts_emitted: 0,
+        };
+
+        // --- Prologue ---
+        match abi {
+            X86HostAbi::SysV => {
+                // 6 pushes (48B) + ret (8B) = 56B -> sub rsp, 8 aligns RSP to 16B.
+                em.push_r64(RBX);
+                em.push_r64(RBP);
+                em.push_r64(R12);
+                em.push_r64(R13);
+                em.push_r64(R14);
+                em.push_r64(R15);
+                em.sub_r64_imm32(RSP, 8);
+                em.mov_rr(true, RBP, RDI);
+            }
+            X86HostAbi::Win64 => {
+                // 8 pushes (64B) + ret (8B) = 72B -> sub rsp, 168 aligns RSP to 16B
+                // and provides 160B for saving XMM6..XMM15.
+                em.push_r64(RBX);
+                em.push_r64(RBP);
+                em.push_r64(RDI);
+                em.push_r64(RSI);
+                em.push_r64(R12);
+                em.push_r64(R13);
+                em.push_r64(R14);
+                em.push_r64(R15);
+                em.sub_r64_imm32(RSP, 168);
+                for k in 0..10u8 {
+                    em.movups_store_mem(RSP, (k as i32) * 16, 6 + k);
+                }
+                em.mov_rr(true, RBP, RCX);
+            }
+        }
+
+        // Load pinned GPRs & XMM0..13 from CpuState.
+        for &(g, h) in &PINNED_GPRS {
+            em.mov_load_rm(Width::B64, h, RBP, arm64_reg_offset(g));
+        }
+        let sp_guest = if is_arm64 { 31 } else { 10 };
+        em.mov_load_rm(Width::B64, R15, RBP, arm64_reg_offset(sp_guest));
+        for v in 0..14u8 {
+            em.movups_load_mem(v, RBP, arm64_xmm_offset(v));
+        }
+
+        let mut bb_offsets = vec![0usize; region.blocks.len()];
+        let mut fixups: Vec<Rel32Fixup> = Vec::new();
+        let mut epi_fixups: Vec<LabelFixup> = Vec::new();
+
+        for (idx, bb) in region.blocks.iter().enumerate() {
+            bb_offsets[idx] = em.code.len();
+            for inst in &bb.insts {
+                em.emit_inst(inst)?;
+            }
+
+            match bb.term {
+                Terminator::Branch { target } => {
+                    if target != idx + 1 {
+                        let off = em.jmp_rel32_placeholder();
+                        fixups.push(Rel32Fixup {
+                            disp_off: off,
+                            target_bb: target,
+                        });
+                    }
+                }
+                Terminator::CondBranch {
+                    cc,
+                    target,
+                    fallthrough,
+                } => {
+                    if target == idx + 1 && fallthrough != idx + 1 {
+                        let off = em.jcc_rel32_placeholder(cc_to_x86(cc) ^ 1);
+                        fixups.push(Rel32Fixup {
+                            disp_off: off,
+                            target_bb: fallthrough,
+                        });
+                    } else {
+                        let off = em.jcc_rel32_placeholder(cc_to_x86(cc));
+                        fixups.push(Rel32Fixup {
+                            disp_off: off,
+                            target_bb: target,
+                        });
+                        if fallthrough != idx + 1 {
+                            let foff = em.jmp_rel32_placeholder();
+                            fixups.push(Rel32Fixup {
+                                disp_off: foff,
+                                target_bb: fallthrough,
+                            });
+                        }
+                    }
+                }
+                Terminator::CbzBranch {
+                    reg,
+                    is_nz,
+                    is64,
+                    target,
+                    fallthrough,
+                } => {
+                    let w = if is64 { Width::B64 } else { Width::B32 };
+                    let hr = em.load_guest_gpr(RAX, reg, w);
+                    em.test_rr(is64, hr, hr);
+                    let xcc = if is_nz { 5 /* NE */ } else { 4 /* E */ };
+                    if target == idx + 1 && fallthrough != idx + 1 {
+                        let off = em.jcc_rel32_placeholder(xcc ^ 1);
+                        fixups.push(Rel32Fixup {
+                            disp_off: off,
+                            target_bb: fallthrough,
+                        });
+                    } else {
+                        let off = em.jcc_rel32_placeholder(xcc);
+                        fixups.push(Rel32Fixup {
+                            disp_off: off,
+                            target_bb: target,
+                        });
+                        if fallthrough != idx + 1 {
+                            let foff = em.jmp_rel32_placeholder();
+                            fixups.push(Rel32Fixup {
+                                disp_off: foff,
+                                target_bb: fallthrough,
+                            });
+                        }
+                    }
+                }
+                Terminator::DirectBranchExt { target_va } => {
+                    let patch_off = em.code.len() as u32;
+                    em.mov_r_imm64(RAX, target_va);
+                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
+                    em.mov_r_imm64(RCX, EXIT_BRANCH as u64);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
+                    em.mov_r_imm64(RDX, 0);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+                    em.patch_sites.push(DirectPatchSite {
+                        host_offset: patch_off,
+                        target_va,
+                        is_call: false,
+                    });
+                    epi_fixups.push(LabelFixup {
+                        disp_off: em.jmp_rel32_placeholder(),
+                    });
+                }
+                Terminator::DirectCallExt { target_va, .. } => {
+                    let patch_off = em.code.len() as u32;
+                    em.mov_r_imm64(RAX, target_va);
+                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
+                    em.mov_r_imm64(RCX, EXIT_BRANCH as u64);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
+                    em.mov_r_imm64(RDX, 0);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+                    em.patch_sites.push(DirectPatchSite {
+                        host_offset: patch_off,
+                        target_va,
+                        is_call: true,
+                    });
+                    epi_fixups.push(LabelFixup {
+                        disp_off: em.jmp_rel32_placeholder(),
+                    });
+                }
+                Terminator::IndirectBranch { reg } => {
+                    let hr = em.load_guest_gpr(RAX, reg, Width::B64);
+                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, hr);
+                    em.mov_r_imm64(RCX, EXIT_BRANCH as u64);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
+                    em.mov_r_imm64(RDX, 0);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+                    epi_fixups.push(LabelFixup {
+                        disp_off: em.jmp_rel32_placeholder(),
+                    });
+                }
+                Terminator::IndirectMemBranch { addr } => {
+                    em.emit_addr(RDX, addr);
+                    em.mov_load_rm(Width::B64, RAX, RDX, 0);
+                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
+                    em.mov_r_imm64(RCX, EXIT_BRANCH as u64);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
+                    em.mov_r_imm64(RDX, 0);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+                    epi_fixups.push(LabelFixup {
+                        disp_off: em.jmp_rel32_placeholder(),
+                    });
+                }
+                Terminator::Return => {
+                    em.mov_r_imm64(RAX, 0);
+                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
+                    em.mov_r_imm64(RCX, EXIT_RETURN as u64);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
+                    em.mov_r_imm64(RDX, 0);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+                    epi_fixups.push(LabelFixup {
+                        disp_off: em.jmp_rel32_placeholder(),
+                    });
+                }
+                Terminator::Arm64Return { reg } => {
+                    let hr = em.load_guest_gpr(RAX, reg, Width::B64);
+                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, hr);
+                    em.mov_r_imm64(RCX, EXIT_RETURN as u64);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
+                    em.mov_r_imm64(RDX, 0);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+                    epi_fixups.push(LabelFixup {
+                        disp_off: em.jmp_rel32_placeholder(),
+                    });
+                }
+                Terminator::Exit { next_rip, reason } => {
+                    em.mov_r_imm64(RAX, next_rip);
+                    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
+                    em.mov_r_imm64(RCX, reason as u64);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
+                    em.mov_r_imm64(RDX, 0);
+                    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+                    epi_fixups.push(LabelFixup {
+                        disp_off: em.jmp_rel32_placeholder(),
+                    });
+                }
+            }
+        }
+
+        // --- Epilogue ---
+        let epi_off = em.code.len();
+        for &(g, h) in &PINNED_GPRS {
+            em.mov_store_mr(Width::B64, RBP, arm64_reg_offset(g), h);
+        }
+        em.mov_store_mr(Width::B64, RBP, arm64_reg_offset(sp_guest), R15);
+        for v in 0..14u8 {
+            em.movups_store_mem(RBP, arm64_xmm_offset(v), v);
+        }
+        match abi {
+            X86HostAbi::SysV => {
+                em.add_r64_imm32(RSP, 8);
+                em.pop_r64(R15);
+                em.pop_r64(R14);
+                em.pop_r64(R13);
+                em.pop_r64(R12);
+                em.pop_r64(RBP);
+                em.pop_r64(RBX);
+            }
+            X86HostAbi::Win64 => {
+                for k in 0..10u8 {
+                    em.movups_load_mem(6 + k, RSP, (k as i32) * 16);
+                }
+                em.add_r64_imm32(RSP, 168);
+                em.pop_r64(R15);
+                em.pop_r64(R14);
+                em.pop_r64(R13);
+                em.pop_r64(R12);
+                em.pop_r64(RSI);
+                em.pop_r64(RDI);
+                em.pop_r64(RBP);
+                em.pop_r64(RBX);
+            }
+        }
+        em.emit_u8(0xC3); // RET
+
+        // --- Patch rel32 fixups ---
+        for fx in fixups {
+            let dst = bb_offsets[fx.target_bb] as isize;
+            let rel = (dst - (fx.disp_off as isize + 4)) as i32;
+            em.code[fx.disp_off..fx.disp_off + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        for fx in epi_fixups {
+            let rel = (epi_off as isize - (fx.disp_off as isize + 4)) as i32;
+            em.code[fx.disp_off..fx.disp_off + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+
+        Ok(CompiledCode {
+            code: em.code,
+            side_table: em.side_table,
+            patch_sites: em.patch_sites,
+            tso_plain_loads: em.tso_plain_loads,
+            ordered_loads: 0,
+            addr_modes_fused: em.addr_modes_fused,
+            imm_shifts_emitted: em.imm_shifts_emitted,
+            licm_consts_hoisted: 0,
+            ea_cse_hits: 0,
+            arm64_insts_reordered: 0,
+        })
+    }
+}
+
+struct X64Emitter {
+    code: Vec<u8>,
+    side_table: Vec<SideTableEntry>,
+    patch_sites: Vec<DirectPatchSite>,
+    is_arm64: bool,
+    tso_plain_loads: usize,
+    addr_modes_fused: usize,
+    imm_shifts_emitted: usize,
+}
+
+impl X64Emitter {
+    fn pinned_gpr(&self, g: u8) -> Option<u8> {
+        for &(gr, hr) in &PINNED_GPRS {
+            if gr == g {
+                return Some(hr);
+            }
+        }
+        if self.is_arm64 && g == 31 {
+            return Some(R15);
+        }
+        if !self.is_arm64 && g == 10 {
+            return Some(R15);
+        }
+        None
+    }
+
+    fn pinned_xmm(&self, v: u8) -> Option<u8> {
+        if v < 14 { Some(v) } else { None }
+    }
+
+    fn load_guest_gpr(&mut self, scratch: u8, g: u8, w: Width) -> u8 {
+        if let Some(hr) = self.pinned_gpr(g) {
+            hr
+        } else {
+            self.mov_load_rm(w, scratch, RBP, arm64_reg_offset(g));
+            scratch
+        }
+    }
+
+    fn load_guest_gpr_into(&mut self, dst: u8, g: u8, w: Width) {
+        if let Some(hr) = self.pinned_gpr(g) {
+            if hr != dst {
+                self.mov_rr(w.is_64(), dst, hr);
+            }
+        } else {
+            self.mov_load_rm(w, dst, RBP, arm64_reg_offset(g));
+        }
+    }
+
+    fn store_guest_gpr(&mut self, g: u8, src: u8, w: Width) {
+        if let Some(hr) = self.pinned_gpr(g) {
+            if w == Width::B8 || w == Width::B16 {
+                // On x86_64/ARM64 partial writes only update low bits or zero-extend depending on ISA.
+                self.mov_rr_width(w, hr, src);
+            } else if w == Width::B32 {
+                self.mov_rr(false, hr, src);
+            } else if hr != src {
+                self.mov_rr(true, hr, src);
+            }
+        } else if w == Width::B32 {
+            // Zero-extend 32-bit write into 64-bit state slot.
+            self.mov_rr(false, src, src);
+            self.mov_store_mr(Width::B64, RBP, arm64_reg_offset(g), src);
+        } else {
+            self.mov_store_mr(w, RBP, arm64_reg_offset(g), src);
+        }
+    }
+
+    fn load_operand(&mut self, scratch: u8, op: Operand, w: Width) -> u8 {
+        match op {
+            Operand::Reg(g) => self.load_guest_gpr(scratch, g, w),
+            Operand::Imm(imm) => {
+                if w.is_64() {
+                    self.mov_r_imm64(scratch, imm);
+                } else {
+                    self.mov_r_imm32(scratch, imm as u32);
+                }
+                scratch
+            }
+            Operand::Mem(addr) => {
+                self.emit_addr(RDX, addr);
+                self.tso_plain_loads += 1;
+                self.mov_load_rm(w, scratch, RDX, 0);
+                scratch
+            }
+        }
+    }
+
+    fn load_xmm(&mut self, scratch: u8, v: u8, elem: SimdElem) -> u8 {
+        if let Some(hx) = self.pinned_xmm(v) {
+            hx
+        } else {
+            let off = arm64_xmm_offset(v);
+            match elem {
+                SimdElem::F32 | SimdElem::I32 => self.movss_load_mem(scratch, RBP, off),
+                SimdElem::F64 | SimdElem::I64 => self.movsd_load_mem(scratch, RBP, off),
+                _ => self.movups_load_mem(scratch, RBP, off),
+            }
+            scratch
+        }
+    }
+
+    fn load_xmm_src(&mut self, scratch: u8, src: XmmSrc, elem: SimdElem) -> u8 {
+        match src {
+            XmmSrc::Reg(v) => self.load_xmm(scratch, v, elem),
+            XmmSrc::Mem(addr) => {
+                self.emit_addr(RDX, addr);
+                self.tso_plain_loads += 1;
+                match elem {
+                    SimdElem::F32 | SimdElem::I32 => self.movss_load_mem(scratch, RDX, 0),
+                    SimdElem::F64 | SimdElem::I64 => self.movsd_load_mem(scratch, RDX, 0),
+                    _ => self.movups_load_mem(scratch, RDX, 0),
+                }
+                scratch
+            }
+        }
+    }
+
+    fn store_xmm(&mut self, v: u8, src_hx: u8, elem: SimdElem) {
+        if let Some(hx) = self.pinned_xmm(v) {
+            if hx != src_hx {
+                match elem {
+                    SimdElem::F32 | SimdElem::I32 => self.movss_rr(hx, src_hx),
+                    SimdElem::F64 | SimdElem::I64 => self.movsd_rr(hx, src_hx),
+                    _ => self.movups_rr(hx, src_hx),
+                }
+            }
+        } else {
+            let off = arm64_xmm_offset(v);
+            match elem {
+                SimdElem::F32 | SimdElem::I32 => self.movss_store_mem(RBP, off, src_hx),
+                SimdElem::F64 | SimdElem::I64 => self.movsd_store_mem(RBP, off, src_hx),
+                _ => self.movups_store_mem(RBP, off, src_hx),
+            }
+        }
+    }
+
+    fn emit_addr(&mut self, dst: u8, addr: MemAddr) {
+        if let Some(abs) = addr.abs_base {
+            self.mov_r_imm64(dst, abs);
+        } else {
+            match (addr.base, addr.index) {
+                (Some(b), Some(idx)) => {
+                    let hb = self.load_guest_gpr(dst, b, Width::B64);
+                    if hb != dst {
+                        self.mov_rr(true, dst, hb);
+                    }
+                    let hi = self.load_guest_gpr(RCX, idx, Width::B64);
+                    let sh = match addr.scale {
+                        2 => 1,
+                        4 => 2,
+                        8 => 3,
+                        _ => 0,
+                    };
+                    if sh > 0 {
+                        if hi == RCX {
+                            self.shift_ri(true, AluBinOp::Shl, RCX, sh);
+                            self.alu_rr(true, AluBinOp::Add, dst, RCX);
+                        } else {
+                            self.mov_rr(true, RCX, hi);
+                            self.shift_ri(true, AluBinOp::Shl, RCX, sh);
+                            self.alu_rr(true, AluBinOp::Add, dst, RCX);
+                        }
+                    } else {
+                        self.alu_rr(true, AluBinOp::Add, dst, hi);
+                    }
+                }
+                (Some(b), None) => {
+                    let hb = self.load_guest_gpr(dst, b, Width::B64);
+                    if hb != dst {
+                        self.mov_rr(true, dst, hb);
+                    }
+                }
+                (None, Some(idx)) => {
+                    let hi = self.load_guest_gpr(dst, idx, Width::B64);
+                    if hi != dst {
+                        self.mov_rr(true, dst, hi);
+                    }
+                    let sh = match addr.scale {
+                        2 => 1,
+                        4 => 2,
+                        8 => 3,
+                        _ => 0,
+                    };
+                    if sh > 0 {
+                        self.shift_ri(true, AluBinOp::Shl, dst, sh);
+                    }
+                }
+                (None, None) => {
+                    self.mov_r_imm32(dst, 0);
+                }
+            }
+            if addr.disp != 0 {
+                if addr.disp > 0 {
+                    self.add_r64_imm32(dst, addr.disp as u32);
+                } else {
+                    self.sub_r64_imm32(dst, addr.disp.unsigned_abs());
+                }
+            }
+        }
+        match addr.seg {
+            SegBase::Fs => {
+                self.mov_load_rm(Width::B64, RCX, RBP, OFF_FS_BASE as i32);
+                self.alu_rr(true, AluBinOp::Add, dst, RCX);
+            }
+            SegBase::Gs => {
+                self.mov_load_rm(Width::B64, RCX, RBP, OFF_GS_BASE as i32);
+                self.alu_rr(true, AluBinOp::Add, dst, RCX);
+            }
+            SegBase::None => {}
+        }
+    }
+
+    fn emit_inst(&mut self, inst: &IrInst) -> Result<(), String> {
+        match *inst {
+            IrInst::GuestPc(va) => {
+                self.side_table.push(SideTableEntry {
+                    host_offset: self.code.len() as u32,
+                    guest_pc: va,
+                });
+            }
+            IrInst::Nop => self.emit_u8(0x90),
+            IrInst::Fence => self.emit_bytes(&[0x0F, 0xAE, 0xF0]), // MFENCE
+            IrInst::ReadSysReg { dst, sys } => {
+                let off = match sys {
+                    SysReg::TpidrEl0 => OFF_TPIDR_EL0,
+                    SysReg::TpidrroEl0 => OFF_TPIDRRO_EL0,
+                };
+                let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                self.mov_load_rm(Width::B64, d_hr, RBP, off as i32);
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, Width::B64);
+                }
+            }
+            IrInst::Mov { dst, src, width } => {
+                let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                match src {
+                    Operand::Imm(imm) => {
+                        if width.is_64() {
+                            self.mov_r_imm64(d_hr, imm);
+                        } else {
+                            self.mov_r_imm32(d_hr, imm as u32);
+                        }
+                    }
+                    Operand::Reg(s) => {
+                        let s_hr = self.load_guest_gpr(RCX, s, width);
+                        if d_hr != s_hr {
+                            self.mov_rr_width(width, d_hr, s_hr);
+                        } else if width == Width::B32 {
+                            self.mov_rr(false, d_hr, d_hr);
+                        }
+                    }
+                    Operand::Mem(addr) => {
+                        self.emit_addr(RDX, addr);
+                        self.tso_plain_loads += 1;
+                        self.mov_load_rm(width, d_hr, RDX, 0);
+                    }
+                }
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, width);
+                }
+            }
+            IrInst::MovZx {
+                dst,
+                src,
+                src_width,
+            } => {
+                let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                match src {
+                    Operand::Mem(addr) => {
+                        self.emit_addr(RDX, addr);
+                        self.tso_plain_loads += 1;
+                        match src_width {
+                            Width::B8 => self.movzx_rm(true, false, d_hr, RDX, 0),
+                            Width::B16 => self.movzx_rm(true, true, d_hr, RDX, 0),
+                            Width::B32 => self.mov_load_rm(Width::B32, d_hr, RDX, 0),
+                            Width::B64 => self.mov_load_rm(Width::B64, d_hr, RDX, 0),
+                        }
+                    }
+                    Operand::Reg(s) => {
+                        let s_hr = self.load_guest_gpr(RCX, s, src_width);
+                        match src_width {
+                            Width::B8 => self.movzx_rr(true, false, d_hr, s_hr),
+                            Width::B16 => self.movzx_rr(true, true, d_hr, s_hr),
+                            Width::B32 => self.mov_rr(false, d_hr, s_hr),
+                            Width::B64 => self.mov_rr(true, d_hr, s_hr),
+                        }
+                    }
+                    Operand::Imm(imm) => {
+                        self.mov_r_imm64(d_hr, imm);
+                    }
+                }
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, Width::B64);
+                }
+            }
+            IrInst::MovSx {
+                dst,
+                src,
+                src_width,
+                dst_width,
+            } => {
+                let is64 = dst_width.is_64();
+                let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                let s_hr = self.load_operand(RCX, src, src_width);
+                match src_width {
+                    Width::B8 => self.movsx_rr(is64, 0, d_hr, s_hr),
+                    Width::B16 => self.movsx_rr(is64, 1, d_hr, s_hr),
+                    Width::B32 if is64 => self.movsxd_rr(d_hr, s_hr),
+                    Width::B32 => self.mov_rr(false, d_hr, s_hr),
+                    Width::B64 => self.mov_rr(true, d_hr, s_hr),
+                }
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, dst_width);
+                }
+            }
+            IrInst::Lea { dst, addr, width } => {
+                let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                self.emit_addr(d_hr, addr);
+                self.addr_modes_fused += 1;
+                if !width.is_64() {
+                    self.mov_rr(false, d_hr, d_hr);
+                }
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, width);
+                }
+            }
+            IrInst::Alu {
+                op,
+                dst,
+                src,
+                width,
+                ..
+            } => {
+                let d_hr = self.load_guest_gpr(RAX, dst, width);
+                self.emit_alu_into(op, d_hr, src, width);
+                self.store_guest_gpr(dst, d_hr, width);
+            }
+            IrInst::Alu3 {
+                op,
+                dst,
+                lhs,
+                rhs,
+                width,
+                set_flags,
+            } => {
+                let is64 = width.is_64();
+                // 1-ins x86_64 LEA fast path for non-flag ADD Rd, Rn, imm32!
+                if !set_flags && op == AluBinOp::Add && is64 {
+                    if let Operand::Imm(imm) = rhs {
+                        let simm = imm as i64;
+                        if (i32::MIN as i64..=i32::MAX as i64).contains(&simm) {
+                            let l_hr = self.load_guest_gpr(RCX, lhs, Width::B64);
+                            let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                            if d_hr != l_hr {
+                                self.lea_disp(d_hr, l_hr, simm as i32);
+                            } else if simm >= 0 {
+                                self.add_r64_imm32(d_hr, simm as u32);
+                            } else {
+                                self.sub_r64_imm32(d_hr, (simm as i32).unsigned_abs());
+                            }
+                            if self.pinned_gpr(dst).is_none() {
+                                self.store_guest_gpr(dst, d_hr, Width::B64);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                // Safe against dst == rhs aliasing by staging lhs in RAX when needed.
+                let r_hr = self.load_operand(RCX, rhs, width);
+                let l_hr = self.load_guest_gpr(RDX, lhs, width);
+                let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                let work = if d_hr == r_hr { RAX } else { d_hr };
+                if work != l_hr {
+                    self.mov_rr(is64, work, l_hr);
+                }
+                if matches!(op, AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar) {
+                    if let Operand::Imm(imm) = rhs {
+                        self.imm_shifts_emitted += 1;
+                        self.shift_ri(is64, op, work, imm as u8);
+                    } else {
+                        if r_hr != RCX {
+                            self.mov_rr(false, RCX, r_hr);
+                        }
+                        self.shift_rcl(is64, op, work);
+                    }
+                } else {
+                    self.alu_rr(is64, op, work, r_hr);
+                }
+                if work != d_hr {
+                    self.mov_rr(is64, d_hr, work);
+                }
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, width);
+                }
+            }
+            IrInst::AluMem {
+                op,
+                dst_mem,
+                src,
+                width,
+                ..
+            } => {
+                self.emit_addr(RDX, dst_mem);
+                self.mov_load_rm(width, RAX, RDX, 0);
+                self.emit_alu_into(op, RAX, src, width);
+                self.mov_store_mr(width, RDX, 0, RAX);
+            }
+            IrInst::Neg { dst, width, .. } => {
+                let d_hr = self.load_guest_gpr(RAX, dst, width);
+                self.neg_r(width.is_64(), d_hr);
+                self.store_guest_gpr(dst, d_hr, width);
+            }
+            IrInst::Not { dst, width } => {
+                let d_hr = self.load_guest_gpr(RAX, dst, width);
+                self.not_r(width.is_64(), d_hr);
+                self.store_guest_gpr(dst, d_hr, width);
+            }
+            IrInst::CMov {
+                cc,
+                dst,
+                src,
+                width,
+            } => {
+                let d_hr = self.load_guest_gpr(RAX, dst, width);
+                let s_hr = self.load_operand(RCX, src, width);
+                self.cmovcc_rr(width.is_64(), cc_to_x86(cc), d_hr, s_hr);
+                self.store_guest_gpr(dst, d_hr, width);
+            }
+            IrInst::SetCc { cc, dst } => {
+                let d_hr = self.load_guest_gpr(RAX, dst, Width::B64);
+                self.setcc_r8(cc_to_x86(cc), d_hr);
+                self.store_guest_gpr(dst, d_hr, Width::B64);
+            }
+            IrInst::Cmp { lhs, rhs, width } => {
+                let l_hr = self.load_guest_gpr(RAX, lhs, width);
+                let r_hr = self.load_operand(RCX, rhs, width);
+                self.cmp_rr(width.is_64(), l_hr, r_hr);
+            }
+            IrInst::CmpMem {
+                lhs_mem,
+                rhs,
+                width,
+                ..
+            } => {
+                self.emit_addr(RDX, lhs_mem);
+                self.mov_load_rm(width, RAX, RDX, 0);
+                let r_hr = self.load_operand(RCX, rhs, width);
+                self.cmp_rr(width.is_64(), RAX, r_hr);
+            }
+            IrInst::Test { lhs, rhs, width } => {
+                let l_hr = self.load_guest_gpr(RAX, lhs, width);
+                let r_hr = self.load_operand(RCX, rhs, width);
+                self.test_rr(width.is_64(), l_hr, r_hr);
+            }
+            IrInst::TestMem {
+                lhs_mem,
+                rhs,
+                width,
+                ..
+            } => {
+                self.emit_addr(RDX, lhs_mem);
+                self.mov_load_rm(width, RAX, RDX, 0);
+                let r_hr = self.load_operand(RCX, rhs, width);
+                self.test_rr(width.is_64(), RAX, r_hr);
+            }
+            IrInst::Bswap { dst, width } => {
+                let d_hr = self.load_guest_gpr(RAX, dst, width);
+                self.bswap_r(width.is_64(), d_hr);
+                self.store_guest_gpr(dst, d_hr, width);
+            }
+            IrInst::Madd {
+                dst,
+                mul_lhs,
+                mul_rhs,
+                addend,
+                width,
+            } => {
+                let is64 = width.is_64();
+                self.load_guest_gpr_into(RAX, mul_lhs, width);
+                let r_hr = self.load_guest_gpr(RCX, mul_rhs, width);
+                self.alu_rr(is64, AluBinOp::Mul, RAX, r_hr);
+                let a_hr = self.load_guest_gpr(RDX, addend, width);
+                self.alu_rr(is64, AluBinOp::Add, RAX, a_hr);
+                self.store_guest_gpr(dst, RAX, width);
+            }
+            IrInst::Load {
+                dst,
+                addr,
+                width,
+                order,
+            } => {
+                let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                self.emit_addr(RDX, addr);
+                self.tso_plain_loads += 1;
+                self.mov_load_rm(width, d_hr, RDX, 0);
+                if order == MemOrder::SeqCst {
+                    self.emit_bytes(&[0x0F, 0xAE, 0xF0]);
+                }
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, width);
+                }
+            }
+            IrInst::Store {
+                addr,
+                src,
+                width,
+                order,
+            } => {
+                let s_hr = self.load_operand(RCX, src, width);
+                self.emit_addr(RDX, addr);
+                self.mov_store_mr(width, RDX, 0, s_hr);
+                if order == MemOrder::SeqCst {
+                    self.emit_bytes(&[0x0F, 0xAE, 0xF0]);
+                }
+            }
+            IrInst::LoadPostIdx {
+                dst,
+                base,
+                delta,
+                width,
+            } => {
+                let b_hr = self.load_guest_gpr(RDX, base, Width::B64);
+                let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                self.tso_plain_loads += 1;
+                self.mov_load_rm(width, d_hr, b_hr, 0);
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, width);
+                }
+                let b_hr2 = self.load_guest_gpr(RDX, base, Width::B64);
+                if delta >= 0 {
+                    self.add_r64_imm32(b_hr2, delta as u32);
+                } else {
+                    self.sub_r64_imm32(b_hr2, (delta as i32).unsigned_abs());
+                }
+                if self.pinned_gpr(base).is_none() {
+                    self.store_guest_gpr(base, b_hr2, Width::B64);
+                }
+            }
+            IrInst::StorePostIdx {
+                base,
+                src,
+                delta,
+                width,
+            } => {
+                let s_hr = self.load_operand(RCX, src, width);
+                let b_hr = self.load_guest_gpr(RDX, base, Width::B64);
+                self.mov_store_mr(width, b_hr, 0, s_hr);
+                if delta >= 0 {
+                    self.add_r64_imm32(b_hr, delta as u32);
+                } else {
+                    self.sub_r64_imm32(b_hr, (delta as i32).unsigned_abs());
+                }
+                if self.pinned_gpr(base).is_none() {
+                    self.store_guest_gpr(base, b_hr, Width::B64);
+                }
+            }
+            IrInst::BitScan {
+                dst,
+                src,
+                width,
+                reverse,
+                count_zeros,
+            } => {
+                let is64 = width.is_64();
+                let s_hr = self.load_operand(RCX, src, width);
+                let d_hr = self.pinned_gpr(dst).unwrap_or(RAX);
+                if reverse && count_zeros {
+                    // LZCNT (F3 0F BD)
+                    self.emit_u8(0xF3);
+                    self.rex(is64, d_hr, s_hr, false);
+                    self.emit_bytes(&[0x0F, 0xBD, modrm(3, d_hr, s_hr)]);
+                } else if !reverse {
+                    // BSF (0F BC)
+                    self.rex(is64, d_hr, s_hr, false);
+                    self.emit_bytes(&[0x0F, 0xBC, modrm(3, d_hr, s_hr)]);
+                } else {
+                    // BSR (0F BD)
+                    self.rex(is64, d_hr, s_hr, false);
+                    self.emit_bytes(&[0x0F, 0xBD, modrm(3, d_hr, s_hr)]);
+                }
+                if self.pinned_gpr(dst).is_none() {
+                    self.store_guest_gpr(dst, d_hr, width);
+                }
+            }
+            IrInst::Rotate {
+                dst,
+                count,
+                width,
+                left,
+            } => {
+                let is64 = width.is_64();
+                let d_hr = self.load_guest_gpr(RAX, dst, width);
+                match count {
+                    Operand::Imm(imm) => {
+                        let sub = if left { 0 } else { 1 };
+                        self.rex(is64, sub, d_hr, false);
+                        self.emit_bytes(&[0xC1, modrm(3, sub, d_hr), imm as u8]);
+                    }
+                    other => {
+                        let c_hr = self.load_operand(RCX, other, width);
+                        if c_hr != RCX {
+                            self.mov_rr(false, RCX, c_hr);
+                        }
+                        let sub = if left { 0 } else { 1 };
+                        self.rex(is64, sub, d_hr, false);
+                        self.emit_bytes(&[0xD3, modrm(3, sub, d_hr)]);
+                    }
+                }
+                self.store_guest_gpr(dst, d_hr, width);
+            }
+            IrInst::Xchg { a, b, width } => {
+                self.load_guest_gpr_into(RAX, a, width);
+                self.load_guest_gpr_into(RCX, b, width);
+                self.store_guest_gpr(a, RCX, width);
+                self.store_guest_gpr(b, RAX, width);
+            }
+            IrInst::SignExtendA { width } => {
+                self.load_guest_gpr_into(RAX, REG_RAX, width);
+                if width.is_64() {
+                    self.emit_bytes(&[0x48, 0x99]); // CQO
+                } else {
+                    self.emit_u8(0x99); // CDQ
+                }
+                self.store_guest_gpr(REG_RDX, RDX, width);
+            }
+            // --- SSE2 / Scalar FP & 128-bit SIMD ---
+            IrInst::XmmMov { dst, src, elem } => {
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                match src {
+                    XmmSrc::Reg(s) => {
+                        let s_hx = self.load_xmm(XSCR1, s, elem);
+                        if d_hx != s_hx {
+                            match elem {
+                                SimdElem::F32 | SimdElem::I32 => self.movss_rr(d_hx, s_hx),
+                                SimdElem::F64 | SimdElem::I64 => self.movsd_rr(d_hx, s_hx),
+                                _ => self.movups_rr(d_hx, s_hx),
+                            }
+                        }
+                    }
+                    XmmSrc::Mem(addr) => {
+                        self.emit_addr(RDX, addr);
+                        self.tso_plain_loads += 1;
+                        match elem {
+                            SimdElem::F32 | SimdElem::I32 => self.movss_load_mem(d_hx, RDX, 0),
+                            SimdElem::F64 | SimdElem::I64 => self.movsd_load_mem(d_hx, RDX, 0),
+                            _ => self.movups_load_mem(d_hx, RDX, 0),
+                        }
+                    }
+                }
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, elem);
+                }
+            }
+            IrInst::XmmStore { addr, src, elem } => {
+                let s_hx = self.load_xmm(XSCR0, src, elem);
+                self.emit_addr(RDX, addr);
+                match elem {
+                    SimdElem::F32 | SimdElem::I32 => self.movss_store_mem(RDX, 0, s_hx),
+                    SimdElem::F64 | SimdElem::I64 => self.movsd_store_mem(RDX, 0, s_hx),
+                    _ => self.movups_store_mem(RDX, 0, s_hx),
+                }
+            }
+            IrInst::XmmFpBin {
+                op,
+                dst,
+                src,
+                elem,
+                packed,
+            } => {
+                let d_hx = self.load_xmm(XSCR0, dst, elem);
+                let s_hx = self.load_xmm_src(XSCR1, src, elem);
+                let is_f64 = matches!(elem, SimdElem::F64);
+                let prefix = match (packed, is_f64) {
+                    (false, false) => Some(0xF3), // ss
+                    (false, true) => Some(0xF2),  // sd
+                    (true, false) => None,        // ps
+                    (true, true) => Some(0x66),   // pd
+                };
+                let opc = match op {
+                    FpBinOp::Add => 0x58,
+                    FpBinOp::Sub => 0x5C,
+                    FpBinOp::Mul => 0x59,
+                    FpBinOp::Div => 0x5E,
+                };
+                self.sse_rr(prefix, opc, d_hx, s_hx);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, if packed { SimdElem::Bits128 } else { elem });
+                }
+            }
+            IrInst::XmmSqrt { dst, src, elem } => {
+                let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
+                let s_hx = self.load_xmm_src(XSCR1, src, elem);
+                let prefix = if matches!(elem, SimdElem::F64) {
+                    Some(0xF2)
+                } else {
+                    Some(0xF3)
+                };
+                self.sse_rr(prefix, 0x51, d_hx, s_hx);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, elem);
+                }
+            }
+            IrInst::XmmCmp { lhs, rhs, elem } => {
+                let l_hx = self.load_xmm(XSCR0, lhs, elem);
+                let r_hx = self.load_xmm_src(XSCR1, rhs, elem);
+                let prefix = if matches!(elem, SimdElem::F64) {
+                    Some(0x66)
+                } else {
+                    None
+                };
+                self.sse_rr(prefix, 0x2E, l_hx, r_hx); // UCOMISD / UCOMISS
+            }
+            IrInst::XmmIntBin {
+                dst,
+                src,
+                elem,
+                is_sub,
+            } => {
+                let d_hx = self.load_xmm(XSCR0, dst, SimdElem::Bits128);
+                let s_hx = self.load_xmm_src(XSCR1, src, SimdElem::Bits128);
+                let opc = match (is_sub, elem) {
+                    (false, SimdElem::I8) => 0xFC,
+                    (false, SimdElem::I16) => 0xFD,
+                    (false, SimdElem::I32) => 0xFE,
+                    (false, _) => 0xD4,
+                    (true, SimdElem::I8) => 0xF8,
+                    (true, SimdElem::I16) => 0xF9,
+                    (true, SimdElem::I32) => 0xFA,
+                    (true, _) => 0xFB,
+                };
+                self.sse_rr(Some(0x66), opc, d_hx, s_hx);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::XmmBit { op, dst, src } => {
+                let d_hx = self.load_xmm(XSCR0, dst, SimdElem::Bits128);
+                let s_hx = self.load_xmm_src(XSCR1, src, SimdElem::Bits128);
+                let opc = match op {
+                    SimdBitOp::And => 0xDB, // PAND
+                    SimdBitOp::Or => 0xEB,  // POR
+                    SimdBitOp::Xor => 0xEF, // PXOR
+                };
+                self.sse_rr(Some(0x66), opc, d_hx, s_hx);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
+            IrInst::CvtIntToFp {
+                dst_xmm,
+                src_gpr,
+                int_width,
+                fp_elem,
+            } => {
+                let d_hx = self.pinned_xmm(dst_xmm).unwrap_or(XSCR0);
+                let s_hr = self.load_guest_gpr(RAX, src_gpr, int_width);
+                let prefix = if matches!(fp_elem, SimdElem::F64) {
+                    0xF2
+                } else {
+                    0xF3
+                };
+                self.emit_u8(prefix);
+                self.rex(int_width.is_64(), d_hx, s_hr, false);
+                self.emit_bytes(&[0x0F, 0x2A, modrm(3, d_hx, s_hr)]);
+                if self.pinned_xmm(dst_xmm).is_none() {
+                    self.store_xmm(dst_xmm, d_hx, fp_elem);
+                }
+            }
+            IrInst::CvtFpToInt {
+                dst_gpr,
+                src_xmm,
+                int_width,
+                fp_elem,
+            } => {
+                let s_hx = self.load_xmm(XSCR0, src_xmm, fp_elem);
+                let d_hr = self.pinned_gpr(dst_gpr).unwrap_or(RAX);
+                let prefix = if matches!(fp_elem, SimdElem::F64) {
+                    0xF2
+                } else {
+                    0xF3
+                };
+                self.emit_u8(prefix);
+                self.rex(int_width.is_64(), d_hr, s_hx, false);
+                self.emit_bytes(&[0x0F, 0x2C, modrm(3, d_hr, s_hx)]);
+                if self.pinned_gpr(dst_gpr).is_none() {
+                    self.store_guest_gpr(dst_gpr, d_hr, int_width);
+                }
+            }
+            IrInst::CvtFpToFp {
+                dst_xmm,
+                src_xmm,
+                from,
+                to,
+            } => {
+                let d_hx = self.pinned_xmm(dst_xmm).unwrap_or(XSCR0);
+                let s_hx = self.load_xmm(XSCR1, src_xmm, from);
+                let prefix = match (from, to) {
+                    (SimdElem::F64, SimdElem::F32) => 0xF2,
+                    (SimdElem::F32, SimdElem::F64) => 0xF3,
+                    _ => return Err(format!("unsupported CvtFpToFp {from:?}->{to:?}")),
+                };
+                self.sse_rr(Some(prefix), 0x5A, d_hx, s_hx);
+                if self.pinned_xmm(dst_xmm).is_none() {
+                    self.store_xmm(dst_xmm, d_hx, to);
+                }
+            }
+            IrInst::GprToXmm {
+                dst_xmm,
+                src_gpr,
+                width,
+            } => {
+                let d_hx = self.pinned_xmm(dst_xmm).unwrap_or(XSCR0);
+                let s_hr = self.load_guest_gpr(RAX, src_gpr, width);
+                self.emit_u8(0x66);
+                self.rex(width.is_64(), d_hx, s_hr, false);
+                self.emit_bytes(&[0x0F, 0x6E, modrm(3, d_hx, s_hr)]);
+                if self.pinned_xmm(dst_xmm).is_none() {
+                    self.store_xmm(
+                        dst_xmm,
+                        d_hx,
+                        if width.is_64() {
+                            SimdElem::I64
+                        } else {
+                            SimdElem::I32
+                        },
+                    );
+                }
+            }
+            IrInst::XmmToGpr {
+                dst_gpr,
+                src_xmm,
+                width,
+            } => {
+                let s_hx = self.load_xmm(
+                    XSCR0,
+                    src_xmm,
+                    if width.is_64() {
+                        SimdElem::I64
+                    } else {
+                        SimdElem::I32
+                    },
+                );
+                let d_hr = self.pinned_gpr(dst_gpr).unwrap_or(RAX);
+                self.emit_u8(0x66);
+                self.rex(width.is_64(), s_hx, d_hr, false);
+                self.emit_bytes(&[0x0F, 0x7E, modrm(3, s_hx, d_hr)]);
+                if self.pinned_gpr(dst_gpr).is_none() {
+                    self.store_guest_gpr(dst_gpr, d_hr, width);
+                }
+            }
+            ref other => {
+                return Err(format!("X86_64Backend: unimplemented IR inst {other:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_alu_into(&mut self, op: AluBinOp, d_hr: u8, src: Operand, width: Width) {
+        let is64 = width.is_64();
+        if matches!(op, AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar) {
+            match src {
+                Operand::Imm(imm) => {
+                    self.imm_shifts_emitted += 1;
+                    self.shift_ri(is64, op, d_hr, imm as u8);
+                }
+                other => {
+                    let c_hr = self.load_operand(RCX, other, width);
+                    if c_hr != RCX {
+                        self.mov_rr(false, RCX, c_hr);
+                    }
+                    self.shift_rcl(is64, op, d_hr);
+                }
+            }
+            return;
+        }
+        let s_hr = self.load_operand(RCX, src, width);
+        self.alu_rr(is64, op, d_hr, s_hr);
+    }
+
+    // --- Low-level x86_64 encoding helpers ---
+
+    fn emit_u8(&mut self, b: u8) {
+        self.code.push(b);
+    }
+
+    fn emit_bytes(&mut self, bs: &[u8]) {
+        self.code.extend_from_slice(bs);
+    }
+
+    fn rex(&mut self, w: bool, reg: u8, rm: u8, force: bool) {
+        let r = (reg >> 3) & 1;
+        let b = (rm >> 3) & 1;
+        let byte = 0x40 | ((w as u8) << 3) | (r << 2) | b;
+        if force || byte != 0x40 {
+            self.emit_u8(byte);
+        }
+    }
+
+    fn emit_mem(&mut self, reg: u8, base: u8, disp: i32) {
+        let base_lo = base & 7;
+        let needs_sib = base_lo == 4; // RSP / R12
+        if disp == 0 && base_lo != 5 {
+            self.emit_u8(modrm(0, reg, base));
+            if needs_sib {
+                self.emit_u8(0x24);
+            }
+        } else if (-128..=127).contains(&disp) {
+            self.emit_u8(modrm(1, reg, base));
+            if needs_sib {
+                self.emit_u8(0x24);
+            }
+            self.emit_u8(disp as i8 as u8);
+        } else {
+            self.emit_u8(modrm(2, reg, base));
+            if needs_sib {
+                self.emit_u8(0x24);
+            }
+            self.emit_bytes(&disp.to_le_bytes());
+        }
+    }
+
+    fn push_r64(&mut self, r: u8) {
+        if r >= 8 {
+            self.emit_u8(0x41);
+        }
+        self.emit_u8(0x50 + (r & 7));
+    }
+
+    fn pop_r64(&mut self, r: u8) {
+        if r >= 8 {
+            self.emit_u8(0x41);
+        }
+        self.emit_u8(0x58 + (r & 7));
+    }
+
+    fn add_r64_imm32(&mut self, r: u8, imm: u32) {
+        self.rex(true, 0, r, false);
+        if imm <= 127 {
+            self.emit_bytes(&[0x83, modrm(3, 0, r), imm as u8]);
+        } else {
+            self.emit_bytes(&[0x81, modrm(3, 0, r)]);
+            self.emit_bytes(&imm.to_le_bytes());
+        }
+    }
+
+    fn sub_r64_imm32(&mut self, r: u8, imm: u32) {
+        self.rex(true, 5, r, false);
+        if imm <= 127 {
+            self.emit_bytes(&[0x83, modrm(3, 5, r), imm as u8]);
+        } else {
+            self.emit_bytes(&[0x81, modrm(3, 5, r)]);
+            self.emit_bytes(&imm.to_le_bytes());
+        }
+    }
+
+    fn mov_r_imm32(&mut self, dst: u8, imm: u32) {
+        if dst >= 8 {
+            self.emit_u8(0x41);
+        }
+        self.emit_u8(0xB8 + (dst & 7));
+        self.emit_bytes(&imm.to_le_bytes());
+    }
+
+    fn mov_r_imm64(&mut self, dst: u8, imm: u64) {
+        if imm <= u32::MAX as u64 {
+            self.mov_r_imm32(dst, imm as u32);
+        } else {
+            self.rex(true, 0, dst, true);
+            self.emit_u8(0xB8 + (dst & 7));
+            self.emit_bytes(&imm.to_le_bytes());
+        }
+    }
+
+    fn mov_rr(&mut self, is64: bool, dst: u8, src: u8) {
+        self.rex(is64, src, dst, false);
+        self.emit_bytes(&[0x89, modrm(3, src, dst)]);
+    }
+
+    fn mov_rr_width(&mut self, w: Width, dst: u8, src: u8) {
+        match w {
+            Width::B8 => {
+                let force = (4..=7).contains(&dst) || (4..=7).contains(&src);
+                self.rex(false, src, dst, force);
+                self.emit_bytes(&[0x88, modrm(3, src, dst)]);
+            }
+            Width::B16 => {
+                self.emit_u8(0x66);
+                self.rex(false, src, dst, false);
+                self.emit_bytes(&[0x89, modrm(3, src, dst)]);
+            }
+            Width::B32 => self.mov_rr(false, dst, src),
+            Width::B64 => self.mov_rr(true, dst, src),
+        }
+    }
+
+    fn mov_load_rm(&mut self, w: Width, dst: u8, base: u8, disp: i32) {
+        match w {
+            Width::B8 => {
+                self.rex(false, dst, base, false);
+                self.emit_bytes(&[0x0F, 0xB6]); // MOVZX r32, byte [mem]
+                self.emit_mem(dst, base, disp);
+            }
+            Width::B16 => {
+                self.rex(false, dst, base, false);
+                self.emit_bytes(&[0x0F, 0xB7]); // MOVZX r32, word [mem]
+                self.emit_mem(dst, base, disp);
+            }
+            Width::B32 => {
+                self.rex(false, dst, base, false);
+                self.emit_u8(0x8B);
+                self.emit_mem(dst, base, disp);
+            }
+            Width::B64 => {
+                self.rex(true, dst, base, false);
+                self.emit_u8(0x8B);
+                self.emit_mem(dst, base, disp);
+            }
+        }
+    }
+
+    fn mov_store_mr(&mut self, w: Width, base: u8, disp: i32, src: u8) {
+        match w {
+            Width::B8 => {
+                let force = (4..=7).contains(&src);
+                self.rex(false, src, base, force);
+                self.emit_u8(0x88);
+                self.emit_mem(src, base, disp);
+            }
+            Width::B16 => {
+                self.emit_u8(0x66);
+                self.rex(false, src, base, false);
+                self.emit_u8(0x89);
+                self.emit_mem(src, base, disp);
+            }
+            Width::B32 => {
+                self.rex(false, src, base, false);
+                self.emit_u8(0x89);
+                self.emit_mem(src, base, disp);
+            }
+            Width::B64 => {
+                self.rex(true, src, base, false);
+                self.emit_u8(0x89);
+                self.emit_mem(src, base, disp);
+            }
+        }
+    }
+
+    fn movzx_rr(&mut self, is64: bool, is16: bool, dst: u8, src: u8) {
+        let force = !is16 && (4..=7).contains(&src);
+        self.rex(is64, dst, src, force);
+        self.emit_bytes(&[0x0F, if is16 { 0xB7 } else { 0xB6 }, modrm(3, dst, src)]);
+    }
+
+    fn movzx_rm(&mut self, is64: bool, is16: bool, dst: u8, base: u8, disp: i32) {
+        self.rex(is64, dst, base, false);
+        self.emit_bytes(&[0x0F, if is16 { 0xB7 } else { 0xB6 }]);
+        self.emit_mem(dst, base, disp);
+    }
+
+    fn movsx_rr(&mut self, is64: bool, kind: u8, dst: u8, src: u8) {
+        let force = kind == 0 && (4..=7).contains(&src);
+        self.rex(is64, dst, src, force);
+        self.emit_bytes(&[0x0F, if kind == 1 { 0xBF } else { 0xBE }, modrm(3, dst, src)]);
+    }
+
+    fn movsxd_rr(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, src, false);
+        self.emit_bytes(&[0x63, modrm(3, dst, src)]);
+    }
+
+    fn lea_disp(&mut self, dst: u8, base: u8, disp: i32) {
+        self.rex(true, dst, base, false);
+        self.emit_u8(0x8D);
+        self.emit_mem(dst, base, disp);
+    }
+
+    fn alu_rr(&mut self, is64: bool, op: AluBinOp, dst: u8, src: u8) {
+        if op == AluBinOp::Mul {
+            self.rex(is64, dst, src, false);
+            self.emit_bytes(&[0x0F, 0xAF, modrm(3, dst, src)]);
+            return;
+        }
+        let opc = match op {
+            AluBinOp::Add => 0x01,
+            AluBinOp::Sub => 0x29,
+            AluBinOp::And => 0x21,
+            AluBinOp::Or => 0x09,
+            AluBinOp::Xor => 0x31,
+            _ => unreachable!(),
+        };
+        self.rex(is64, src, dst, false);
+        self.emit_bytes(&[opc, modrm(3, src, dst)]);
+    }
+
+    fn shift_ri(&mut self, is64: bool, op: AluBinOp, dst: u8, imm: u8) {
+        let ext = match op {
+            AluBinOp::Shl => 4,
+            AluBinOp::Shr => 5,
+            AluBinOp::Sar => 7,
+            _ => unreachable!(),
+        };
+        self.rex(is64, ext, dst, false);
+        self.emit_bytes(&[0xC1, modrm(3, ext, dst), imm]);
+    }
+
+    fn shift_rcl(&mut self, is64: bool, op: AluBinOp, dst: u8) {
+        let ext = match op {
+            AluBinOp::Shl => 4,
+            AluBinOp::Shr => 5,
+            AluBinOp::Sar => 7,
+            _ => unreachable!(),
+        };
+        self.rex(is64, ext, dst, false);
+        self.emit_bytes(&[0xD3, modrm(3, ext, dst)]);
+    }
+
+    fn cmp_rr(&mut self, is64: bool, lhs: u8, rhs: u8) {
+        self.rex(is64, rhs, lhs, false);
+        self.emit_bytes(&[0x39, modrm(3, rhs, lhs)]);
+    }
+
+    fn test_rr(&mut self, is64: bool, lhs: u8, rhs: u8) {
+        self.rex(is64, rhs, lhs, false);
+        self.emit_bytes(&[0x85, modrm(3, rhs, lhs)]);
+    }
+
+    fn neg_r(&mut self, is64: bool, dst: u8) {
+        self.rex(is64, 3, dst, false);
+        self.emit_bytes(&[0xF7, modrm(3, 3, dst)]);
+    }
+
+    fn not_r(&mut self, is64: bool, dst: u8) {
+        self.rex(is64, 2, dst, false);
+        self.emit_bytes(&[0xF7, modrm(3, 2, dst)]);
+    }
+
+    fn bswap_r(&mut self, is64: bool, dst: u8) {
+        self.rex(is64, 0, dst, false);
+        self.emit_bytes(&[0x0F, 0xC8 + (dst & 7)]);
+    }
+
+    fn cmovcc_rr(&mut self, is64: bool, xcc: u8, dst: u8, src: u8) {
+        self.rex(is64, dst, src, false);
+        self.emit_bytes(&[0x0F, 0x40 + xcc, modrm(3, dst, src)]);
+    }
+
+    fn setcc_r8(&mut self, xcc: u8, dst: u8) {
+        let force = (4..=7).contains(&dst);
+        self.rex(false, 0, dst, force);
+        self.emit_bytes(&[0x0F, 0x90 + xcc, modrm(3, 0, dst)]);
+    }
+
+    fn jmp_rel32_placeholder(&mut self) -> usize {
+        self.emit_u8(0xE9);
+        let off = self.code.len();
+        self.emit_bytes(&[0, 0, 0, 0]);
+        off
+    }
+
+    fn jcc_rel32_placeholder(&mut self, xcc: u8) -> usize {
+        self.emit_bytes(&[0x0F, 0x80 + xcc]);
+        let off = self.code.len();
+        self.emit_bytes(&[0, 0, 0, 0]);
+        off
+    }
+
+    fn sse_rr(&mut self, prefix: Option<u8>, opc: u8, dst: u8, src: u8) {
+        if let Some(p) = prefix {
+            self.emit_u8(p);
+        }
+        self.rex(false, dst, src, false);
+        self.emit_bytes(&[0x0F, opc, modrm(3, dst, src)]);
+    }
+
+    fn movups_rr(&mut self, dst: u8, src: u8) {
+        self.sse_rr(None, 0x10, dst, src);
+    }
+
+    fn movss_rr(&mut self, dst: u8, src: u8) {
+        self.sse_rr(Some(0xF3), 0x10, dst, src);
+    }
+
+    fn movsd_rr(&mut self, dst: u8, src: u8) {
+        self.sse_rr(Some(0xF2), 0x10, dst, src);
+    }
+
+    fn movups_load_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.rex(false, dst, base, false);
+        self.emit_bytes(&[0x0F, 0x10]);
+        self.emit_mem(dst, base, disp);
+    }
+
+    fn movups_store_mem(&mut self, base: u8, disp: i32, src: u8) {
+        self.rex(false, src, base, false);
+        self.emit_bytes(&[0x0F, 0x11]);
+        self.emit_mem(src, base, disp);
+    }
+
+    fn movss_load_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_u8(0xF3);
+        self.rex(false, dst, base, false);
+        self.emit_bytes(&[0x0F, 0x10]);
+        self.emit_mem(dst, base, disp);
+    }
+
+    fn movss_store_mem(&mut self, base: u8, disp: i32, src: u8) {
+        self.emit_u8(0xF3);
+        self.rex(false, src, base, false);
+        self.emit_bytes(&[0x0F, 0x11]);
+        self.emit_mem(src, base, disp);
+    }
+
+    fn movsd_load_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_u8(0xF2);
+        self.rex(false, dst, base, false);
+        self.emit_bytes(&[0x0F, 0x10]);
+        self.emit_mem(dst, base, disp);
+    }
+
+    fn movsd_store_mem(&mut self, base: u8, disp: i32, src: u8) {
+        self.emit_u8(0xF2);
+        self.rex(false, src, base, false);
+        self.emit_bytes(&[0x0F, 0x11]);
+        self.emit_mem(src, base, disp);
+    }
+}
+
+fn modrm(md: u8, reg: u8, rm: u8) -> u8 {
+    (md << 6) | ((reg & 7) << 3) | (rm & 7)
+}
+
+fn cc_to_x86(cc: CondCode) -> u8 {
+    match cc {
+        CondCode::B => 2,
+        CondCode::Ae => 3,
+        CondCode::E => 4,
+        CondCode::Ne => 5,
+        CondCode::Be => 6,
+        CondCode::A => 7,
+        CondCode::S => 8,
+        CondCode::Ns => 9,
+        CondCode::L => 12,
+        CondCode::Ge => 13,
+        CondCode::Le => 14,
+        CondCode::G => 15,
     }
 }

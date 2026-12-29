@@ -769,6 +769,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 | Terminator::IndirectBranch { .. }
                 | Terminator::IndirectMemBranch { .. }
                 | Terminator::Return
+                | Terminator::Arm64Return { .. }
                 | Terminator::Exit { .. } => true,
             };
             for inst in b.insts.iter().rev() {
@@ -816,6 +817,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             | Terminator::IndirectBranch { .. }
             | Terminator::IndirectMemBranch { .. }
             | Terminator::Return
+            | Terminator::Arm64Return { .. }
             | Terminator::Exit { .. } => true,
         };
         for inst in b.insts.iter_mut().rev() {
