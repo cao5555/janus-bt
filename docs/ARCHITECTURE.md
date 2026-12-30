@@ -1,4 +1,4 @@
-# a2x Architecture
+# Janus (a2x) Architecture
 
 ## Layered Layout
 
