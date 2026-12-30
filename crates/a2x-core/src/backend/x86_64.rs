@@ -453,6 +453,16 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
             Terminator::CbzBranch { reg, .. }
             | Terminator::IndirectBranch { reg }
             | Terminator::Arm64Return { reg } => ug(reg, &mut gpr_uses, &mut gpr_score, w),
+            Terminator::SwitchTable {
+                idx_reg,
+                base_reg,
+                tmp_reg,
+                ..
+            } => {
+                ug(idx_reg, &mut gpr_uses, &mut gpr_score, w);
+                ug(base_reg, &mut gpr_uses, &mut gpr_score, w);
+                ug(tmp_reg, &mut gpr_uses, &mut gpr_score, w);
+            }
             Terminator::IndirectMemBranch { addr } => {
                 tally_addr(addr, &mut gpr_uses, &mut gpr_score, w);
             }
@@ -750,6 +760,29 @@ impl X86_64Backend {
                 Terminator::IndirectBranch { reg } => {
                     em.load_guest_gpr_into(RAX, reg, Width::B64);
                     em.emit_remap_exit();
+                    ibc_fixups.push(LabelFixup {
+                        disp_off: em.jmp_rel32_placeholder(),
+                    });
+                }
+                Terminator::SwitchTable {
+                    idx_reg,
+                    idx_is_32,
+                    base_reg,
+                    tmp_reg,
+                    ref targets,
+                } => {
+                    // Fallback-safe lowering matching exact semantics: compute guest target into tmp_reg and dispatch via IBC.
+                    em.load_guest_gpr_into(RCX, base_reg, Width::B64);
+                    em.load_guest_gpr_into(
+                        RDX,
+                        idx_reg,
+                        if idx_is_32 { Width::B32 } else { Width::B64 },
+                    );
+                    em.emit_bytes(&[0x48, 0x63, 0x04, 0x91]); // movsxd rax, dword ptr [rcx + rdx*4]
+                    em.alu_rr(true, AluBinOp::Add, RAX, RCX);
+                    em.store_guest_gpr(tmp_reg, RAX, Width::B64);
+                    em.emit_remap_exit();
+                    let _ = targets;
                     ibc_fixups.push(LabelFixup {
                         disp_off: em.jmp_rel32_placeholder(),
                     });

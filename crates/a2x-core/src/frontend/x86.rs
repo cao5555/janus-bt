@@ -54,18 +54,32 @@ impl X86Frontend {
         }
 
         // Pass 1: Discover basic block leader addresses via BFS.
+        struct SwitchMeta {
+            idx_reg: u8,
+            idx_is_32: bool,
+            base_reg: u8,
+            tmp_reg: u8,
+            movsxd_va: u64,
+            target_vas: Vec<u64>,
+        }
         let mut leaders = BTreeSet::new();
         let mut work = VecDeque::new();
         leaders.insert(entry_va);
         work.push_back(entry_va);
 
         let mut decoded_at: BTreeMap<u64, Instruction> = BTreeMap::new();
+        let mut incoming_edges: BTreeMap<u64, usize> = BTreeMap::new();
+        incoming_edges.insert(entry_va, 1);
+        let mut bound_hints: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
+        let mut switch_tables: BTreeMap<u64, SwitchMeta> = BTreeMap::new();
 
         while let Some(bb_start) = work.pop_front() {
             if bb_start < base_va || bb_start >= end_va {
                 continue;
             }
             let mut va = bb_start;
+            let mut prev_cmp: Option<(u8, bool, u64)> = None;
+            let mut bb_insts: Vec<(u64, Instruction)> = Vec::new();
             while va >= base_va && va < end_va {
                 let off = (va - base_va) as usize;
                 let mut dec = Decoder::with_ip(bitness, &code[off..], va, DecoderOptions::NONE);
@@ -77,14 +91,33 @@ impl X86Frontend {
                 let next_va = inst.next_ip();
                 let mnemonic = inst.mnemonic();
                 decoded_at.insert(va, inst);
+                bb_insts.push((va, inst));
 
                 if mnemonic_to_cc(mnemonic).is_some() {
                     let target = inst.near_branch_target();
-                    if target >= base_va && target < end_va && leaders.insert(target) {
-                        work.push_back(target);
+                    if target >= base_va && target < end_va {
+                        *incoming_edges.entry(target).or_insert(0) += 1;
+                        if leaders.insert(target) {
+                            work.push_back(target);
+                        }
                     }
-                    if next_va >= base_va && next_va < end_va && leaders.insert(next_va) {
-                        work.push_back(next_va);
+                    if next_va >= base_va && next_va < end_va {
+                        *incoming_edges.entry(next_va).or_insert(0) += 1;
+                        if bitness == 64 && matches!(mnemonic, Mnemonic::Ja | Mnemonic::Jae) {
+                            if let Some((idx_reg, idx_is_32, imm)) = prev_cmp {
+                                let count = if mnemonic == Mnemonic::Ja {
+                                    imm.saturating_add(1)
+                                } else {
+                                    imm
+                                };
+                                if (2..=256).contains(&count) {
+                                    bound_hints.insert(next_va, (idx_reg, idx_is_32, count as usize));
+                                }
+                            }
+                        }
+                        if leaders.insert(next_va) {
+                            work.push_back(next_va);
+                        }
                     }
                     break;
                 }
@@ -92,8 +125,44 @@ impl X86Frontend {
                     Mnemonic::Jmp => {
                         if is_near_branch(inst.op_kind(0)) {
                             let target = inst.near_branch_target();
-                            if target >= base_va && target < end_va && leaders.insert(target) {
-                                work.push_back(target);
+                            if target >= base_va && target < end_va {
+                                *incoming_edges.entry(target).or_insert(0) += 1;
+                                if leaders.insert(target) {
+                                    work.push_back(target);
+                                }
+                            }
+                        } else if bitness == 64 && inst.op_kind(0) == OpKind::Register {
+                            if let Some(&(idx_reg, idx_is_32, count)) = bound_hints.get(&bb_start) {
+                                if let Some((base_reg, tmp_reg, movsxd_va, target_vas)) =
+                                    try_match_pic_switch_table(
+                                        &bb_insts,
+                                        code,
+                                        base_va,
+                                        end_va,
+                                        va,
+                                        idx_reg,
+                                        idx_is_32,
+                                        count,
+                                    )
+                                {
+                                    for &t in &target_vas {
+                                        *incoming_edges.entry(t).or_insert(0) += 1;
+                                        if leaders.insert(t) {
+                                            work.push_back(t);
+                                        }
+                                    }
+                                    switch_tables.insert(
+                                        bb_start,
+                                        SwitchMeta {
+                                            idx_reg,
+                                            idx_is_32,
+                                            base_reg,
+                                            tmp_reg,
+                                            movsxd_va,
+                                            target_vas,
+                                        },
+                                    );
+                                }
                             }
                         }
                         break;
@@ -104,8 +173,10 @@ impl X86Frontend {
                         if enable_inline && is_near_branch(inst.op_kind(0)) {
                             let target = inst.near_branch_target();
                             if is_safe_leaf_callee(code, base_va, end_va, target, bitness) {
+                                prev_cmp = None;
                                 va = next_va;
                                 if leaders.contains(&va) {
+                                    *incoming_edges.entry(va).or_insert(0) += 1;
                                     break;
                                 }
                                 continue;
@@ -114,9 +185,11 @@ impl X86Frontend {
                         if is_near_branch(inst.op_kind(0))
                             && next_va >= base_va
                             && next_va < end_va
-                            && leaders.insert(next_va)
                         {
-                            work.push_back(next_va);
+                            *incoming_edges.entry(next_va).or_insert(0) += 1;
+                            if leaders.insert(next_va) {
+                                work.push_back(next_va);
+                            }
                         }
                         break;
                     }
@@ -127,9 +200,47 @@ impl X86Frontend {
                     | Mnemonic::Ud2 => {
                         break;
                     }
-                    _ => {
+                    Mnemonic::Cmp => {
+                        prev_cmp = if bitness == 64
+                            && inst.op_kind(0) == OpKind::Register
+                            && matches!(
+                                inst.op_kind(1),
+                                OpKind::Immediate8
+                                    | OpKind::Immediate8to32
+                                    | OpKind::Immediate32
+                                    | OpKind::Immediate8to64
+                                    | OpKind::Immediate32to64
+                            )
+                        {
+                            let r = inst.op_register(0);
+                            let rw = reg_width(r);
+                            let imm = inst.immediate(1);
+                            if matches!(rw, Width::B32 | Width::B64) && imm <= 255 {
+                                reg_index(r).ok().map(|idx| (idx, rw == Width::B32, imm))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         va = next_va;
                         if leaders.contains(&va) {
+                            *incoming_edges.entry(va).or_insert(0) += 1;
+                            break;
+                        }
+                    }
+                    Mnemonic::Nop => {
+                        va = next_va;
+                        if leaders.contains(&va) {
+                            *incoming_edges.entry(va).or_insert(0) += 1;
+                            break;
+                        }
+                    }
+                    _ => {
+                        prev_cmp = None;
+                        va = next_va;
+                        if leaders.contains(&va) {
+                            *incoming_edges.entry(va).or_insert(0) += 1;
                             break;
                         }
                     }
@@ -154,7 +265,29 @@ impl X86Frontend {
             let mut insts = Vec::new();
             let term: Terminator;
             let mut va = start_va;
+            let active_switch = switch_tables
+                .get(&start_va)
+                .filter(|_| incoming_edges.get(&start_va).copied().unwrap_or(0) == 1);
             loop {
+                if let Some(sm) = active_switch {
+                    if va == sm.movsxd_va {
+                        let resolved: Option<Vec<usize>> = sm
+                            .target_vas
+                            .iter()
+                            .map(|t| va_to_id.get(t).copied())
+                            .collect();
+                        if let Some(targets) = resolved {
+                            term = Terminator::SwitchTable {
+                                idx_reg: sm.idx_reg,
+                                idx_is_32: sm.idx_is_32,
+                                base_reg: sm.base_reg,
+                                tmp_reg: sm.tmp_reg,
+                                targets,
+                            };
+                            break;
+                        }
+                    }
+                }
                 let Some(inst) = decoded_at.get(&va) else {
                     term = Terminator::Exit {
                         next_rip: va,
@@ -1401,6 +1534,114 @@ pub fn high_byte_base_reg(r: Register) -> Option<u8> {
         Register::BH => Some(REG_RBX),
         _ => None,
     }
+}
+
+fn try_match_pic_switch_table(
+    bb_insts: &[(u64, Instruction)],
+    code: &[u8],
+    base_va: u64,
+    end_va: u64,
+    jmp_va: u64,
+    idx_reg: u8,
+    idx_is_32: bool,
+    count: usize,
+) -> Option<(u8, u8, u64, Vec<u64>)> {
+    let _ = idx_is_32;
+    let non_nops: Vec<(u64, Instruction)> = bb_insts
+        .iter()
+        .copied()
+        .filter(|(_, i)| i.mnemonic() != Mnemonic::Nop)
+        .collect();
+    if non_nops.len() < 4 {
+        return None;
+    }
+    let split = non_nops.len() - 4;
+    // Ensure no earlier instruction in this block writes idx_reg.
+    for (_, inst) in &non_nops[..split] {
+        if inst.op_count() > 0 && inst.op_kind(0) == OpKind::Register {
+            if let Ok(r) = reg_index(inst.op_register(0)) {
+                if r == idx_reg && inst.mnemonic() != Mnemonic::Cmp && inst.mnemonic() != Mnemonic::Test {
+                    return None;
+                }
+            }
+        }
+    }
+    let (_, lea) = non_nops[split];
+    let (movsxd_va, movsxd) = non_nops[split + 1];
+    let (_, add) = non_nops[split + 2];
+    let (_, jmp) = non_nops[split + 3];
+
+    if lea.mnemonic() != Mnemonic::Lea
+        || lea.op_kind(0) != OpKind::Register
+        || reg_width(lea.op_register(0)) != Width::B64
+        || !lea.is_ip_rel_memory_operand()
+    {
+        return None;
+    }
+    let base_enum = lea.op_register(0);
+    let base_reg = reg_index(base_enum).ok()?;
+    let table_va = lea.ip_rel_memory_address();
+
+    if movsxd.mnemonic() != Mnemonic::Movsxd
+        || movsxd.op_kind(0) != OpKind::Register
+        || reg_width(movsxd.op_register(0)) != Width::B64
+        || movsxd.op_kind(1) != OpKind::Memory
+        || movsxd.segment_prefix() != Register::None
+        || movsxd.memory_base() != base_enum
+        || movsxd.memory_index_scale() != 4
+        || movsxd.memory_displacement64() != 0
+    {
+        return None;
+    }
+    let mem_idx_reg = reg_index(movsxd.memory_index()).ok()?;
+    if mem_idx_reg != idx_reg {
+        return None;
+    }
+    let tmp_enum = movsxd.op_register(0);
+    let tmp_reg = reg_index(tmp_enum).ok()?;
+
+    if add.mnemonic() != Mnemonic::Add
+        || add.op_kind(0) != OpKind::Register
+        || add.op_kind(1) != OpKind::Register
+        || add.op_register(0) != tmp_enum
+        || add.op_register(1) != base_enum
+    {
+        return None;
+    }
+    if jmp.mnemonic() != Mnemonic::Jmp
+        || jmp.op_kind(0) != OpKind::Register
+        || jmp.op_register(0) != tmp_enum
+    {
+        return None;
+    }
+
+    if table_va < base_va {
+        return None;
+    }
+    let tbl_off = (table_va - base_va) as usize;
+    let tbl_end = tbl_off.checked_add(count.checked_mul(4)?)?;
+    if tbl_end > code.len() {
+        return None;
+    }
+    let mut target_vas = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = tbl_off + i * 4;
+        let rel = i32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]]) as i64;
+        let target_va = table_va.wrapping_add(rel as u64);
+        if target_va < base_va || target_va >= end_va {
+            return None;
+        }
+        if (target_va as i128 - jmp_va as i128).abs() > 0x10_0000 {
+            return None;
+        }
+        let toff = (target_va - base_va) as usize;
+        let mut dec = Decoder::with_ip(64, &code[toff..], target_va, DecoderOptions::NONE);
+        if dec.decode().is_invalid() {
+            return None;
+        }
+        target_vas.push(target_va);
+    }
+    Some((base_reg, tmp_reg, movsxd_va, target_vas))
 }
 
 fn reg_index(r: Register) -> Result<u8, String> {

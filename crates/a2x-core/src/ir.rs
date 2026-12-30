@@ -874,6 +874,7 @@ pub enum IrInst {
         src_xmm: u8,
         start_disp: i32,
         step_bytes: u32,
+        scale: u8,
         bound: Operand,
     },
     Fence,
@@ -909,6 +910,14 @@ pub enum Terminator {
     },
     IndirectBranch {
         reg: u8,
+    },
+    /// Validated static PC-relative jump table dispatch (`0 <= idx < targets.len()`).
+    SwitchTable {
+        idx_reg: u8,
+        idx_is_32: bool,
+        base_reg: u8,
+        tmp_reg: u8,
+        targets: Vec<usize>,
     },
     IndirectMemBranch {
         addr: MemAddr,

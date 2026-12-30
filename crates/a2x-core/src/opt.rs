@@ -275,9 +275,7 @@ fn fuse_xmm_fill_loops(region: &mut IrRegion) -> usize {
             } => (dst, s),
             _ => continue,
         };
-        if step != (k as u64) * 16 {
-            continue;
-        }
+        let step_bytes = (k as u64) * 16;
 
         let bound = match *real[k + 1] {
             IrInst::Cmp {
@@ -298,6 +296,7 @@ fn fuse_xmm_fill_loops(region: &mut IrRegion) -> usize {
 
         let mut src_xmm_opt: Option<u8> = None;
         let mut base_opt: Option<u8> = None;
+        let mut scale_opt: Option<u8> = None;
         let mut disps: Vec<i32> = Vec::with_capacity(k);
         let mut ok = true;
         for inst in &real[..k] {
@@ -308,14 +307,32 @@ fn fuse_xmm_fill_loops(region: &mut IrRegion) -> usize {
                     elem: SimdElem::Bits128,
                 } if addr.seg == SegBase::None
                     && addr.abs_base.is_none()
-                    && addr.scale == 1 =>
+                    && matches!(addr.scale, 1 | 2 | 4 | 8) =>
                 {
-                    let base = match (addr.base, addr.index) {
-                        (Some(a), Some(b)) if a == idx && b != idx => b,
-                        (Some(a), Some(b)) if b == idx && a != idx => a,
-                        _ => {
+                    if let Some(prev_s) = scale_opt {
+                        if prev_s != addr.scale {
                             ok = false;
                             break;
+                        }
+                    } else {
+                        scale_opt = Some(addr.scale);
+                    }
+                    let base = if addr.scale == 1 {
+                        match (addr.base, addr.index) {
+                            (Some(a), Some(b)) if a == idx && b != idx => b,
+                            (Some(a), Some(b)) if b == idx && a != idx => a,
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        match (addr.base, addr.index) {
+                            (Some(b), Some(i)) if i == idx && b != idx => b,
+                            _ => {
+                                ok = false;
+                                break;
+                            }
                         }
                     };
                     if let Some(sx) = src_xmm_opt {
@@ -345,9 +362,12 @@ fn fuse_xmm_fill_loops(region: &mut IrRegion) -> usize {
         if !ok {
             continue;
         }
-        let (Some(src_xmm), Some(base)) = (src_xmm_opt, base_opt) else {
+        let (Some(src_xmm), Some(base), Some(scale)) = (src_xmm_opt, base_opt, scale_opt) else {
             continue;
         };
+        if step.checked_mul(scale as u64) != Some(step_bytes) {
+            continue;
+        }
         disps.sort_unstable();
         let start_disp = disps[0];
         let mut contiguous = true;
@@ -373,7 +393,8 @@ fn fuse_xmm_fill_loops(region: &mut IrRegion) -> usize {
             idx,
             src_xmm,
             start_disp,
-            step_bytes: (k as u32) * 16,
+            step_bytes: step_bytes as u32,
+            scale,
             bound,
         });
         bb.term = Terminator::Branch {
@@ -2622,6 +2643,9 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 Terminator::CbzBranch { target, fallthrough, .. } => {
                     live_in[target] || live_in[fallthrough]
                 }
+                Terminator::SwitchTable { ref targets, .. } => {
+                    targets.iter().any(|&t| live_in[t])
+                }
                 Terminator::CondBranch { .. }
                 | Terminator::DirectBranchExt { .. }
                 | Terminator::DirectCallExt { .. }
@@ -2677,6 +2701,9 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             Terminator::Branch { target } => live_in[target],
             Terminator::CbzBranch { target, fallthrough, .. } => {
                 live_in[target] || live_in[fallthrough]
+            }
+            Terminator::SwitchTable { ref targets, .. } => {
+                targets.iter().any(|&t| live_in[t])
             }
             Terminator::CondBranch { .. }
             | Terminator::DirectBranchExt { .. }

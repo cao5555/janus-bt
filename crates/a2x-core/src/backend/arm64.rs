@@ -55,6 +55,310 @@ struct CallSlowStub {
     wi_patch: usize,
 }
 
+struct SwitchTableEmit {
+    adr_word_idx: usize,
+    targets: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlagUse {
+    Dead,
+    EqOnly,
+    UnsignedEq,
+    All,
+}
+
+fn merge_flag_use_cc(cur: FlagUse, cc: CondCode) -> FlagUse {
+    let need = match cc {
+        CondCode::E | CondCode::Ne => FlagUse::EqOnly,
+        CondCode::B | CondCode::Be | CondCode::A | CondCode::Ae => FlagUse::UnsignedEq,
+        _ => FlagUse::All,
+    };
+    match (cur, need) {
+        (FlagUse::All, _) | (_, FlagUse::All) => FlagUse::All,
+        (FlagUse::UnsignedEq, _) | (_, FlagUse::UnsignedEq) => FlagUse::UnsignedEq,
+        (FlagUse::EqOnly, _) | (_, FlagUse::EqOnly) => FlagUse::EqOnly,
+        (FlagUse::Dead, FlagUse::Dead) => FlagUse::Dead,
+    }
+}
+
+fn compute_flags_live_out(region: &IrRegion) -> Vec<bool> {
+    let n = region.blocks.len();
+    let mut live_in = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..n).rev() {
+            let b = &region.blocks[i];
+            let mut out = match b.term {
+                Terminator::Branch { target } => live_in[target],
+                Terminator::CbzBranch {
+                    target,
+                    fallthrough,
+                    ..
+                } => live_in[target] || live_in[fallthrough],
+                Terminator::SwitchTable { ref targets, .. } => targets.iter().any(|&t| live_in[t]),
+                Terminator::CondBranch { .. }
+                | Terminator::DirectBranchExt { .. }
+                | Terminator::DirectCallExt { .. }
+                | Terminator::IndirectBranch { .. }
+                | Terminator::IndirectMemBranch { .. }
+                | Terminator::Return
+                | Terminator::Arm64Return { .. }
+                | Terminator::Exit { .. } => true,
+            };
+            for inst in b.insts.iter().rev() {
+                match inst {
+                    IrInst::CMov { .. }
+                    | IrInst::SetCc { .. }
+                    | IrInst::CondSelect { .. }
+                    | IrInst::CondCmp { .. }
+                    | IrInst::Adc { .. }
+                    | IrInst::Sbb { .. }
+                    | IrInst::Syscall { .. }
+                    | IrInst::Int { .. } => out = true,
+                    IrInst::Cmp { .. }
+                    | IrInst::CmpMem { .. }
+                    | IrInst::Test { .. }
+                    | IrInst::TestMem { .. }
+                    | IrInst::BitTest { .. }
+                    | IrInst::XmmCmp { .. }
+                    | IrInst::AtomicCmpXchg { .. }
+                    | IrInst::AtomicXadd { .. }
+                    | IrInst::BitScan { .. }
+                    | IrInst::Neg { .. } => out = false,
+                    IrInst::Alu { op, .. }
+                    | IrInst::Alu3 { op, .. }
+                    | IrInst::Alu3Ext { op, .. }
+                    | IrInst::Alu3Shifted { op, .. }
+                    | IrInst::AluMem { op, .. }
+                        if matches!(
+                            op,
+                            AluBinOp::Add
+                                | AluBinOp::Sub
+                                | AluBinOp::And
+                                | AluBinOp::Or
+                                | AluBinOp::Xor
+                                | AluBinOp::Shl
+                                | AluBinOp::Shr
+                                | AluBinOp::Sar
+                        ) =>
+                    {
+                        out = false;
+                    }
+                    _ => {}
+                }
+            }
+            if live_in[i] != out {
+                live_in[i] = out;
+                changed = true;
+            }
+        }
+    }
+    let mut live_out = vec![false; n];
+    for i in 0..n {
+        live_out[i] = match region.blocks[i].term {
+            Terminator::Branch { target } => live_in[target],
+            Terminator::CbzBranch {
+                target,
+                fallthrough,
+                ..
+            } => live_in[target] || live_in[fallthrough],
+            Terminator::SwitchTable { ref targets, .. } => targets.iter().any(|&t| live_in[t]),
+            Terminator::CondBranch {
+                target,
+                fallthrough,
+                ..
+            } => live_in[target] || live_in[fallthrough],
+            _ => true,
+        };
+    }
+    live_out
+}
+
+fn flag_use_after(
+    bb: &crate::ir::BasicBlock,
+    inst_idx: usize,
+    flags_live_out: bool,
+) -> FlagUse {
+    let mut use_kind = FlagUse::Dead;
+    for inst in &bb.insts[(inst_idx + 1)..] {
+        match *inst {
+            IrInst::GuestPc(_) | IrInst::Nop => continue,
+            IrInst::CMov { cc, .. } | IrInst::SetCc { cc, .. } | IrInst::CondSelect { cc, .. } => {
+                use_kind = merge_flag_use_cc(use_kind, cc);
+                if use_kind == FlagUse::All {
+                    return FlagUse::All;
+                }
+            }
+            IrInst::Adc { .. }
+            | IrInst::Sbb { .. }
+            | IrInst::CondCmp { .. }
+            | IrInst::Syscall { .. }
+            | IrInst::Int { .. } => return FlagUse::All,
+            IrInst::Cmp { .. }
+            | IrInst::CmpMem { .. }
+            | IrInst::Test { .. }
+            | IrInst::TestMem { .. }
+            | IrInst::BitTest { .. }
+            | IrInst::XmmCmp { .. }
+            | IrInst::AtomicCmpXchg { .. }
+            | IrInst::AtomicXadd { .. }
+            | IrInst::BitScan { .. }
+            | IrInst::Neg { set_flags: true, .. }
+            | IrInst::Alu { set_flags: true, .. }
+            | IrInst::Alu3 { set_flags: true, .. }
+            | IrInst::Alu3Shifted { set_flags: true, .. }
+            | IrInst::Alu3Ext { set_flags: true, .. }
+            | IrInst::AluMem { set_flags: true, .. } => return use_kind,
+            _ => {}
+        }
+    }
+    match bb.term {
+        Terminator::CondBranch { cc, .. } => {
+            if flags_live_out {
+                FlagUse::All
+            } else {
+                merge_flag_use_cc(use_kind, cc)
+            }
+        }
+        Terminator::Branch { .. }
+        | Terminator::CbzBranch { .. }
+        | Terminator::SwitchTable { .. } => {
+            if flags_live_out {
+                FlagUse::All
+            } else {
+                use_kind
+            }
+        }
+        _ => FlagUse::All,
+    }
+}
+
+fn update_zext_masks(inst: &IrInst, z8: &mut u16, z16: &mut u16) {
+    let written = inst_written_gpr_mask(inst);
+    *z8 &= !written;
+    *z16 &= !written;
+    match *inst {
+        IrInst::MovZx {
+            dst,
+            src_width: Width::B8,
+            ..
+        }
+        | IrInst::Load {
+            dst,
+            width: Width::B8,
+            ..
+        } if dst < 16 => {
+            let b = 1u16 << dst;
+            *z8 |= b;
+            *z16 |= b;
+        }
+        IrInst::MovZx {
+            dst,
+            src_width: Width::B16,
+            ..
+        }
+        | IrInst::Load {
+            dst,
+            width: Width::B16,
+            ..
+        } if dst < 16 => {
+            *z16 |= 1u16 << dst;
+        }
+        IrInst::Mov {
+            dst,
+            src: Operand::Imm(v),
+            width: Width::B32 | Width::B64,
+        }
+        | IrInst::Alu {
+            op: AluBinOp::And,
+            dst,
+            src: Operand::Imm(v),
+            width: Width::B32 | Width::B64,
+            ..
+        } if dst < 16 => {
+            let b = 1u16 << dst;
+            if v <= 0xFF {
+                *z8 |= b;
+                *z16 |= b;
+            } else if v <= 0xFFFF {
+                *z16 |= b;
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn encode_arm64_bitmask_imm(is64: bool, val: u64) -> Option<(u32, u32, u32)> {
+    let v = if is64 {
+        if val == 0 || val == u64::MAX {
+            return None;
+        }
+        val
+    } else {
+        let v32 = val & 0xFFFF_FFFF;
+        if v32 == 0 || v32 == 0xFFFF_FFFF {
+            return None;
+        }
+        v32 | (v32 << 32)
+    };
+    let sizes: &[u32] = if is64 {
+        &[2, 4, 8, 16, 32, 64]
+    } else {
+        &[2, 4, 8, 16, 32]
+    };
+    for &size in sizes {
+        if v.rotate_right(size) != v {
+            continue;
+        }
+        let mask = if size == 64 {
+            u64::MAX
+        } else {
+            (1u64 << size) - 1
+        };
+        let elem = v & mask;
+        if elem == 0 || elem == mask {
+            return None;
+        }
+        let ones = elem.count_ones();
+        let target = (1u64 << ones) - 1;
+        let r = if (elem & 1) == 0 {
+            elem.trailing_zeros()
+        } else {
+            let inv = (!elem) & mask;
+            let tz = inv.trailing_zeros();
+            tz + (inv >> tz).trailing_ones()
+        };
+        if r >= size {
+            return None;
+        }
+        let rotated = if r == 0 {
+            elem
+        } else if size == 64 {
+            elem.rotate_right(r)
+        } else {
+            ((elem >> r) | (elem << (size - r))) & mask
+        };
+        if rotated != target {
+            return None;
+        }
+        let immr = (size - r) % size;
+        let n = if size == 64 { 1 } else { 0 };
+        let imms = if size == 64 {
+            ones - 1
+        } else {
+            ((!(size * 2 - 1)) & 0x3F) | (ones - 1)
+        };
+        return Some((n, immr, imms));
+    }
+    None
+}
+
+fn logical_imm(is64: bool, opc: u32, rd: u32, rn: u32, n: u32, immr: u32, imms: u32) -> u32 {
+    sf(is64) | (opc << 29) | 0x1200_0000 | (n << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd
+}
+
 pub struct Arm64Backend;
 
 impl HostBackend for Arm64Backend {
@@ -172,13 +476,17 @@ impl Arm64Backend {
             Width::B64
         };
 
+        let flags_live_out = compute_flags_live_out(region);
+        let allow_tbz = region.blocks.iter().map(|b| b.insts.len()).sum::<usize>() < 1500;
         let mut bb_offsets = vec![0usize; region.blocks.len()];
         let mut bb_loop_body = vec![0usize; region.blocks.len()];
         let mut fixups: Vec<Fixup> = Vec::new();
         let mut epi_fixups: Vec<LabelFixup> = Vec::new();
         let mut ibc_fixups: Vec<LabelFixup> = Vec::new();
+        let mut ibc_miss_fixups: Vec<LabelFixup> = Vec::new();
         let mut ras_miss_fixups: Vec<LabelFixup> = Vec::new();
         let mut call_slow_stubs: Vec<CallSlowStub> = Vec::new();
+        let mut switch_tables: Vec<SwitchTableEmit> = Vec::new();
         let mut ret_compat_fixups: Vec<LabelFixup> = Vec::new();
 
         for (idx, bb) in region.blocks.iter().enumerate() {
@@ -231,6 +539,18 @@ impl Arm64Backend {
                         } if !(matches!(op, AluBinOp::Add | AluBinOp::Sub)
                             && v <= 0xFFF_000
                             && (v & 0xFFF) == 0)
+                            && !(matches!(op, AluBinOp::And | AluBinOp::Or | AluBinOp::Xor)
+                                && encode_arm64_bitmask_imm(
+                                    matches!(
+                                        inst,
+                                        IrInst::Alu {
+                                            width: Width::B64,
+                                            ..
+                                        }
+                                    ),
+                                    v,
+                                )
+                                .is_some())
                             && (v > 0xFFF
                                 || !matches!(
                                     op,
@@ -372,10 +692,18 @@ impl Arm64Backend {
 
             let mut cf_inverted = true;
             let mut pending_inval_mask: u16 = 0;
+            let mut zext8_mask: u16 = 0;
+            let mut zext16_mask: u16 = 0;
+            let mut zext_applied_up_to: usize = 0;
+            let mut pending_tbz: Option<(u32, u8)> = None;
 
             let mut bi = 0usize;
             while bi < bb.insts.len() {
                 let cur_bi = bi;
+                while zext_applied_up_to < cur_bi {
+                    update_zext_masks(&bb.insts[zext_applied_up_to], &mut zext8_mask, &mut zext16_mask);
+                    zext_applied_up_to += 1;
+                }
                 bi += 1;
                 let inst = &bb.insts[cur_bi];
                 if pending_inval_mask != 0 {
@@ -608,6 +936,24 @@ impl Arm64Backend {
                                 em.emit(ins);
                                 continue;
                             }
+                            if matches!(op, AluBinOp::And | AluBinOp::Or | AluBinOp::Xor)
+                                && (!set_flags || op == AluBinOp::And)
+                            {
+                                if let Some((n, immr, imms)) = encode_arm64_bitmask_imm(is64, imm) {
+                                    let opc = match (op, set_flags) {
+                                        (AluBinOp::And, false) => 0,
+                                        (AluBinOp::Or, false) => 1,
+                                        (AluBinOp::Xor, false) => 2,
+                                        (AluBinOp::And, true) => 3,
+                                        _ => unreachable!(),
+                                    };
+                                    em.emit(logical_imm(is64, opc, d, d, n, immr, imms));
+                                    if set_flags {
+                                        cf_inverted = false;
+                                    }
+                                    continue;
+                                }
+                            }
                         }
                         let rhs = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
                         em.emit_alu(op, is64, set_flags, d, d, rhs);
@@ -675,6 +1021,24 @@ impl Arm64Backend {
                                     em.emit(ins);
                                 }
                                 continue;
+                            }
+                            if matches!(op, AluBinOp::And | AluBinOp::Or | AluBinOp::Xor)
+                                && (!set_flags || op == AluBinOp::And)
+                            {
+                                if let Some((n, immr, imms)) = encode_arm64_bitmask_imm(is64, imm) {
+                                    let opc = match (op, set_flags) {
+                                        (AluBinOp::And, false) => 0,
+                                        (AluBinOp::Or, false) => 1,
+                                        (AluBinOp::Xor, false) => 2,
+                                        (AluBinOp::And, true) => 3,
+                                        _ => unreachable!(),
+                                    };
+                                    em.emit(logical_imm(is64, opc, d, l, n, immr, imms));
+                                    if set_flags {
+                                        cf_inverted = false;
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         let r = em.load_operand(SCR0, rhs, width, MemOrder::Tso, caps);
@@ -1078,6 +1442,45 @@ impl Arm64Backend {
                                     continue;
                                 }
                             }
+                        } else {
+                            let use_k = flag_use_after(bb, cur_bi, flags_live_out[idx]);
+                            if matches!(use_k, FlagUse::Dead | FlagUse::EqOnly | FlagUse::UnsignedEq) {
+                                let bits = width.bytes() * 8;
+                                let mask = (1u64 << bits) - 1;
+                                let zmask = if width == Width::B8 { zext8_mask } else { zext16_mask };
+                                let lr = if lhs < 16 && (zmask & (1u16 << lhs)) != 0 {
+                                    l
+                                } else {
+                                    em.emit(ubfm(false, SCR2, l, 0, bits - 1));
+                                    SCR2
+                                };
+                                match rhs {
+                                    Operand::Imm(v) => {
+                                        let imm = (v & mask) as u32;
+                                        if imm <= 0xFFF {
+                                            em.emit(sub_imm12(false, true, XZR, lr, imm));
+                                        } else {
+                                            em.emit_mov_imm32(SCR0, imm);
+                                            em.emit(sub_reg(false, true, XZR, lr, SCR0));
+                                        }
+                                    }
+                                    Operand::Mem(addr) => {
+                                        em.emit_load_mem(SCR0, addr, width, MemOrder::Tso, caps);
+                                        em.emit(sub_reg(false, true, XZR, lr, SCR0));
+                                    }
+                                    Operand::Reg(r) => {
+                                        let rr = if r < 16 && (zmask & (1u16 << r)) != 0 {
+                                            r as u32
+                                        } else {
+                                            em.emit(ubfm(false, SCR0, r as u32, 0, bits - 1));
+                                            SCR0
+                                        };
+                                        em.emit(sub_reg(false, true, XZR, lr, rr));
+                                    }
+                                }
+                                cf_inverted = true;
+                                continue;
+                            }
                         }
                         let r = em.load_operand(SCR0, rhs, width, MemOrder::Tso, caps);
                         em.emit_cmp_width(l, r, width);
@@ -1090,12 +1493,88 @@ impl Arm64Backend {
                         order,
                     } => {
                         em.emit_load_mem(SCR3, lhs_mem, width, order, caps);
+                        if matches!(width, Width::B8 | Width::B16) {
+                            let use_k = flag_use_after(bb, cur_bi, flags_live_out[idx]);
+                            if matches!(use_k, FlagUse::Dead | FlagUse::EqOnly | FlagUse::UnsignedEq) {
+                                let bits = width.bytes() * 8;
+                                let mask = (1u64 << bits) - 1;
+                                let zmask = if width == Width::B8 { zext8_mask } else { zext16_mask };
+                                match rhs {
+                                    Operand::Imm(v) => {
+                                        let imm = (v & mask) as u32;
+                                        if imm <= 0xFFF {
+                                            em.emit(sub_imm12(false, true, XZR, SCR3, imm));
+                                        } else {
+                                            em.emit_mov_imm32(SCR0, imm);
+                                            em.emit(sub_reg(false, true, XZR, SCR3, SCR0));
+                                        }
+                                    }
+                                    Operand::Mem(addr) => {
+                                        em.emit_load_mem(SCR0, addr, width, order, caps);
+                                        em.emit(sub_reg(false, true, XZR, SCR3, SCR0));
+                                    }
+                                    Operand::Reg(r) => {
+                                        let rr = if r < 16 && (zmask & (1u16 << r)) != 0 {
+                                            r as u32
+                                        } else {
+                                            em.emit(ubfm(false, SCR0, r as u32, 0, bits - 1));
+                                            SCR0
+                                        };
+                                        em.emit(sub_reg(false, true, XZR, SCR3, rr));
+                                    }
+                                }
+                                cf_inverted = true;
+                                continue;
+                            }
+                        }
                         let r = em.load_operand(SCR0, rhs, width, order, caps);
                         em.emit_cmp_width(SCR3, r, width);
                         cf_inverted = true;
                     }
                     IrInst::Test { lhs, rhs, width } => {
                         let l = lhs as u32;
+                        if matches!(width, Width::B32 | Width::B64) {
+                            if let Operand::Imm(imm) = rhs {
+                                if let Some((n, immr, imms)) =
+                                    encode_arm64_bitmask_imm(width.is_64(), imm)
+                                {
+                                    em.emit(logical_imm(width.is_64(), 3, XZR, l, n, immr, imms));
+                                    cf_inverted = false;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let use_k = flag_use_after(bb, cur_bi, flags_live_out[idx]);
+                            if matches!(use_k, FlagUse::Dead | FlagUse::EqOnly) {
+                                let bits = width.bytes() * 8;
+                                let mask = (1u64 << bits) - 1;
+                                if rhs == Operand::Reg(lhs) {
+                                    let imm_word = if width == Width::B8 {
+                                        0x7200_1C1Fu32
+                                    } else {
+                                        0x7200_3C1Fu32
+                                    };
+                                    em.emit(imm_word | (l << 5));
+                                    cf_inverted = false;
+                                    continue;
+                                }
+                                if let Operand::Imm(v) = rhs {
+                                    let imm = v & mask;
+                                    if imm == 0 {
+                                        em.emit(ands_reg(false, XZR, XZR, XZR));
+                                        cf_inverted = false;
+                                        continue;
+                                    }
+                                    if let Some((n, immr, imms)) =
+                                        encode_arm64_bitmask_imm(false, imm)
+                                    {
+                                        em.emit(logical_imm(false, 3, XZR, l, n, immr, imms));
+                                        cf_inverted = false;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         let r = em.load_operand(SCR0, rhs, width, MemOrder::Tso, caps);
                         em.emit_test_width(l, r, width);
                         cf_inverted = false;
@@ -1107,6 +1586,50 @@ impl Arm64Backend {
                         order,
                     } => {
                         em.emit_load_mem(SCR3, lhs_mem, width, order, caps);
+                        if matches!(width, Width::B32 | Width::B64) {
+                            if let Operand::Imm(imm) = rhs {
+                                if let Some((n, immr, imms)) =
+                                    encode_arm64_bitmask_imm(width.is_64(), imm)
+                                {
+                                    em.emit(logical_imm(
+                                        width.is_64(),
+                                        3,
+                                        XZR,
+                                        SCR3,
+                                        n,
+                                        immr,
+                                        imms,
+                                    ));
+                                    cf_inverted = false;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let use_k = flag_use_after(bb, cur_bi, flags_live_out[idx]);
+                            if matches!(use_k, FlagUse::Dead | FlagUse::EqOnly) {
+                                let bits = width.bytes() * 8;
+                                let mask = (1u64 << bits) - 1;
+                                if let Operand::Imm(v) = rhs {
+                                    let imm = v & mask;
+                                    if imm == 0 {
+                                        em.emit(ands_reg(false, XZR, XZR, XZR));
+                                        cf_inverted = false;
+                                        continue;
+                                    }
+                                    if let Some((n, immr, imms)) =
+                                        encode_arm64_bitmask_imm(false, imm)
+                                    {
+                                        em.emit(logical_imm(false, 3, XZR, SCR3, n, immr, imms));
+                                        cf_inverted = false;
+                                        continue;
+                                    }
+                                }
+                                let r = em.load_operand(SCR0, rhs, width, order, caps);
+                                em.emit(ands_reg(false, XZR, SCR3, r));
+                                cf_inverted = false;
+                                continue;
+                            }
+                        }
                         let r = em.load_operand(SCR0, rhs, width, order, caps);
                         em.emit_test_width(SCR3, r, width);
                         cf_inverted = false;
@@ -1114,7 +1637,30 @@ impl Arm64Backend {
                     IrInst::BitTest { src, bit, width } => {
                         let is64 = width.is_64();
                         let bits = if is64 { 64u32 } else { 32u32 };
+                        let can_tbz = allow_tbz
+                            && !flags_live_out[idx]
+                            && bb.insts[(cur_bi + 1)..]
+                                .iter()
+                                .all(|i| matches!(i, IrInst::GuestPc(_)))
+                            && matches!(
+                                bb.term,
+                                Terminator::CondBranch {
+                                    cc: CondCode::B | CondCode::Ae,
+                                    ..
+                                }
+                            );
                         let s = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
+                        if can_tbz {
+                            if let Operand::Imm(k) = bit {
+                                let m = ((k as u32) & (bits - 1)) as u8;
+                                pending_tbz = Some((s, m));
+                            } else {
+                                let b = em.load_operand(SCR1, bit, width, MemOrder::Tso, caps);
+                                em.emit(sf(is64) | 0x1AC0_2400 | (b << 16) | (s << 5) | SCR0); // LSRV
+                                pending_tbz = Some((SCR0, 0));
+                            }
+                            continue;
+                        }
                         if let Operand::Imm(k) = bit {
                             let m = (k as u32) & (bits - 1);
                             em.emit(ubfm(is64, SCR0, s, m, m));
@@ -1486,6 +2032,7 @@ impl Arm64Backend {
                         src_xmm,
                         start_disp,
                         step_bytes,
+                        scale,
                         bound,
                     } => {
                         em.ea_cache = None;
@@ -1495,19 +2042,37 @@ impl Arm64Backend {
                         let src_v = src_xmm as u32;
                         let bound_r = em.load_operand(24, bound, Width::B64, MemOrder::Tso, caps);
                         let chunks = step_bytes / 16;
+                        let scale_sh: u32 = match scale {
+                            2 => 1,
+                            4 => 2,
+                            8 => 3,
+                            _ => 0,
+                        };
+                        let step_elems = step_bytes >> scale_sh;
 
-                        // diff = bound - idx; if 0 or not multiple of step_bytes -> slow_fallback.
+                        // diff_elems = bound - idx; if 0 or not multiple of step_elems -> slow_fallback.
                         em.emit(sub_reg(true, false, 25, bound_r, idx_r));
                         let wi_zero_diff = em.words.len();
                         em.emit(0xB400_0000); // cbz X25, slow_fallback
-                        em.emit_mov_imm64(26, step_bytes as u64);
+                        em.emit_mov_imm64(26, step_elems as u64);
                         em.emit(udiv_reg(true, SCR0, 25, 26));
                         em.emit(msub_reg(true, SCR0, SCR0, 26, 25));
                         let wi_mod = em.words.len();
                         em.emit(0xB500_0000); // cbnz SCR0, slow_fallback
 
-                        // SCR1 = base + idx + start_disp; X27 = SCR1 + diff.
-                        em.emit(add_reg(true, false, SCR1, base_r, idx_r));
+                        // Convert diff_elems -> diff_bytes (guarding overflow when scale > 1).
+                        let wi_scale_ovf = if scale_sh > 0 {
+                            em.emit(ubfm(true, SCR0, 25, 64 - scale_sh, 63));
+                            let wi = em.words.len();
+                            em.emit(0xB500_0000); // cbnz SCR0, slow_fallback
+                            em.emit(ubfm(true, 25, 25, 64 - scale_sh, 63 - scale_sh));
+                            Some(wi)
+                        } else {
+                            None
+                        };
+
+                        // SCR1 = base + (idx << scale_sh) + start_disp; X27 = SCR1 + diff_bytes.
+                        em.emit(add_reg_lsl(true, SCR1, base_r, idx_r, scale_sh));
                         if start_disp > 0 && start_disp <= 4095 {
                             em.emit(add_imm12(true, false, SCR1, SCR1, start_disp as u32));
                         } else if start_disp < 0 && start_disp >= -4095 {
@@ -1586,21 +2151,29 @@ impl Arm64Backend {
                         let wi_zva_done = em.words.len();
                         em.emit(0x1400_0000); // b done_sync
 
-                        // --- STP Q 32B/iter fallback path (non-zero, <256B, or non-64B DC ZVA) ---
+                        // --- STP Q 64B/iter fallback path (non-zero, <256B, or non-64B DC ZVA) ---
                         let stp_fill_off = em.words.len();
-                        em.emit(sub_imm12(true, false, 28, 27, 32));
+                        em.emit(sub_imm12(true, false, 28, 27, 64));
                         em.emit(sub_reg(true, true, XZR, SCR1, 28));
-                        let wi_skip_stp32 = em.words.len();
-                        em.emit(0x5400_0000); // b.hi stp_tail16
-                        let stp32_off = em.words.len();
+                        let wi_skip_stp64 = em.words.len();
+                        em.emit(0x5400_0000); // b.hi stp_tail32
+                        let stp64_off = em.words.len();
                         em.emit(stp_q_off(src_v, src_v, SCR1, 0));
-                        em.emit(add_imm12(true, false, SCR1, SCR1, 32));
+                        em.emit(stp_q_off(src_v, src_v, SCR1, 32));
+                        em.emit(add_imm12(true, false, SCR1, SCR1, 64));
                         em.emit(sub_reg(true, true, XZR, SCR1, 28));
-                        let wi_stp32_back = em.words.len();
+                        let wi_stp64_back = em.words.len();
                         em.emit(encode_branch(
                             FixupKind::BCond(9 /* LS */),
-                            stp32_off as isize - wi_stp32_back as isize,
+                            stp64_off as isize - wi_stp64_back as isize,
                         ));
+                        let stp_tail32_off = em.words.len();
+                        em.emit(sub_imm12(true, false, 28, 27, 32));
+                        em.emit(sub_reg(true, true, XZR, SCR1, 28));
+                        let wi_skip_tail32 = em.words.len();
+                        em.emit(0x5400_0000); // b.hi stp_tail16
+                        em.emit(stp_q_off(src_v, src_v, SCR1, 0));
+                        em.emit(add_imm12(true, false, SCR1, SCR1, 32));
                         let stp_tail16_off = em.words.len();
                         em.emit(sub_reg(true, true, XZR, SCR1, 27));
                         let wi_skip_tail16 = em.words.len();
@@ -1615,7 +2188,7 @@ impl Arm64Backend {
 
                         // --- Exact slow fallback for wrap / non-divisible / zero-diff ---
                         let slow_off = em.words.len();
-                        em.emit(add_reg(true, false, SCR1, base_r, idx_r));
+                        em.emit(add_reg_lsl(true, SCR1, base_r, idx_r, scale_sh));
                         if start_disp > 0 && start_disp <= 4095 {
                             em.emit(add_imm12(true, false, SCR1, SCR1, start_disp as u32));
                         } else if start_disp < 0 && start_disp >= -4095 {
@@ -1634,7 +2207,12 @@ impl Arm64Backend {
                             FixupKind::BCond(1 /* NE */),
                             slow_inner_off as isize - wi_slow_inner_back as isize,
                         ));
-                        em.emit(add_imm12(true, false, idx_r, idx_r, step_bytes));
+                        if step_elems <= 4095 {
+                            em.emit(add_imm12(true, false, idx_r, idx_r, step_elems));
+                        } else {
+                            em.emit_mov_imm64(SCR0, step_elems as u64);
+                            em.emit(add_reg(true, false, idx_r, idx_r, SCR0));
+                        }
                         em.emit(sub_reg(true, true, XZR, idx_r, bound_r));
                         let wi_slow_back = em.words.len();
                         em.emit(encode_branch(
@@ -1655,6 +2233,16 @@ impl Arm64Backend {
                             },
                             slow_off as isize - wi_mod as isize,
                         );
+                        if let Some(wi) = wi_scale_ovf {
+                            em.words[wi] = encode_branch(
+                                FixupKind::CbzCond {
+                                    rn: SCR0,
+                                    is_nz: true,
+                                    is64: true,
+                                },
+                                slow_off as isize - wi as isize,
+                            );
+                        }
                         em.words[wi_wrap] = encode_branch(
                             FixupKind::BCond(2 /* HS/CS */),
                             slow_off as isize - wi_wrap as isize,
@@ -1687,9 +2275,13 @@ impl Arm64Backend {
                             FixupKind::B,
                             done_sync_off as isize - wi_zva_done as isize,
                         );
-                        em.words[wi_skip_stp32] = encode_branch(
+                        em.words[wi_skip_stp64] = encode_branch(
                             FixupKind::BCond(8 /* HI */),
-                            stp_tail16_off as isize - wi_skip_stp32 as isize,
+                            stp_tail32_off as isize - wi_skip_stp64 as isize,
+                        );
+                        em.words[wi_skip_tail32] = encode_branch(
+                            FixupKind::BCond(8 /* HI */),
+                            stp_tail16_off as isize - wi_skip_tail32 as isize,
                         );
                         em.words[wi_skip_tail16] = encode_branch(
                             FixupKind::BCond(2 /* HS */),
@@ -2368,6 +2960,37 @@ impl Arm64Backend {
                         } else if count_zeros {
                             em.emit(clz(is64, d, s));
                         } else {
+                            // BSR; NOT -> CLZ; SUB #64/#32 when flags after BSR are dead.
+                            let mut next_bi = cur_bi + 1;
+                            while next_bi < bb.insts.len()
+                                && matches!(bb.insts[next_bi], IrInst::GuestPc(_))
+                            {
+                                next_bi += 1;
+                            }
+                            if next_bi < bb.insts.len()
+                                && flag_use_after(bb, cur_bi, flags_live_out[idx]) == FlagUse::Dead
+                            {
+                                if let IrInst::Not { dst: d2, width: w2 } = bb.insts[next_bi] {
+                                    if d2 == dst
+                                        && matches!(w2, Width::B32 | Width::B64)
+                                        && w2.bytes() <= width.bytes()
+                                    {
+                                        em.emit(clz(is64, d, s));
+                                        let sub_c = if is64 { 64u32 } else { 32u32 };
+                                        em.emit(sub_imm12(w2.is_64(), false, d, d, sub_c));
+                                        for k in (cur_bi + 1)..next_bi {
+                                            if let IrInst::GuestPc(va) = bb.insts[k] {
+                                                em.side_table.push(SideTableEntry {
+                                                    host_offset: (em.words.len() * 4) as u32,
+                                                    guest_pc: va,
+                                                });
+                                            }
+                                        }
+                                        bi = next_bi + 1;
+                                        continue;
+                                    }
+                                }
+                            }
                             // BSR: (bits - 1) - clz(src)
                             em.emit(clz(is64, SCR1, s));
                             em.emit_mov_imm32(SCR2, if is64 { 63 } else { 31 });
@@ -2592,7 +3215,42 @@ impl Arm64Backend {
                     target,
                     fallthrough,
                 } => {
-                    if target == idx + 1 && fallthrough != idx + 1 {
+                    if let Some((rt, bit)) = pending_tbz {
+                        let is_nz = cc == CondCode::B;
+                        if target == idx + 1 && fallthrough != idx + 1 {
+                            let wi = em.words.len();
+                            em.emit(0x3600_0000);
+                            fixups.push(Fixup {
+                                word_idx: wi,
+                                src_bb: idx,
+                                target_bb: fallthrough,
+                                kind: FixupKind::TbzCond {
+                                    rt,
+                                    bit,
+                                    is_nz: !is_nz,
+                                },
+                            });
+                        } else {
+                            let wi = em.words.len();
+                            em.emit(0x3600_0000);
+                            fixups.push(Fixup {
+                                word_idx: wi,
+                                src_bb: idx,
+                                target_bb: target,
+                                kind: FixupKind::TbzCond { rt, bit, is_nz },
+                            });
+                            if fallthrough != idx + 1 {
+                                let wf = em.words.len();
+                                em.emit(0x1400_0000);
+                                fixups.push(Fixup {
+                                    word_idx: wf,
+                                    src_bb: idx,
+                                    target_bb: fallthrough,
+                                    kind: FixupKind::B,
+                                });
+                            }
+                        }
+                    } else if target == idx + 1 && fallthrough != idx + 1 {
                         // Invert condition to avoid an extra unconditional branch.
                         let wi = em.words.len();
                         em.emit(0x5400_0000);
@@ -2731,11 +3389,64 @@ impl Arm64Backend {
                         em.emit(ldp_post(22, 30, SP, 16));
                     }
                     em.emit(mov_reg(true, SCR0, reg as u32));
-                    let wi = em.words.len();
-                    em.emit(0x1400_0000);
-                    ibc_fixups.push(LabelFixup {
-                        word_idx: wi,
-                        kind: FixupKind::B,
+                    // Per-site inline IBC probe so each indirect branch gets its own BTB entry for `BR X17`.
+                    em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_IBC_PTR));
+                    let wi_null = em.words.len();
+                    em.emit(0xB400_0000); // cbz X17, ibc_miss
+                    ibc_miss_fixups.push(LabelFixup {
+                        word_idx: wi_null,
+                        kind: FixupKind::Cbz(SCR1),
+                    });
+                    em.emit(ubfx64(SCR2, SCR0, 2, 14));
+                    em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4));
+                    em.emit(ldr_uimm(Width::B64, SCR2, SCR1, 0));
+                    em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
+                    let wi_miss = em.words.len();
+                    em.emit(0x5400_0000); // b.ne ibc_miss
+                    ibc_miss_fixups.push(LabelFixup {
+                        word_idx: wi_miss,
+                        kind: FixupKind::BCond(1 /* NE */),
+                    });
+                    if opts.count_ibc_hits {
+                        em.emit(ldr_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+                        em.emit(add_imm12(true, false, SCR2, SCR2, 1));
+                        em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+                    }
+                    em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8));
+                    em.emit(br_reg(SCR1));
+                }
+                Terminator::SwitchTable {
+                    idx_reg,
+                    idx_is_32,
+                    base_reg,
+                    tmp_reg,
+                    ref targets,
+                } => {
+                    let base_r = base_reg as u32;
+                    let tmp_r = tmp_reg as u32;
+                    let idx_r = if tmp_reg == idx_reg {
+                        em.emit(mov_reg(!idx_is_32, SCR2, idx_reg as u32));
+                        SCR2
+                    } else {
+                        idx_reg as u32
+                    };
+                    let ldrsw_op = if idx_is_32 { 0xB8A0_5800u32 } else { 0xB8A0_7800u32 };
+                    let adr_wi = em.words.len();
+                    em.emit(0x1000_0000 | SCR0); // ADR X16, .Ljt (patched after epilogue)
+                    em.emit(ldrsw_op | (idx_r << 16) | (SCR0 << 5) | SCR1); // LDRSW X17, [X16, idx, uxtw/lsl #2]
+                    // Preserve exact architectural guest tmp_reg = *(i32*)(base + idx*4) + base.
+                    if tmp_reg == base_reg {
+                        em.emit(ldrsw_op | (idx_r << 16) | (base_r << 5) | SCR3);
+                        em.emit(add_reg(true, false, tmp_r, SCR3, base_r));
+                    } else {
+                        em.emit(ldrsw_op | (idx_r << 16) | (base_r << 5) | tmp_r);
+                        em.emit(add_reg(true, false, tmp_r, tmp_r, base_r));
+                    }
+                    em.emit(add_reg(true, false, SCR0, SCR0, SCR1));
+                    em.emit(br_reg(SCR0));
+                    switch_tables.push(SwitchTableEmit {
+                        adr_word_idx: adr_wi,
+                        targets: targets.clone(),
                     });
                 }
                 Terminator::IndirectMemBranch { addr } => {
@@ -2880,6 +3591,20 @@ impl Arm64Backend {
         em.emit(ldp_post(29, 30, SP, 224));
         em.emit(0xD65F_03C0); // RET
 
+        // --- Emit Switch Jump Tables (4-byte relative offsets from table start) ---
+        for st in switch_tables {
+            let tbl_word_off = em.words.len();
+            let byte_off = (tbl_word_off as isize - st.adr_word_idx as isize) * 4;
+            let imm = byte_off as u32;
+            let immlo = imm & 3;
+            let immhi = (imm >> 2) & 0x7FFFF;
+            em.words[st.adr_word_idx] = 0x1000_0000 | (immlo << 29) | (immhi << 5) | SCR0;
+            for &tbb in &st.targets {
+                let rel_bytes = ((bb_offsets[tbb] as isize - tbl_word_off as isize) * 4) as i32;
+                em.emit(rel_bytes as u32);
+            }
+        }
+
         // --- Fixup Pass ---
         for fx in fixups {
             let dst_word = if fx.src_bb == fx.target_bb {
@@ -2896,6 +3621,10 @@ impl Arm64Backend {
         }
         for fx in ibc_fixups {
             let rel = ibc_off as isize - fx.word_idx as isize;
+            em.words[fx.word_idx] = encode_branch(fx.kind, rel);
+        }
+        for fx in ibc_miss_fixups {
+            let rel = ibc_miss_off as isize - fx.word_idx as isize;
             em.words[fx.word_idx] = encode_branch(fx.kind, rel);
         }
         for fx in ras_miss_fixups {
@@ -2938,6 +3667,7 @@ enum FixupKind {
     BCond(u32),
     Cbz(u32),
     CbzCond { rn: u32, is_nz: bool, is64: bool },
+    TbzCond { rt: u32, bit: u8, is_nz: bool },
 }
 
 fn encode_branch(kind: FixupKind, rel_words: isize) -> u32 {
@@ -2947,6 +3677,18 @@ fn encode_branch(kind: FixupKind, rel_words: isize) -> u32 {
         FixupKind::Cbz(rn) => 0xB400_0000 | (((rel_words as u32) & 0x0007_FFFF) << 5) | rn,
         FixupKind::CbzCond { rn, is_nz, is64 } => {
             sf(is64) | 0x3400_0000 | ((is_nz as u32) << 24) | (((rel_words as u32) & 0x0007_FFFF) << 5) | rn
+        }
+        FixupKind::TbzCond { rt, bit, is_nz } => {
+            debug_assert!((-8192..=8191).contains(&rel_words));
+            let b5 = ((bit >> 5) & 1) as u32;
+            let b40 = (bit & 0x1F) as u32;
+            let op = if is_nz { 1u32 } else { 0u32 };
+            (b5 << 31)
+                | (0x36u32 << 24)
+                | (op << 24)
+                | (b40 << 19)
+                | (((rel_words as u32) & 0x3FFF) << 5)
+                | rt
         }
     }
 }
@@ -3400,8 +4142,12 @@ impl Emitter {
             Width::B8 | Width::B16 => {
                 let sh = 32 - width.bytes() * 8;
                 self.emit(ubfm(false, SCR2, lhs, 32 - sh, 31 - sh));
-                self.emit(ubfm(false, SCR0, rhs, 32 - sh, 31 - sh));
-                self.emit(ands_reg(false, XZR, SCR2, SCR0));
+                if lhs == rhs {
+                    self.emit(ands_reg(false, XZR, SCR2, SCR2));
+                } else {
+                    self.emit(ubfm(false, SCR0, rhs, 32 - sh, 31 - sh));
+                    self.emit(ands_reg(false, XZR, SCR2, SCR0));
+                }
             }
         }
     }
