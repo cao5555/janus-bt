@@ -842,6 +842,29 @@ pub enum IrInst {
         src: u8,
         tbl: [u8; 16],
     },
+    /// Pack low `f64` lanes of `lo` and `hi`: `dst = [lo.f64[0], hi.f64[0]]`.
+    XmmPackF64 {
+        dst: u8,
+        lo: u8,
+        hi: u8,
+    },
+    /// Extract high `f64` lane of `src` into low lane of `dst` and zero `dst[127:64]`.
+    XmmExtractF64Hi {
+        dst: u8,
+        src: u8,
+    },
+    /// Horizontal pairwise `f64` add: `dst.f64[0] = src.f64[0] + src.f64[1]`, `dst[127:64] = 0`.
+    XmmPairAddF64 {
+        dst: u8,
+        src: u8,
+    },
+    /// Multiply packed `f64[2]` by a broadcast lane: `dst.2d = lhs.2d * [rhs.f64[lane]; 2]`.
+    XmmFpMulLaneF64 {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        lane: u8,
+    },
     /// Fused counted `NE` loop writing contiguous 16B `src_xmm` chunks (`step_bytes = K * 16`, `K >= 2`)
     /// to `[base + idx + start_disp .. base + idx + start_disp + step_bytes)`, advancing
     /// `idx += step_bytes`, comparing `idx` vs `bound` (`B64`), preserving `idx` and flags.

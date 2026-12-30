@@ -134,12 +134,19 @@ impl Arm64Backend {
             em.emit(stp_pre(22, 30, SP, -16));               // save caller's (x22, x30) once
         }
 
-        // Hoist up to 8 unique XmmPermBytes lookup tables into V24..V31 for call/syscall-free regions.
+        // Hoist up to 8 unique XmmPermBytes lookup tables into V24..V31 for call/syscall-free regions
+        // (skip if the region uses V24..V31 via XmmPackF64/XmmExtractF64Hi).
         let region_can_hoist_tbl = !has_direct_calls
             && !region.blocks.iter().any(|bb| {
-                bb.insts
-                    .iter()
-                    .any(|i| matches!(i, IrInst::Syscall { .. } | IrInst::Int { .. }))
+                bb.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::Syscall { .. }
+                            | IrInst::Int { .. }
+                            | IrInst::XmmPackF64 { .. }
+                            | IrInst::XmmExtractF64Hi { .. }
+                    )
+                })
             });
         if region_can_hoist_tbl {
             let mut seen_tbls: Vec<[u8; 16]> = Vec::with_capacity(8);
@@ -250,7 +257,7 @@ impl Arm64Backend {
                     em.hoisted_consts.push((val, r));
                     em.licm_consts_hoisted += 1;
                 }
-                // Hoist loop-invariant `base + disp` for indexed TSO loads (e.g. qsort `movq -8(%r14,%rsi,8), %r8`).
+                // Hoist loop-invariant `base + disp` (or `idx + disp` when scale==1) for indexed TSO loads/stores/mem-ALUs.
                 let mut slot = em.hoisted_consts.len();
                 if caps.has_tso && slot < HOIST_REGS.len() {
                     let written_mask: u16 = bb
@@ -261,50 +268,99 @@ impl Arm64Backend {
                         if slot >= HOIST_REGS.len() {
                             break;
                         }
-                        if let IrInst::Load {
-                            addr,
-                            width,
-                            order: MemOrder::Tso | MemOrder::Relaxed,
-                            ..
-                        } = *inst
-                        {
+                        let addr_w = match *inst {
+                            IrInst::Load {
+                                addr,
+                                width,
+                                order: MemOrder::Tso | MemOrder::Relaxed,
+                                ..
+                            }
+                            | IrInst::Store {
+                                addr,
+                                width,
+                                order: MemOrder::Tso | MemOrder::Relaxed,
+                                ..
+                            }
+                            | IrInst::Alu {
+                                src: Operand::Mem(addr),
+                                width,
+                                ..
+                            }
+                            | IrInst::Alu3 {
+                                rhs: Operand::Mem(addr),
+                                width,
+                                ..
+                            }
+                            | IrInst::Mov {
+                                src: Operand::Mem(addr),
+                                width,
+                                ..
+                            }
+                            | IrInst::MovZx {
+                                src: Operand::Mem(addr),
+                                src_width: width,
+                                ..
+                            }
+                            | IrInst::Cmp {
+                                rhs: Operand::Mem(addr),
+                                width,
+                                ..
+                            } => Some((addr, width)),
+                            _ => None,
+                        };
+                        if let Some((addr, width)) = addr_w {
                             if addr.seg == SegBase::None
                                 && addr.abs_base.is_none()
                                 && addr.disp != 0
                                 && (-4095..=4095).contains(&addr.disp)
-                                && (addr.scale == 1 || addr.scale as u32 == width.bytes())
                             {
                                 if let (Some(base), Some(idx)) = (addr.base, addr.index) {
-                                    if (base as usize) < 16
+                                    let inv = if (addr.scale == 1
+                                        || addr.scale as u32 == width.bytes())
+                                        && (base as usize) < 16
                                         && (idx as usize) < 16
                                         && (written_mask & (1u16 << base)) == 0
                                         && (written_mask & (1u16 << idx)) != 0
-                                        && !em
+                                    {
+                                        Some(base)
+                                    } else if addr.scale == 1
+                                        && (base as usize) < 16
+                                        && (idx as usize) < 16
+                                        && (written_mask & (1u16 << idx)) == 0
+                                        && (written_mask & (1u16 << base)) != 0
+                                    {
+                                        Some(idx)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(inv_r) = inv {
+                                        if !em
                                             .hoisted_base_disps
                                             .iter()
-                                            .any(|&(b, d, _)| b == base && d == addr.disp)
-                                    {
-                                        let r = HOIST_REGS[slot];
-                                        slot += 1;
-                                        if addr.disp > 0 {
-                                            em.emit(add_imm12(
-                                                true,
-                                                false,
-                                                r,
-                                                base as u32,
-                                                addr.disp as u32,
-                                            ));
-                                        } else {
-                                            em.emit(sub_imm12(
-                                                true,
-                                                false,
-                                                r,
-                                                base as u32,
-                                                (-addr.disp) as u32,
-                                            ));
+                                            .any(|&(b, d, _)| b == inv_r && d == addr.disp)
+                                        {
+                                            let r = HOIST_REGS[slot];
+                                            slot += 1;
+                                            if addr.disp > 0 {
+                                                em.emit(add_imm12(
+                                                    true,
+                                                    false,
+                                                    r,
+                                                    inv_r as u32,
+                                                    addr.disp as u32,
+                                                ));
+                                            } else {
+                                                em.emit(sub_imm12(
+                                                    true,
+                                                    false,
+                                                    r,
+                                                    inv_r as u32,
+                                                    (-addr.disp) as u32,
+                                                ));
+                                            }
+                                            em.hoisted_base_disps.push((inv_r, addr.disp, r));
+                                            em.licm_consts_hoisted += 1;
                                         }
-                                        em.hoisted_base_disps.push((base, addr.disp, r));
-                                        em.licm_consts_hoisted += 1;
                                     }
                                 }
                             }
@@ -870,7 +926,6 @@ impl Arm64Backend {
                     IrInst::Alu3Ext { .. }
                     | IrInst::MulWidenAdd { .. }
                     | IrInst::CvtIntToFpFixed { .. }
-                    | IrInst::XmmFpBin3 { .. }
                     | IrInst::XmmIntBin3 { .. }
                     | IrInst::XmmBit3 { .. }
                     | IrInst::XmmNot { .. }
@@ -1928,6 +1983,54 @@ impl Arm64Backend {
                             };
                             em.emit(ins);
                         }
+                    }
+                    IrInst::XmmFpBin3 {
+                        op,
+                        dst,
+                        lhs,
+                        rhs,
+                        elem,
+                        packed,
+                    } => {
+                        let d = dst as u32;
+                        let l = lhs as u32;
+                        let r = rhs as u32;
+                        let is_f64 = matches!(elem, SimdElem::F64);
+                        if packed {
+                            let ins = match op {
+                                FpBinOp::Add => neon_fadd(is_f64, d, l, r),
+                                FpBinOp::Sub => neon_fsub(is_f64, d, l, r),
+                                FpBinOp::Mul => neon_fmul(is_f64, d, l, r),
+                                FpBinOp::Div => neon_fdiv(is_f64, d, l, r),
+                            };
+                            em.emit(ins);
+                        } else {
+                            let ins = match op {
+                                FpBinOp::Add => fp_add(is_f64, d, l, r),
+                                FpBinOp::Sub => fp_sub(is_f64, d, l, r),
+                                FpBinOp::Mul => fp_mul(is_f64, d, l, r),
+                                FpBinOp::Div => fp_div(is_f64, d, l, r),
+                            };
+                            em.emit(ins);
+                        }
+                    }
+                    IrInst::XmmPackF64 { dst, lo, hi } => {
+                        em.emit(neon_zip(3, false, dst as u32, lo as u32, hi as u32)); // ZIP1 Vd.2D, Vlo.2D, Vhi.2D
+                    }
+                    IrInst::XmmExtractF64Hi { dst, src } => {
+                        em.emit(0x5E18_0400 | ((src as u32) << 5) | (dst as u32)); // DUP Dd, Vsrc.D[1]
+                    }
+                    IrInst::XmmPairAddF64 { dst, src } => {
+                        em.emit(0x7E70_D800 | ((src as u32) << 5) | (dst as u32)); // FADDP Dd, Vsrc.2D
+                    }
+                    IrInst::XmmFpMulLaneF64 { dst, lhs, rhs, lane } => {
+                        em.emit(
+                            0x4FC0_9000
+                                | ((rhs as u32) << 16)
+                                | (((lane & 1) as u32) << 11)
+                                | ((lhs as u32) << 5)
+                                | (dst as u32),
+                        ); // FMUL Vd.2D, Vlhs.2D, Vrhs.D[lane]
                     }
                     IrInst::XmmShiftBytesRight { dst, bytes } => {
                         let d = dst as u32;
@@ -3072,6 +3175,19 @@ impl Emitter {
                         return;
                     }
                 }
+                if addr.scale == 1 {
+                    if let Some(&(_, _, hr)) = self
+                        .hoisted_base_disps
+                        .iter()
+                        .find(|&&(b, d, _)| b == idx && d == addr.disp)
+                    {
+                        self.tso_plain_loads += 1;
+                        self.addr_modes_fused += 1;
+                        self.ea_cse_hits += 1;
+                        self.emit(ldr_reg_idx(width, dst, hr, base as u32, false));
+                        return;
+                    }
+                }
                 let sh = match addr.scale {
                     2 => 1,
                     4 => 2,
@@ -3152,6 +3268,30 @@ impl Emitter {
                 }
             }
             if let (Some(base), Some(idx)) = (addr.base, addr.index) {
+                if addr.scale == 1 || addr.scale as u32 == width.bytes() {
+                    if let Some(&(_, _, hr)) = self
+                        .hoisted_base_disps
+                        .iter()
+                        .find(|&&(b, d, _)| b == base && d == addr.disp)
+                    {
+                        self.addr_modes_fused += 1;
+                        self.ea_cse_hits += 1;
+                        self.emit(str_reg_idx(width, val_reg, hr, idx as u32, addr.scale > 1));
+                        return;
+                    }
+                }
+                if addr.scale == 1 {
+                    if let Some(&(_, _, hr)) = self
+                        .hoisted_base_disps
+                        .iter()
+                        .find(|&&(b, d, _)| b == idx && d == addr.disp)
+                    {
+                        self.addr_modes_fused += 1;
+                        self.ea_cse_hits += 1;
+                        self.emit(str_reg_idx(width, val_reg, hr, base as u32, false));
+                        return;
+                    }
+                }
                 let sh = match addr.scale {
                     2 => 1,
                     4 => 2,

@@ -3138,3 +3138,166 @@ fn test_phase56_xmm_fill_loop_dczva() {
         }
     }
 }
+
+#[test]
+fn test_phase57_fp_peepholes_and_slp_f64_sqrt_div() {
+    use a2x_core::ir::GuestArch;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RDI};
+
+    // Exact N-body-like x86_64 inner loop (23 insts, 56B stride, ends with jne loop).
+    let code: Vec<u8> = vec![
+        0xF2, 0x0F, 0x10, 0x7C, 0x07, 0x10,       // movsd 0x10(%rdi,%rax), %xmm7
+        0xF2, 0x0F, 0x5C, 0xFE,                   // subsd %xmm6, %xmm7
+        0x66, 0x44, 0x0F, 0x10, 0x04, 0x07,       // movupd (%rdi,%rax), %xmm8
+        0x66, 0x44, 0x0F, 0x28, 0xCF,             // movapd %xmm7, %xmm9
+        0x66, 0x44, 0x0F, 0x5C, 0xC5,             // subpd %xmm5, %xmm8
+        0x66, 0x45, 0x0F, 0x28, 0xD0,             // movapd %xmm8, %xmm10
+        0x66, 0x45, 0x0F, 0x59, 0xD0,             // mulpd %xmm8, %xmm10
+        0xF2, 0x44, 0x0F, 0x59, 0xCF,             // mulsd %xmm7, %xmm9
+        0x66, 0x45, 0x0F, 0x28, 0xDA,             // movapd %xmm10, %xmm11
+        0x66, 0x45, 0x0F, 0x15, 0xDA,             // unpckhpd %xmm10, %xmm11
+        0xF2, 0x45, 0x0F, 0x58, 0xDA,             // addsd %xmm10, %xmm11
+        0xF2, 0x44, 0x0F, 0x10, 0x54, 0x07, 0x30, // movsd 0x30(%rdi,%rax), %xmm10
+        0xF2, 0x45, 0x0F, 0x58, 0xD9,             // addsd %xmm9, %xmm11
+        0xF2, 0x44, 0x0F, 0x58, 0xD8,             // addsd %xmm0, %xmm11
+        0x45, 0x0F, 0x57, 0xC9,                   // xorps %xmm9, %xmm9
+        0xF2, 0x45, 0x0F, 0x51, 0xCB,             // sqrtsd %xmm11, %xmm9
+        0xF2, 0x45, 0x0F, 0x59, 0xCB,             // mulsd %xmm11, %xmm9
+        0xF2, 0x45, 0x0F, 0x5E, 0xD1,             // divsd %xmm9, %xmm10
+        0xF2, 0x41, 0x0F, 0x59, 0xFA,             // mulsd %xmm10, %xmm7
+        0x66, 0x45, 0x0F, 0x14, 0xD2,             // unpcklpd %xmm10, %xmm10
+        0x66, 0x45, 0x0F, 0x59, 0xD0,             // mulpd %xmm8, %xmm10
+        0x66, 0x41, 0x0F, 0x58, 0xE2,             // addpd %xmm10, %xmm4
+        0xF2, 0x0F, 0x58, 0xDF,                   // addsd %xmm7, %xmm3
+        0x48, 0x83, 0xC7, 0x38,                   // addq $0x38, %rdi
+        0x48, 0x81, 0xFF, 0x80, 0x03, 0x00, 0x00, // cmpq $0x380, %rdi (16 * 56)
+        0x0F, 0x85, 0x7B, 0xFF, 0xFF, 0xFF,       // jne loop (-133 -> offset 0)
+        0xC3,                                     // ret
+    ];
+
+    let mut eng_opt = ExecutionEngine::new(EngineConfig::default());
+    let mut cfg_ref = EngineConfig::default();
+    cfg_ref.enable_dfe = false;
+    cfg_ref.enable_sched = false;
+    let mut eng_ref = ExecutionEngine::new(cfg_ref);
+
+    // Fix exact relative offset for `jne 0` at runtime for both N=16 and N=15.
+    for &n_bodies in &[16usize, 15usize] {
+        let mut c = code.clone();
+        let lim = (n_bodies * 56) as u32;
+        let cmp_off = c.len() - 11;
+        c[cmp_off..cmp_off + 4].copy_from_slice(&lim.to_le_bytes());
+        let jne_end = c.len() - 1;
+        let rel = -(jne_end as i32);
+        c[jne_end - 4..jne_end].copy_from_slice(&rel.to_le_bytes());
+
+        let reg_opt = eng_opt
+            .compile_region(&c, 0x80000, 0x80000, GuestArch::X86_64)
+            .unwrap();
+        let reg_ref = eng_ref
+            .compile_region(&c, 0x80000, 0x80000, GuestArch::X86_64)
+            .unwrap();
+        assert_eq!(reg_opt.opt_stats.loops_unrolled, 1, "expected 2x unroll");
+        assert!(
+            reg_opt.opt_stats.fp_slp_packed >= 1,
+            "expected fp_slp_packed >= 1, got {:?}",
+            reg_opt.opt_stats
+        );
+
+        let mut bodies = vec![0.0f64; n_bodies * 7];
+        for i in 0..n_bodies {
+            bodies[i * 7 + 0] = (i as f64) * 0.37 - 2.1;
+            bodies[i * 7 + 1] = (i as f64) * 0.19 + 1.3;
+            bodies[i * 7 + 2] = (i as f64) * 0.23 - 0.7;
+            bodies[i * 7 + 6] = 0.5 + (i % 5) as f64 * 0.25;
+        }
+        let init_state = || {
+            let mut st = CpuState::new(0x80000, false);
+            st.regs[REG_RAX as usize] = bodies.as_ptr() as u64;
+            st.regs[REG_RDI as usize] = 0;
+            st.xmm[0] = [0.01f64.to_bits(), 0];
+            st.xmm[3] = [0.0f64.to_bits(), 0];
+            st.xmm[4] = [0.0f64.to_bits(), 0.0f64.to_bits()];
+            st.xmm[5] = [0.25f64.to_bits(), (-0.5f64).to_bits()];
+            st.xmm[6] = [0.75f64.to_bits(), 0];
+            st
+        };
+
+        let mut st_opt = init_state();
+        let mut st_ref = init_state();
+        reg_opt.execute_once(&mut st_opt);
+        reg_ref.execute_once(&mut st_ref);
+
+        assert_eq!(st_opt.regs[REG_RDI as usize], st_ref.regs[REG_RDI as usize]);
+        assert_eq!(st_opt.xmm[3], st_ref.xmm[3], "N={n_bodies} az mismatch");
+        assert_eq!(st_opt.xmm[4], st_ref.xmm[4], "N={n_bodies} ax/ay mismatch");
+        // Verify all loop-local XMMs (xmm7..xmm11) copied back accurately on exit!
+        assert_eq!(st_opt.xmm[7][0], st_ref.xmm[7][0], "N={n_bodies} xmm7[0]");
+        assert_eq!(st_opt.xmm[8], st_ref.xmm[8], "N={n_bodies} xmm8");
+        assert_eq!(st_opt.xmm[9][0], st_ref.xmm[9][0], "N={n_bodies} xmm9[0] (denom live-out)");
+        assert_eq!(st_opt.xmm[10], st_ref.xmm[10], "N={n_bodies} xmm10");
+        assert_eq!(st_opt.xmm[11][0], st_ref.xmm[11][0], "N={n_bodies} xmm11[0]");
+    }
+}
+
+#[test]
+fn test_phase57_hoisted_base_disps_alu_mem_and_store() {
+    use a2x_core::ir::GuestArch;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RCX, REG_RDX, REG_RSP};
+
+    let mut stack_buf = vec![0u32; 128];
+    let mut k_buf = vec![0u32; 32];
+    for i in 0..32 {
+        stack_buf[i] = 0x1000 + i as u32 * 7;
+        k_buf[i] = 0x5500 + i as u32 * 13;
+    }
+    let rsp_val = unsafe { stack_buf.as_mut_ptr().add(48) } as u64; // base + (-0x60) == stack_buf[24]
+    stack_buf[48] = SENTINEL_RETURN_VA as u32;
+    stack_buf[49] = (SENTINEL_RETURN_VA >> 32) as u32;
+    let k_ptr = k_buf.as_ptr() as u64;
+
+    // Loop with:
+    //   addl -0x60(%rsp,%rax), %edx   (base=%rsp inv, idx=%rax written)
+    //   addl 4(%rax,%rcx), %edx       (idx=%rcx inv, base=%rax written, scale=1!)
+    //   movl %edx, -0x5c(%rsp,%rax)   (store with base=%rsp inv, idx=%rax written)
+    //   addq $4, %rax; cmpq $64, %rax; jne loop; ret
+    let code: Vec<u8> = vec![
+        0x03, 0x54, 0x04, 0xA0, // addl -0x60(%rsp,%rax), %edx
+        0x03, 0x54, 0x08, 0x04, // addl 4(%rax,%rcx), %edx
+        0x89, 0x54, 0x04, 0xA4, // movl %edx, -0x5c(%rsp,%rax)
+        0x48, 0x83, 0xC0, 0x04, // addq $4, %rax
+        0x48, 0x83, 0xF8, 0x40, // cmpq $64, %rax
+        0x75, 0xEA,             // jne -22 -> offset 0
+        0xC3,                   // ret
+    ];
+
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng
+        .compile_region(&code, 0x90000, 0x90000, GuestArch::X86_64)
+        .unwrap();
+    assert!(
+        reg.opt_stats.licm_consts_hoisted >= 2,
+        "expected >= 2 hoisted_base_disps, got {}",
+        reg.opt_stats.licm_consts_hoisted
+    );
+
+    let mut st = CpuState::new(0x90000, false);
+    st.regs[REG_RSP as usize] = rsp_val;
+    st.regs[REG_RCX as usize] = k_ptr;
+    st.regs[REG_RAX as usize] = 0;
+    st.regs[REG_RDX as usize] = 0x42;
+    let mut ref_stack = stack_buf.clone();
+    let mut ref_edx = 0x42u32;
+    for i in 0..16usize {
+        ref_edx = ref_edx.wrapping_add(ref_stack[24 + i]);
+        ref_edx = ref_edx.wrapping_add(k_buf[1 + i]);
+        ref_stack[25 + i] = ref_edx;
+    }
+
+    reg.execute_once(&mut st);
+    assert_eq!(st.regs[REG_RDX as usize] as u32, ref_edx);
+    assert_eq!(stack_buf, ref_stack);
+    assert_eq!(st.regs[REG_RAX as usize], 64);
+}

@@ -808,6 +808,30 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             e.latency = 2;
             e.pipe = Pipe::Fp;
         }
+        IrInst::XmmPackF64 { dst, lo, hi } => {
+            e.xmm_read |= xmm_bit(lo) | xmm_bit(hi);
+            e.xmm_write |= xmm_bit(dst);
+            e.latency = 2;
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::XmmExtractF64Hi { dst, src } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.latency = 2;
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::XmmPairAddF64 { dst, src } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.latency = 3;
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::XmmFpMulLaneF64 { dst, lhs, rhs, .. } => {
+            e.xmm_read |= xmm_bit(lhs) | xmm_bit(rhs);
+            e.xmm_write |= xmm_bit(dst);
+            e.latency = 4;
+            e.pipe = Pipe::Fp;
+        }
         IrInst::XmmCvtIntToFpPacked { dst, src } => {
             apply_xmm_src_read(&mut e, src, 16, 3);
             e.xmm_write |= xmm_bit(dst);
@@ -976,6 +1000,10 @@ fn x86_lowering_clobbers_flags(inst: &IrInst) -> bool {
         | IrInst::XmmSqrt { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmPshufd { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmPermBytes { .. }
+        | IrInst::XmmPackF64 { .. }
+        | IrInst::XmmExtractF64Hi { .. }
+        | IrInst::XmmPairAddF64 { .. }
+        | IrInst::XmmFpMulLaneF64 { .. }
         | IrInst::XmmCmpEq { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmCmpEqZero { .. }
         | IrInst::XmmZeroExt { .. }

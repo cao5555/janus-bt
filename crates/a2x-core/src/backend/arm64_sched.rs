@@ -378,6 +378,66 @@ fn decode(w: u32) -> Arm64Eff {
         return e;
     }
 
+    // 19b. NEON FSQRT.2D/4S.
+    if (w & 0xFFBF_FC00) == 0x6EA1_F800 {
+        let mut e = Arm64Eff::empty();
+        e.fp_read = vbit(rn);
+        e.fp_write = vbit(rd);
+        e.pipe = Pipe::Fp;
+        e.latency = 12;
+        return e;
+    }
+
+    // 19c. NEON FDIV.2D/4S (match before rule 20 so latency=10).
+    if (w & 0xFFBF_FC00) == 0x6E20_FC00 {
+        let mut e = Arm64Eff::empty();
+        e.fp_read = vbit(rn) | vbit(rm);
+        e.fp_write = vbit(rd);
+        e.pipe = Pipe::Fp;
+        e.latency = 10;
+        return e;
+    }
+
+    // 19d. Scalar DUP Dd, Vn.D[1] / DUP Sd, Vn.S[k].
+    if (w & 0xFFE0_FC00) == 0x5E00_0400 {
+        let mut e = Arm64Eff::empty();
+        e.fp_read = vbit(rn);
+        e.fp_write = vbit(rd);
+        e.pipe = Pipe::Fp;
+        e.latency = 2;
+        return e;
+    }
+
+    // 19e. Scalar FMOV Dd, Dn / FMOV Sd, Sn.
+    if (w & 0xFFBF_FC00) == 0x1E20_4000 {
+        let mut e = Arm64Eff::empty();
+        e.fp_read = vbit(rn);
+        e.fp_write = vbit(rd);
+        e.pipe = Pipe::Fp;
+        e.latency = 2;
+        return e;
+    }
+
+    // 19f. Scalar FADDP Dd, Vn.2D.
+    if (w & 0xFFFF_FC00) == 0x7E70_D800 {
+        let mut e = Arm64Eff::empty();
+        e.fp_read = vbit(rn);
+        e.fp_write = vbit(rd);
+        e.pipe = Pipe::Fp;
+        e.latency = 3;
+        return e;
+    }
+
+    // 19g. NEON FMUL Vd.2D, Vn.2D, Vm.D[lane].
+    if (w & 0xFFE0_F400) == 0x4FC0_9000 {
+        let mut e = Arm64Eff::empty();
+        e.fp_read = vbit(rn) | vbit(rm);
+        e.fp_write = vbit(rd);
+        e.pipe = Pipe::Fp;
+        e.latency = 4;
+        return e;
+    }
+
     // 20. NEON 3-same (FADD/FSUB/FMUL/FDIV, ADD/SUB, AND/ORR/EOR, CMEQ, MUL).
     if (w & 0xDF20_0400) == 0x4E20_0400 {
         let mut e = Arm64Eff::empty();
