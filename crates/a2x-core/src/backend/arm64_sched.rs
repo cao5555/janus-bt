@@ -388,6 +388,16 @@ fn decode(w: u32) -> Arm64Eff {
         return e;
     }
 
+    // 20b. NEON single-register TBL Vd.16B, {Vn.16B}, Vm.16B.
+    if (w & 0xFFE0_FC00) == 0x4E00_0000 {
+        let mut e = Arm64Eff::empty();
+        e.fp_read = vbit(rn) | vbit(rm);
+        e.fp_write = vbit(rd);
+        e.latency = 2;
+        e.pipe = Pipe::Fp;
+        return e;
+    }
+
     // 21. NEON UMULL/UMULL2.
     if (w & 0xBF20_FC00) == 0x2E20_C000 {
         let mut e = Arm64Eff::empty();

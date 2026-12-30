@@ -826,7 +826,7 @@ pub enum IrInst {
         tmp: u8,
     },
     /// Fused strided store loop (`while idx <(=) bound { *(base + idx) = val; idx += stride; }`)
-    /// lowered as a 4x-unrolled ARM64 loop + exact 1x scalar tail (preserving `idx` and flags).
+    /// lowered as an 8x-unrolled ARM64 loop + exact 1x scalar tail (preserving `idx` and flags).
     StridedStoreLoop {
         base: u8,
         idx: u8,
@@ -835,6 +835,23 @@ pub enum IrInst {
         bound: Operand,
         width: Width,
         inclusive: bool,
+    },
+    /// General unary 16-byte permutation: `out[i] = in[tbl[i]]` for `i in 0..16` (`tbl[i] < 16`).
+    XmmPermBytes {
+        dst: u8,
+        src: u8,
+        tbl: [u8; 16],
+    },
+    /// Fused counted `NE` loop writing contiguous 16B `src_xmm` chunks (`step_bytes = K * 16`, `K >= 2`)
+    /// to `[base + idx + start_disp .. base + idx + start_disp + step_bytes)`, advancing
+    /// `idx += step_bytes`, comparing `idx` vs `bound` (`B64`), preserving `idx` and flags.
+    XmmFillLoop {
+        base: u8,
+        idx: u8,
+        src_xmm: u8,
+        start_disp: i32,
+        step_bytes: u32,
+        bound: Operand,
     },
     Fence,
     Nop,

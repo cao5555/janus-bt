@@ -89,6 +89,7 @@ fn is_barrier(inst: &IrInst) -> bool {
             | IrInst::RepStos { .. }
             | IrInst::VecSumU64Loop { .. }
             | IrInst::StridedStoreLoop { .. }
+            | IrInst::XmmFillLoop { .. }
             | IrInst::Nop
     )
 }
@@ -801,6 +802,12 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             apply_xmm_src_read(&mut e, src, 16, 2);
             e.xmm_write |= xmm_bit(dst);
         }
+        IrInst::XmmPermBytes { dst, src, .. } => {
+            e.xmm_read |= xmm_bit(src);
+            e.xmm_write |= xmm_bit(dst);
+            e.latency = 2;
+            e.pipe = Pipe::Fp;
+        }
         IrInst::XmmCvtIntToFpPacked { dst, src } => {
             apply_xmm_src_read(&mut e, src, 16, 3);
             e.xmm_write |= xmm_bit(dst);
@@ -920,6 +927,7 @@ fn effects_of(inst: &IrInst) -> InstEffects {
         | IrInst::AtomicXadd { .. }
         | IrInst::VecSumU64Loop { .. }
         | IrInst::StridedStoreLoop { .. }
+        | IrInst::XmmFillLoop { .. }
         | IrInst::Fence
         | IrInst::Nop => {}
     }
@@ -967,6 +975,7 @@ fn x86_lowering_clobbers_flags(inst: &IrInst) -> bool {
         | IrInst::XmmFma { .. }
         | IrInst::XmmSqrt { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmPshufd { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmPermBytes { .. }
         | IrInst::XmmCmpEq { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmCmpEqZero { .. }
         | IrInst::XmmZeroExt { .. }

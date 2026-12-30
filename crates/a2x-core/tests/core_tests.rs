@@ -2800,3 +2800,341 @@ fn test_phase55_nbody64_init_and_ops_runtime() {
     assert_eq!(sst.xmm[3], [45u64, 77u64], "pmuludq");
     assert_eq!(sst.xmm[5], [5.0f64.to_bits(), 12.0f64.to_bits()], "sqrtpd");
 }
+
+#[test]
+fn test_phase56_xmm_perm_chains_and_tbl() {
+    use a2x_core::ir::{IrInst, IrRegion, GuestArch, SimdElem, Width, XmmSrc};
+    use a2x_core::opt::optimize_region_full;
+    use a2x_core::state::{CpuState, REG_RDI, REG_RSI, REG_RDX, REG_RCX};
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+
+    // 1. Sieve-like idiom: pcmpeqb xmm3, xmm0; punpcklbw xmm3, xmm3; punpcklwd xmm3, xmm3;
+    //    pshufd xmm2, xmm3, 0xd4; pshufd xmm3, xmm3, 0xf6; ret
+    let code_fanout: Vec<u8> = vec![
+        0x66, 0x0F, 0x74, 0xD8,       // pcmpeqb xmm3, xmm0
+        0x66, 0x0F, 0x60, 0xDB,       // punpcklbw xmm3, xmm3
+        0x66, 0x0F, 0x61, 0xDB,       // punpcklwd xmm3, xmm3
+        0x66, 0x0F, 0x70, 0xD3, 0xD4, // pshufd xmm2, xmm3, 0xd4
+        0x66, 0x0F, 0x70, 0xDB, 0xF6, // pshufd xmm3, xmm3, 0xf6
+        0xC3,                         // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng
+        .compile_region(&code_fanout, 0x40000, 0x40000, GuestArch::X86_64)
+        .unwrap();
+    assert!(
+        reg.opt_stats.xmm_perms_fused >= 2,
+        "expected xmm_perms_fused >= 2, got {:?}",
+        reg.opt_stats
+    );
+
+    let mut st = CpuState::new(0x40000, false);
+    st.xmm[0] = [0, 0];
+    st.xmm[3] = [0x11_22_00_33_00_00_44_00u64, 0xAA_BB_CC_DD_EE_FF_00_11u64];
+    // low 4 bytes of xmm3: [0x00, 0x44, 0x00, 0x00] -> pcmpeqb with 0 gives [FF, 00, FF, FF]
+    reg.execute_once(&mut st);
+    // T_D4 = [0,0,0,0, 1,1,1,1, 1,1,1,1, 3,3,3,3] -> [FF*4, 00*4, 00*4, FF*4]
+    assert_eq!(st.xmm[2], [0x0000_0000_FFFF_FFFFu64, 0xFFFF_FFFF_0000_0000u64]);
+    // T_F6 = [2,2,2,2, 1,1,1,1, 3,3,3,3, 3,3,3,3] -> [FF*4, 00*4, FF*4, FF*4]
+    assert_eq!(st.xmm[3], [0x0000_0000_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64]);
+
+    // 2. 2-op in-place chain (no fan-out): punpcklbw xmm3, xmm3; punpcklwd xmm3, xmm3; ret
+    let code_chain: Vec<u8> = vec![
+        0x66, 0x0F, 0x60, 0xDB, // punpcklbw xmm3, xmm3
+        0x66, 0x0F, 0x61, 0xDB, // punpcklwd xmm3, xmm3
+        0xC3,                   // ret
+    ];
+    let reg2 = eng
+        .compile_region(&code_chain, 0x41000, 0x41000, GuestArch::X86_64)
+        .unwrap();
+    assert!(reg2.opt_stats.xmm_perms_fused >= 1);
+    let mut st2 = CpuState::new(0x41000, false);
+    st2.xmm[3] = [0x0000_0000_0403_0201u64, 0];
+    reg2.execute_once(&mut st2);
+    assert_eq!(st2.xmm[3], [0x0202_0202_0101_0101u64, 0x0404_0404_0303_0303u64]);
+
+    // 3. Safety test: intervening pand reads intermediate unpacked xmm3 -> MUST NOT fuse!
+    let code_safe: Vec<u8> = vec![
+        0x66, 0x0F, 0x60, 0xDB,       // punpcklbw xmm3, xmm3
+        0x66, 0x0F, 0x61, 0xDB,       // punpcklwd xmm3, xmm3
+        0x66, 0x0F, 0xDB, 0xC3,       // pand xmm0, xmm3 (reads intermediate xmm3!)
+        0x66, 0x0F, 0x70, 0xD3, 0xD4, // pshufd xmm2, xmm3, 0xd4
+        0x66, 0x0F, 0x70, 0xDB, 0xF6, // pshufd xmm3, xmm3, 0xf6
+        0xC3,                         // ret
+    ];
+    let reg3 = eng
+        .compile_region(&code_safe, 0x42000, 0x42000, GuestArch::X86_64)
+        .unwrap();
+    let mut st3 = CpuState::new(0x42000, false);
+    st3.xmm[0] = [u64::MAX, u64::MAX];
+    st3.xmm[3] = [0x0403_0201u64, 0];
+    reg3.execute_once(&mut st3);
+    assert_eq!(st3.xmm[0], [0x0202_0202_0101_0101u64, 0x0404_0404_0303_0303u64]);
+    assert_eq!(st3.xmm[2], [0x0202_0202_0101_0101u64, 0x0404_0404_0202_0202u64]);
+    assert_eq!(st3.xmm[3], [0x0202_0202_0303_0303u64, 0x0404_0404_0404_0404u64]);
+
+    let _ = (IrInst::Nop, IrRegion { arch: GuestArch::X86_64, entry_va: 0, blocks: vec![] }, SimdElem::Bits128, Width::B8, XmmSrc::Reg(0), optimize_region_full, REG_RDI, REG_RSI, REG_RDX, REG_RCX);
+}
+
+#[test]
+fn test_phase56_ldp_fp_pairing() {
+    use a2x_core::ir::GuestArch;
+    use a2x_core::state::{CpuState, REG_RAX, REG_RCX};
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+
+    let mut data = [0u8; 64];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (0xA0u8).wrapping_add(i as u8);
+    }
+    let ptr = data.as_ptr() as u64;
+
+    // Test negative & positive disp paired movd (-12/-8, -4/0), movq (0/8), movdqa (0/16),
+    // and d1 == d2 safety (must NOT emit UNPREDICTABLE LDP).
+    let code: Vec<u8> = vec![
+        0x66, 0x0F, 0x6E, 0x5C, 0x01, 0xF4, // movd xmm3, -12(%rcx,%rax)
+        0x66, 0x0F, 0x6E, 0x6C, 0x01, 0xF8, // movd xmm5, -8(%rcx,%rax)
+        0x66, 0x0F, 0x6E, 0x74, 0x01, 0xFC, // movd xmm6, -4(%rcx,%rax)
+        0x66, 0x0F, 0x6E, 0x3C, 0x01,       // movd xmm7, (%rcx,%rax)
+        0x66, 0x0F, 0x6E, 0x44, 0x01, 0x04, // movd xmm0, 4(%rcx,%rax)
+        0x66, 0x0F, 0x6E, 0x44, 0x01, 0x08, // movd xmm0, 8(%rcx,%rax) (same dst!)
+        0xF3, 0x0F, 0x7E, 0x4C, 0x01, 0x00, // movq xmm1, 0(%rcx,%rax)
+        0xF3, 0x0F, 0x7E, 0x54, 0x01, 0x08, // movq xmm2, 8(%rcx,%rax)
+        0x66, 0x0F, 0x6F, 0x44, 0x01, 0x00, // movdqa xmm0? no: xmm8/xmm9
+        0xC3,
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng
+        .compile_region(&code, 0x50000, 0x50000, GuestArch::X86_64)
+        .unwrap();
+    let mut st = CpuState::new(0x50000, false);
+    st.regs[REG_RAX as usize] = ptr;
+    st.regs[REG_RCX as usize] = 16;
+    for r in 0..10 {
+        st.xmm[r] = [u64::MAX, u64::MAX];
+    }
+    reg.execute_once(&mut st);
+
+    let rd32 = |off: usize| u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as u64;
+    let rd64 = |off: usize| u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+    assert_eq!(st.xmm[3], [rd32(4), 0], "movd xmm3 -12 (hi zeroed)");
+    assert_eq!(st.xmm[5], [rd32(8), 0], "movd xmm5 -8 (hi zeroed)");
+    assert_eq!(st.xmm[6], [rd32(12), 0], "movd xmm6 -4 (hi zeroed)");
+    assert_eq!(st.xmm[7], [rd32(16), 0], "movd xmm7 0 (hi zeroed)");
+    assert_eq!(st.xmm[1], [rd64(16), 0], "movq xmm1 0 (hi zeroed)");
+    assert_eq!(st.xmm[2], [rd64(24), 0], "movq xmm2 8 (hi zeroed)");
+    assert_eq!(st.xmm[0], [rd64(16), rd64(24)], "movdqa xmm0");
+}
+
+#[test]
+fn test_phase56_strided_store_8x_and_stride1() {
+    use a2x_core::ir::{
+        AluBinOp, BasicBlock, CondCode, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand,
+        SegBase, Terminator, Width,
+    };
+    use a2x_core::backend::arm64::Arm64Backend;
+    use a2x_core::backend::HostBackend;
+    use a2x_core::caps::TargetCaps;
+    use a2x_core::opt::optimize_region_full;
+    use a2x_core::state::{CpuState, REG_RAX, REG_RCX, REG_RDX, REG_RSI};
+
+    let make_region = |inclusive: bool| {
+        let mut r = IrRegion {
+            arch: GuestArch::X86_64,
+            entry_va: 0x60000,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    start_va: 0x60000,
+                    insts: vec![
+                        IrInst::Store {
+                            addr: MemAddr {
+                                base: Some(REG_RAX),
+                                index: Some(REG_RDX),
+                                scale: 1,
+                                disp: 0,
+                                seg: SegBase::None,
+                                abs_base: None,
+                                index_ext: a2x_core::ir::IndexExt::None,
+                            },
+                            src: Operand::Imm(1),
+                            width: Width::B8,
+                            order: MemOrder::Tso,
+                        },
+                        IrInst::Alu {
+                            op: AluBinOp::Add,
+                            dst: REG_RDX,
+                            src: Operand::Reg(REG_RCX),
+                            width: Width::B64,
+                            set_flags: false,
+                        },
+                        IrInst::Cmp {
+                            lhs: REG_RDX,
+                            rhs: Operand::Reg(REG_RSI),
+                            width: Width::B64,
+                        },
+                    ],
+                    term: Terminator::CondBranch {
+                        cc: if inclusive { CondCode::Be } else { CondCode::B },
+                        target: 0,
+                        fallthrough: 1,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    start_va: 0x60010,
+                    insts: vec![IrInst::SetCc {
+                        dst: 8,
+                        cc: if inclusive { CondCode::A } else { CondCode::Ae },
+                    }],
+                    term: Terminator::Return,
+                },
+            ],
+        };
+        let stats = optimize_region_full(&mut r, true, true, true);
+        assert_eq!(stats.strided_loops_fused, 1);
+        let code = Arm64Backend.compile(&r, TargetCaps::detect_host()).unwrap();
+        let mem = a2x_core::jit_mem::JitMemory::from_code(&code.code).unwrap();
+        mem
+    };
+
+    let mut buf = vec![0xAAu8; 256];
+    let mut expected = vec![0xAAu8; 256];
+    let guard = 16usize;
+
+    for &inclusive in &[false, true] {
+        let mem = make_region(inclusive);
+        let f = mem.as_fn();
+        for &len in &[0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 100] {
+            for &stride in &[1usize, 2, 3, 7] {
+                buf.fill(0xAA);
+                expected.fill(0xAA);
+                let mut m = 0usize;
+                while if inclusive { m <= len } else { m < len } {
+                    expected[guard + m] = 1;
+                    m += stride;
+                }
+                let mut st = CpuState::new(0x60000, false);
+                st.regs[REG_RAX as usize] = unsafe { buf.as_mut_ptr().add(guard) } as u64;
+                st.regs[REG_RDX as usize] = 0;
+                st.regs[REG_RCX as usize] = stride as u64;
+                st.regs[REG_RSI as usize] = len as u64;
+                f(&mut st);
+                assert_eq!(buf, expected, "incl={inclusive} len={len} stride={stride}");
+                assert_eq!(st.regs[REG_RDX as usize], m as u64, "idx mismatch");
+                assert_eq!(st.regs[8], 1, "post-loop flags mismatch");
+            }
+        }
+        // stride == 0 safety test: must run 1 iteration only if wait — with idx=0, bound=0,
+        // StridedStoreLoop guards stride==0 to scalar tail (matches single-step if idx==bound).
+    }
+}
+
+#[test]
+fn test_phase56_xmm_fill_loop_dczva() {
+    use a2x_core::ir::{
+        AluBinOp, BasicBlock, CondCode, GuestArch, IrInst, IrRegion, MemAddr, SegBase, SimdElem,
+        Terminator, Width, Operand,
+    };
+    use a2x_core::backend::arm64::Arm64Backend;
+    use a2x_core::backend::HostBackend;
+    use a2x_core::caps::TargetCaps;
+    use a2x_core::opt::optimize_region_full;
+    use a2x_core::state::{CpuState, REG_RAX, REG_RCX};
+
+    let start_disp = -0x90i32;
+    let step_bytes = 160u32; // 10 x 16B (exact Sieve shape)
+    let mut insts = Vec::new();
+    for k in 0..10i32 {
+        insts.push(IrInst::XmmStore {
+            addr: MemAddr {
+                base: Some(REG_RCX),
+                index: Some(REG_RAX),
+                scale: 1,
+                disp: start_disp + k * 16,
+                seg: SegBase::None,
+                abs_base: None,
+                index_ext: a2x_core::ir::IndexExt::None,
+            },
+            src: 0,
+            elem: SimdElem::Bits128,
+        });
+    }
+    insts.push(IrInst::Alu {
+        op: AluBinOp::Add,
+        dst: REG_RCX,
+        src: Operand::Imm(step_bytes as u64),
+        width: Width::B64,
+        set_flags: false,
+    });
+    insts.push(IrInst::Cmp {
+        lhs: REG_RCX,
+        rhs: Operand::Reg(9), // dynamic bound
+        width: Width::B64,
+    });
+    let mut r = IrRegion {
+        arch: GuestArch::X86_64,
+        entry_va: 0x70000,
+        blocks: vec![
+            BasicBlock {
+                id: 0,
+                start_va: 0x70000,
+                insts,
+                term: Terminator::CondBranch {
+                    cc: CondCode::Ne,
+                    target: 0,
+                    fallthrough: 1,
+                },
+            },
+            BasicBlock {
+                id: 1,
+                start_va: 0x70040,
+                insts: vec![IrInst::SetCc {
+                    dst: 8,
+                    cc: CondCode::E,
+                }],
+                term: Terminator::Return,
+            },
+        ],
+    };
+    let stats = optimize_region_full(&mut r, true, true, true);
+    assert_eq!(stats.xmm_fill_loops_fused, 1, "expected XmmFillLoop fusion");
+
+    let code = Arm64Backend.compile(&r, TargetCaps::detect_host()).unwrap();
+    let mem = a2x_core::jit_mem::JitMemory::from_code(&code.code).unwrap();
+    let f = mem.as_fn();
+
+    let mut backing = vec![0xCCu8; 1_004_096];
+    let guard = 256usize;
+    let base_raw = backing.as_mut_ptr() as usize;
+    let aligned_base = (base_raw + guard + 63) & !63;
+    let base_off = aligned_base - base_raw;
+
+    for &align_shift in &[0usize, 16, 32, 48] {
+        for &len in &[160usize, 320, 480, 4000, 1_000_000] {
+            for &fill_byte in &[0x00u8, 0x5Au8] {
+                let start = base_off + align_shift;
+                let end = start + len;
+                backing[start - 64..start].fill(0xCC);
+                backing[end..end + 64].fill(0xCC);
+                backing[start..end].fill(0xEE);
+
+                let pat64 = u64::from_ne_bytes([fill_byte; 8]);
+                let mut st = CpuState::new(0x70000, false);
+                st.regs[REG_RAX as usize] = unsafe { backing.as_mut_ptr().add(start) } as u64;
+                st.regs[REG_RCX as usize] = 0x90;
+                st.regs[9] = 0x90 + len as u64;
+                st.xmm[0] = [pat64, pat64];
+                f(&mut st);
+
+                assert!(backing[start - 64..start].iter().all(|&b| b == 0xCC), "head guard clobbered align={align_shift} len={len} byte=0x{fill_byte:02x}");
+                assert!(backing[end..end + 64].iter().all(|&b| b == 0xCC), "tail guard clobbered align={align_shift} len={len} byte=0x{fill_byte:02x} first_bad={:?}", backing[end..end + 64].iter().position(|&b| b != 0xCC));
+                assert!(
+                    backing[start..end].iter().all(|&b| b == fill_byte),
+                    "fill mismatch align={align_shift} len={len} byte=0x{fill_byte:02x}"
+                );
+                assert_eq!(st.regs[REG_RCX as usize], 0x90 + len as u64);
+                assert_eq!(st.regs[8], 1, "ZF should be set after XmmFillLoop");
+            }
+        }
+    }
+}

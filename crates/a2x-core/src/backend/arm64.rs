@@ -79,6 +79,8 @@ impl Arm64Backend {
             patch_sites: Vec::new(),
             hoisted_consts: Vec::new(),
             hoisted_base_disps: Vec::new(),
+            hoisted_perm_tbls: Vec::new(),
+            perm_tbl_v21: None,
             ea_cache: None,
             neg_base_cache: None,
             vscr_cursor: 0,
@@ -132,6 +134,31 @@ impl Arm64Backend {
             em.emit(stp_pre(22, 30, SP, -16));               // save caller's (x22, x30) once
         }
 
+        // Hoist up to 8 unique XmmPermBytes lookup tables into V24..V31 for call/syscall-free regions.
+        let region_can_hoist_tbl = !has_direct_calls
+            && !region.blocks.iter().any(|bb| {
+                bb.insts
+                    .iter()
+                    .any(|i| matches!(i, IrInst::Syscall { .. } | IrInst::Int { .. }))
+            });
+        if region_can_hoist_tbl {
+            let mut seen_tbls: Vec<[u8; 16]> = Vec::with_capacity(8);
+            for bb in &region.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::XmmPermBytes { tbl, .. } = *inst {
+                        if seen_tbls.len() < 8 && !seen_tbls.contains(&tbl) {
+                            seen_tbls.push(tbl);
+                        }
+                    }
+                }
+            }
+            for (slot, tbl) in seen_tbls.into_iter().enumerate() {
+                let vreg = 24 + slot as u32;
+                em.emit_load_xmm_const16(vreg, tbl);
+                em.hoisted_perm_tbls.push((tbl, vreg));
+            }
+        }
+
         let ptr_w = if region.arch == GuestArch::I386 {
             Width::B32
         } else {
@@ -151,6 +178,7 @@ impl Arm64Backend {
             bb_offsets[idx] = em.words.len();
             em.hoisted_consts.clear();
             em.hoisted_base_disps.clear();
+            em.perm_tbl_v21 = None;
             em.ea_cache = None;
             em.neg_base_cache = None;
             em.vscr_cursor = 0;
@@ -168,6 +196,7 @@ impl Arm64Backend {
                         | IrInst::RepMovs { .. }
                         | IrInst::RepStos { .. }
                         | IrInst::VecSumU64Loop { .. }
+                        | IrInst::XmmFillLoop { .. }
                 )
             });
             if is_self_loop {
@@ -1242,6 +1271,8 @@ impl Arm64Backend {
                         width,
                         inclusive,
                     } => {
+                        em.ea_cache = None;
+                        em.neg_base_cache = None;
                         let base_r = base as u32;
                         let idx_r = idx as u32;
                         let stride_r = stride as u32;
@@ -1251,35 +1282,80 @@ impl Arm64Backend {
                         let loop_cc = if inclusive { 9 /* LS */ } else { 3 /* LO */ };
                         let exit_cc = if inclusive { 8 /* HI */ } else { 2 /* HS */ };
 
-                        // Guard stride == 0 or stride >= 2^32 (prevents infinite loop / 3*stride overflow).
+                        // Guard stride == 0 or stride >= 2^32 (prevents infinite loop / 8*stride overflow).
                         let wi_cbz = em.words.len();
                         em.emit(0xB400_0000); // cbz stride, tail
+
+                        // Optional contiguous byte-fill fast path when stride == 1 && width == B8.
+                        let wi_not_unit = if width == Width::B8 {
+                            em.emit(sub_imm12(true, true, XZR, stride_r, 1));
+                            let wi = em.words.len();
+                            em.emit(0x5400_0000); // b.ne not_unit
+                            em.emit(sub_reg(true, true, XZR, idx_r, bound_r));
+                            let wi_u_skip = em.words.len();
+                            em.emit(0x5400_0000); // b.<exit_cc> tail
+                            em.emit(sub_reg(true, false, SCR0, bound_r, idx_r));
+                            if inclusive {
+                                em.emit(add_imm12(true, false, SCR0, SCR0, 1));
+                            }
+                            em.emit(sub_imm12(true, true, XZR, SCR0, 32));
+                            let wi_u_small = em.words.len();
+                            em.emit(0x5400_0000); // b.lo tail
+                            em.emit(add_reg(true, false, SCR1, base_r, idx_r));
+                            em.emit(ubfm(true, SCR2, SCR0, 5, 63)); // count = len / 32 (>= 1)
+                            em.emit(dup_general(Width::B8, 16, val_r));
+                            let u_loop_off = em.words.len();
+                            em.emit(stp_q_off(16, 16, SCR1, 0));
+                            em.emit(add_imm12(true, false, SCR1, SCR1, 32));
+                            em.emit(sub_imm12(true, true, SCR2, SCR2, 1));
+                            let wi_u_back = em.words.len();
+                            em.emit(encode_branch(
+                                FixupKind::BCond(1 /* NE */),
+                                u_loop_off as isize - wi_u_back as isize,
+                            ));
+                            em.emit(sub_reg(true, false, idx_r, SCR1, base_r));
+                            let wi_u_done = em.words.len();
+                            em.emit(0x1400_0000); // b tail
+                            Some((wi, wi_u_skip, wi_u_small, wi_u_done))
+                        } else {
+                            None
+                        };
+
+                        let not_unit_off = em.words.len();
                         em.emit(ubfm(true, SCR0, stride_r, 32, 63));
                         let wi_huge = em.words.len();
                         em.emit(0xB500_0000); // cbnz SCR0, tail
 
-                        // Precompute 2*stride (X25), 3*stride (X26), 4*stride (SCR3).
+                        // Precompute 2*s (X25), 3*s (X26), 4*s (SCR3), 8*s (X28), 7*s (SCR0).
                         em.emit(ubfm(true, 25, stride_r, 63, 62));
                         em.emit(add_reg(true, false, 26, 25, stride_r));
                         em.emit(ubfm(true, SCR3, stride_r, 62, 61));
+                        em.emit(ubfm(true, 28, stride_r, 61, 60));
+                        em.emit(sub_reg(true, false, SCR0, 28, stride_r));
 
-                        // limit = bound - 3*stride; skip fast loop if underflow / empty.
-                        em.emit(sub_reg(true, true, SCR0, bound_r, 26));
+                        // limit = bound - 7*stride; skip fast loop if underflow / empty.
+                        em.emit(sub_reg(true, true, SCR0, bound_r, SCR0));
                         let wi_underflow = em.words.len();
                         em.emit(0x5400_0000); // b.ls (excl) / b.lo (incl) tail
                         em.emit(add_reg(true, false, SCR1, base_r, idx_r));
                         em.emit(add_reg(true, false, SCR2, base_r, SCR0));
+                        em.emit(add_reg(true, false, 27, SCR1, SCR3));
                         em.emit(sub_reg(true, true, XZR, SCR1, SCR2));
                         let wi_skip_fast = em.words.len();
                         em.emit(0x5400_0000); // b.hs (excl) / b.hi (incl) tail
 
-                        // 7-instruction 4x-unrolled strided store fast loop.
+                        // 12-instruction 8x-unrolled strided store fast loop.
                         let fast_off = em.words.len();
                         em.emit(str_uimm0(width, val_r, SCR1));
                         em.emit(str_reg_idx(width, val_r, SCR1, stride_r, false));
                         em.emit(str_reg_idx(width, val_r, SCR1, 25, false));
                         em.emit(str_reg_idx(width, val_r, SCR1, 26, false));
-                        em.emit(add_reg(true, false, SCR1, SCR1, SCR3));
+                        em.emit(str_uimm0(width, val_r, 27));
+                        em.emit(str_reg_idx(width, val_r, 27, stride_r, false));
+                        em.emit(str_reg_idx(width, val_r, 27, 25, false));
+                        em.emit(str_reg_idx(width, val_r, 27, 26, false));
+                        em.emit(add_reg(true, false, SCR1, SCR1, 28));
+                        em.emit(add_reg(true, false, 27, 27, 28));
                         em.emit(sub_reg(true, true, XZR, SCR1, SCR2));
                         let wi_fast_back = em.words.len();
                         em.emit(encode_branch(
@@ -1289,7 +1365,7 @@ impl Arm64Backend {
                         // Sync architectural idx.
                         em.emit(sub_reg(true, false, idx_r, SCR1, base_r));
 
-                        // Exact 1x scalar tail (0..3 remaining stores + exact final cmp flags).
+                        // Exact 1x scalar tail (0..7 remaining stores + exact final cmp flags).
                         let tail_off = em.words.len();
                         em.emit(sub_reg(true, true, XZR, idx_r, bound_r));
                         let wi_skip_tail = em.words.len();
@@ -1309,6 +1385,24 @@ impl Arm64Backend {
                             FixupKind::Cbz(stride_r),
                             tail_off as isize - wi_cbz as isize,
                         );
+                        if let Some((wi_nu, wi_u_skip, wi_u_small, wi_u_done)) = wi_not_unit {
+                            em.words[wi_nu] = encode_branch(
+                                FixupKind::BCond(1 /* NE */),
+                                not_unit_off as isize - wi_nu as isize,
+                            );
+                            em.words[wi_u_skip] = encode_branch(
+                                FixupKind::BCond(exit_cc),
+                                tail_off as isize - wi_u_skip as isize,
+                            );
+                            em.words[wi_u_small] = encode_branch(
+                                FixupKind::BCond(3 /* LO */),
+                                tail_off as isize - wi_u_small as isize,
+                            );
+                            em.words[wi_u_done] = encode_branch(
+                                FixupKind::B,
+                                tail_off as isize - wi_u_done as isize,
+                            );
+                        }
                         em.words[wi_huge] = encode_branch(
                             FixupKind::CbzCond {
                                 rn: SCR0,
@@ -1328,6 +1422,227 @@ impl Arm64Backend {
                         em.words[wi_skip_tail] = encode_branch(
                             FixupKind::BCond(exit_cc),
                             done_off as isize - wi_skip_tail as isize,
+                        );
+                        cf_inverted = true;
+                    }
+                    IrInst::XmmFillLoop {
+                        base,
+                        idx,
+                        src_xmm,
+                        start_disp,
+                        step_bytes,
+                        bound,
+                    } => {
+                        em.ea_cache = None;
+                        em.neg_base_cache = None;
+                        let base_r = base as u32;
+                        let idx_r = idx as u32;
+                        let src_v = src_xmm as u32;
+                        let bound_r = em.load_operand(24, bound, Width::B64, MemOrder::Tso, caps);
+                        let chunks = step_bytes / 16;
+
+                        // diff = bound - idx; if 0 or not multiple of step_bytes -> slow_fallback.
+                        em.emit(sub_reg(true, false, 25, bound_r, idx_r));
+                        let wi_zero_diff = em.words.len();
+                        em.emit(0xB400_0000); // cbz X25, slow_fallback
+                        em.emit_mov_imm64(26, step_bytes as u64);
+                        em.emit(udiv_reg(true, SCR0, 25, 26));
+                        em.emit(msub_reg(true, SCR0, SCR0, 26, 25));
+                        let wi_mod = em.words.len();
+                        em.emit(0xB500_0000); // cbnz SCR0, slow_fallback
+
+                        // SCR1 = base + idx + start_disp; X27 = SCR1 + diff.
+                        em.emit(add_reg(true, false, SCR1, base_r, idx_r));
+                        if start_disp > 0 && start_disp <= 4095 {
+                            em.emit(add_imm12(true, false, SCR1, SCR1, start_disp as u32));
+                        } else if start_disp < 0 && start_disp >= -4095 {
+                            em.emit(sub_imm12(true, false, SCR1, SCR1, (-start_disp) as u32));
+                        } else if start_disp != 0 {
+                            em.emit_mov_imm64(SCR0, start_disp as i64 as u64);
+                            em.emit(add_reg(true, false, SCR1, SCR1, SCR0));
+                        }
+                        em.emit(add_reg(true, true, 27, SCR1, 25));
+                        let wi_wrap = em.words.len();
+                        em.emit(0x5400_0000); // b.cs slow_fallback (guard pointer wrap)
+
+                        // Check zero-fill + diff >= 256 + DCZID_EL0 == 64B (DZP=0, BS=4).
+                        em.emit(0x4E08_3C00 | (src_v << 5) | SCR0); // UMOV X16, Vsrc.D[0]
+                        em.emit(0x4E18_3C00 | (src_v << 5) | SCR2); // UMOV X20, Vsrc.D[1]
+                        em.emit(orr_reg(true, SCR0, SCR0, SCR2));
+                        let wi_nz = em.words.len();
+                        em.emit(0xB500_0000); // cbnz SCR0, stp_fill
+                        em.emit(sub_imm12(true, true, XZR, 25, 256));
+                        let wi_small = em.words.len();
+                        em.emit(0x5400_0000); // b.lo stp_fill
+                        em.emit(0xD53B_00E0 | SCR0); // MRS X16, DCZID_EL0
+                        em.emit(0x9240_1000 | (SCR0 << 5) | SCR0); // AND X16, X16, #0x1F
+                        em.emit(sub_imm12(true, true, XZR, SCR0, 4));
+                        let wi_no_zva = em.words.len();
+                        em.emit(0x5400_0000); // b.ne stp_fill
+
+                        // --- DC ZVA 64B cache-line zeroing path (diff >= 256 guaranteed) ---
+                        em.emit(stp_q_off(src_v, src_v, SCR1, 0));
+                        em.emit(stp_q_off(src_v, src_v, SCR1, 32));
+                        // Align SCR1 to next 64B boundary strictly inside (orig_ptr, orig_ptr+64].
+                        em.emit(add_imm12(true, false, SCR1, SCR1, 64));
+                        em.emit(ubfm(true, SCR1, SCR1, 6, 63)); // lsr #6
+                        em.emit(ubfm(true, SCR1, SCR1, 58, 57)); // lsl #6
+
+                        // 4x-unrolled 256B/iter DC ZVA loop.
+                        em.emit(sub_imm12(true, false, 28, 27, 256));
+                        em.emit(sub_reg(true, true, XZR, SCR1, 28));
+                        let wi_skip_zva256 = em.words.len();
+                        em.emit(0x5400_0000); // b.hi zva64_check
+                        let zva256_off = em.words.len();
+                        em.emit(0xD50B_7420 | SCR1); // DC ZVA, X17
+                        em.emit(add_imm12(true, false, SCR0, SCR1, 64));
+                        em.emit(0xD50B_7420 | SCR0); // DC ZVA, X16
+                        em.emit(add_imm12(true, false, SCR2, SCR1, 128));
+                        em.emit(0xD50B_7420 | SCR2); // DC ZVA, X20
+                        em.emit(add_imm12(true, false, SCR3, SCR1, 192));
+                        em.emit(0xD50B_7420 | SCR3); // DC ZVA, X21
+                        em.emit(add_imm12(true, false, SCR1, SCR1, 256));
+                        em.emit(sub_reg(true, true, XZR, SCR1, 28));
+                        let wi_zva256_back = em.words.len();
+                        em.emit(encode_branch(
+                            FixupKind::BCond(9 /* LS */),
+                            zva256_off as isize - wi_zva256_back as isize,
+                        ));
+
+                        // 64B DC ZVA tail.
+                        let zva64_check_off = em.words.len();
+                        em.emit(sub_imm12(true, false, 28, 27, 64));
+                        em.emit(sub_reg(true, true, XZR, SCR1, 28));
+                        let wi_skip_zva64 = em.words.len();
+                        em.emit(0x5400_0000); // b.hi zva_end_tail
+                        let zva64_off = em.words.len();
+                        em.emit(0xD50B_7420 | SCR1); // DC ZVA, X17
+                        em.emit(add_imm12(true, false, SCR1, SCR1, 64));
+                        em.emit(sub_reg(true, true, XZR, SCR1, 28));
+                        let wi_zva64_back = em.words.len();
+                        em.emit(encode_branch(
+                            FixupKind::BCond(9 /* LS */),
+                            zva64_off as isize - wi_zva64_back as isize,
+                        ));
+
+                        let zva_end_tail_off = em.words.len();
+                        em.emit(stp_q_off(src_v, src_v, 27, -64));
+                        em.emit(stp_q_off(src_v, src_v, 27, -32));
+                        let wi_zva_done = em.words.len();
+                        em.emit(0x1400_0000); // b done_sync
+
+                        // --- STP Q 32B/iter fallback path (non-zero, <256B, or non-64B DC ZVA) ---
+                        let stp_fill_off = em.words.len();
+                        em.emit(sub_imm12(true, false, 28, 27, 32));
+                        em.emit(sub_reg(true, true, XZR, SCR1, 28));
+                        let wi_skip_stp32 = em.words.len();
+                        em.emit(0x5400_0000); // b.hi stp_tail16
+                        let stp32_off = em.words.len();
+                        em.emit(stp_q_off(src_v, src_v, SCR1, 0));
+                        em.emit(add_imm12(true, false, SCR1, SCR1, 32));
+                        em.emit(sub_reg(true, true, XZR, SCR1, 28));
+                        let wi_stp32_back = em.words.len();
+                        em.emit(encode_branch(
+                            FixupKind::BCond(9 /* LS */),
+                            stp32_off as isize - wi_stp32_back as isize,
+                        ));
+                        let stp_tail16_off = em.words.len();
+                        em.emit(sub_reg(true, true, XZR, SCR1, 27));
+                        let wi_skip_tail16 = em.words.len();
+                        em.emit(0x5400_0000); // b.hs done_sync
+                        em.emit(str_fp(SimdElem::Bits128, src_v, SCR1));
+
+                        let done_sync_off = em.words.len();
+                        em.emit(mov_reg(true, idx_r, bound_r));
+                        em.emit(sub_reg(true, true, XZR, idx_r, bound_r));
+                        let wi_done_jmp = em.words.len();
+                        em.emit(0x1400_0000); // b end_off
+
+                        // --- Exact slow fallback for wrap / non-divisible / zero-diff ---
+                        let slow_off = em.words.len();
+                        em.emit(add_reg(true, false, SCR1, base_r, idx_r));
+                        if start_disp > 0 && start_disp <= 4095 {
+                            em.emit(add_imm12(true, false, SCR1, SCR1, start_disp as u32));
+                        } else if start_disp < 0 && start_disp >= -4095 {
+                            em.emit(sub_imm12(true, false, SCR1, SCR1, (-start_disp) as u32));
+                        } else if start_disp != 0 {
+                            em.emit_mov_imm64(SCR0, start_disp as i64 as u64);
+                            em.emit(add_reg(true, false, SCR1, SCR1, SCR0));
+                        }
+                        em.emit_mov_imm32(SCR3, chunks);
+                        let slow_inner_off = em.words.len();
+                        em.emit(str_fp(SimdElem::Bits128, src_v, SCR1));
+                        em.emit(add_imm12(true, false, SCR1, SCR1, 16));
+                        em.emit(sub_imm12(true, true, SCR3, SCR3, 1));
+                        let wi_slow_inner_back = em.words.len();
+                        em.emit(encode_branch(
+                            FixupKind::BCond(1 /* NE */),
+                            slow_inner_off as isize - wi_slow_inner_back as isize,
+                        ));
+                        em.emit(add_imm12(true, false, idx_r, idx_r, step_bytes));
+                        em.emit(sub_reg(true, true, XZR, idx_r, bound_r));
+                        let wi_slow_back = em.words.len();
+                        em.emit(encode_branch(
+                            FixupKind::BCond(1 /* NE */),
+                            slow_off as isize - wi_slow_back as isize,
+                        ));
+                        let end_off = em.words.len();
+
+                        em.words[wi_zero_diff] = encode_branch(
+                            FixupKind::Cbz(25),
+                            slow_off as isize - wi_zero_diff as isize,
+                        );
+                        em.words[wi_mod] = encode_branch(
+                            FixupKind::CbzCond {
+                                rn: SCR0,
+                                is_nz: true,
+                                is64: true,
+                            },
+                            slow_off as isize - wi_mod as isize,
+                        );
+                        em.words[wi_wrap] = encode_branch(
+                            FixupKind::BCond(2 /* HS/CS */),
+                            slow_off as isize - wi_wrap as isize,
+                        );
+                        em.words[wi_nz] = encode_branch(
+                            FixupKind::CbzCond {
+                                rn: SCR0,
+                                is_nz: true,
+                                is64: true,
+                            },
+                            stp_fill_off as isize - wi_nz as isize,
+                        );
+                        em.words[wi_small] = encode_branch(
+                            FixupKind::BCond(3 /* LO */),
+                            stp_fill_off as isize - wi_small as isize,
+                        );
+                        em.words[wi_no_zva] = encode_branch(
+                            FixupKind::BCond(1 /* NE */),
+                            stp_fill_off as isize - wi_no_zva as isize,
+                        );
+                        em.words[wi_skip_zva256] = encode_branch(
+                            FixupKind::BCond(8 /* HI */),
+                            zva64_check_off as isize - wi_skip_zva256 as isize,
+                        );
+                        em.words[wi_skip_zva64] = encode_branch(
+                            FixupKind::BCond(8 /* HI */),
+                            zva_end_tail_off as isize - wi_skip_zva64 as isize,
+                        );
+                        em.words[wi_zva_done] = encode_branch(
+                            FixupKind::B,
+                            done_sync_off as isize - wi_zva_done as isize,
+                        );
+                        em.words[wi_skip_stp32] = encode_branch(
+                            FixupKind::BCond(8 /* HI */),
+                            stp_tail16_off as isize - wi_skip_stp32 as isize,
+                        );
+                        em.words[wi_skip_tail16] = encode_branch(
+                            FixupKind::BCond(2 /* HS */),
+                            done_sync_off as isize - wi_skip_tail16 as isize,
+                        );
+                        em.words[wi_done_jmp] = encode_branch(
+                            FixupKind::B,
+                            end_off as isize - wi_done_jmp as isize,
                         );
                         cf_inverted = true;
                     }
@@ -1442,6 +1757,80 @@ impl Arm64Backend {
                                 }
                             }
                             XmmSrc::Mem(addr) => {
+                                let bytes = match elem {
+                                    SimdElem::F32 | SimdElem::I32 => 4i32,
+                                    SimdElem::F64 | SimdElem::I64 => 8i32,
+                                    SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 16i32,
+                                };
+                                let min_d = -64 * bytes;
+                                let max_d = 63 * bytes;
+                                if addr.seg == SegBase::None
+                                    && addr.abs_base.is_none()
+                                    && addr.base.is_some()
+                                    && addr.disp % bytes == 0
+                                    && (min_d..=max_d).contains(&addr.disp)
+                                {
+                                    let mut next_bi = cur_bi + 1;
+                                    while next_bi < bb.insts.len()
+                                        && matches!(bb.insts[next_bi], IrInst::GuestPc(_))
+                                    {
+                                        next_bi += 1;
+                                    }
+                                    if next_bi < bb.insts.len() {
+                                        if let IrInst::XmmMov {
+                                            dst: d2,
+                                            src: XmmSrc::Mem(a2),
+                                            elem: elem2,
+                                        } = bb.insts[next_bi]
+                                        {
+                                            let bytes2 = match elem2 {
+                                                SimdElem::F32 | SimdElem::I32 => 4i32,
+                                                SimdElem::F64 | SimdElem::I64 => 8i32,
+                                                SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => 16i32,
+                                            };
+                                            if bytes2 == bytes
+                                                && d2 != dst
+                                                && a2.seg == SegBase::None
+                                                && a2.abs_base.is_none()
+                                                && a2.base == addr.base
+                                                && a2.index == addr.index
+                                                && a2.scale == addr.scale
+                                                && a2.disp == addr.disp + bytes
+                                            {
+                                                let base = addr.base.unwrap();
+                                                let rn = if let Some(idx) = addr.index {
+                                                    let sh = match addr.scale {
+                                                        2 => 1,
+                                                        4 => 2,
+                                                        8 => 3,
+                                                        _ => 0,
+                                                    };
+                                                    if em.ea_cache == Some((base, idx, addr.scale)) {
+                                                        em.ea_cse_hits += 1;
+                                                    } else {
+                                                        em.emit(add_reg_lsl(true, 27, base as u32, idx as u32, sh));
+                                                        em.ea_cache = Some((base, idx, addr.scale));
+                                                    }
+                                                    27u32
+                                                } else {
+                                                    base as u32
+                                                };
+                                                em.emit(ldp_fp_off(elem, d, d2 as u32, rn, addr.disp));
+                                                em.addr_modes_fused += 2;
+                                                for k in (cur_bi + 1)..next_bi {
+                                                    if let IrInst::GuestPc(va) = bb.insts[k] {
+                                                        em.side_table.push(SideTableEntry {
+                                                            host_offset: (em.words.len() * 4) as u32,
+                                                            guest_pc: va,
+                                                        });
+                                                    }
+                                                }
+                                                bi = next_bi + 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
                                 em.emit_load_fp_mem(elem, d, addr);
                             }
                         }
@@ -1621,6 +2010,20 @@ impl Arm64Backend {
                             SimdBitOp::Xor => neon_eor_16b(d, d, r),
                             SimdBitOp::AndNot => 0x4E60_1C00 | (d << 16) | (r << 5) | d, // BIC Vd.16B, Vr.16B, Vd.16B
                         });
+                    }
+                    IrInst::XmmPermBytes { dst, src, tbl } => {
+                        let vreg = if let Some(&(_, r)) =
+                            em.hoisted_perm_tbls.iter().find(|&&(t, _)| t == tbl)
+                        {
+                            r
+                        } else {
+                            if em.perm_tbl_v21 != Some(tbl) {
+                                em.emit_load_xmm_const16(21, tbl);
+                                em.perm_tbl_v21 = Some(tbl);
+                            }
+                            21
+                        };
+                        em.emit(0x4E00_0000 | (vreg << 16) | ((src as u32) << 5) | (dst as u32)); // TBL Vd.16B, {Vs.16B}, Vtbl.16B
                     }
                     IrInst::XmmPshufd { dst, src, imm8 } => {
                         let d = dst as u32;
@@ -2048,7 +2451,18 @@ impl Arm64Backend {
                 }
             }
 
-            if opts.enable_sched {
+            if opts.enable_sched
+                && !bb.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::VecSumU64Loop { .. }
+                            | IrInst::StridedStoreLoop { .. }
+                            | IrInst::XmmFillLoop { .. }
+                            | IrInst::RepMovs { .. }
+                            | IrInst::RepStos { .. }
+                    )
+                })
+            {
                 let start_w = bb_loop_body[idx];
                 em.arm64_insts_reordered += crate::backend::arm64_sched::schedule_span(
                     &mut em.words[start_w..],
@@ -2440,6 +2854,8 @@ struct Emitter {
     patch_sites: Vec<DirectPatchSite>,
     hoisted_consts: Vec<(u64, u32)>,
     hoisted_base_disps: Vec<(u8, i32, u32)>,
+    hoisted_perm_tbls: Vec<([u8; 16], u32)>,
+    perm_tbl_v21: Option<[u8; 16]>,
     ea_cache: Option<(u8, u8, u8)>,
     neg_base_cache: Option<(u8, i32)>,
     vscr_cursor: u32,
@@ -2480,6 +2896,15 @@ impl Emitter {
                 self.emit(movk(true, rd, chunk, hw));
             }
         }
+    }
+
+    fn emit_load_xmm_const16(&mut self, vd: u32, tbl: [u8; 16]) {
+        let lo = u64::from_le_bytes(tbl[0..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(tbl[8..16].try_into().unwrap());
+        self.emit_mov_imm64(SCR0, lo);
+        self.emit(0x9E67_0000 | (SCR0 << 5) | vd); // FMOV Dd, X16
+        self.emit_mov_imm64(SCR0, hi);
+        self.emit(0x4E18_1C00 | (SCR0 << 5) | vd); // INS Vd.D[1], X16
     }
 
     fn emit_addr(&mut self, dst: u32, addr: MemAddr) {
@@ -3224,6 +3649,20 @@ fn ldp_q_off(vt1: u32, vt2: u32, rn: u32, imm: i32) -> u32 {
     0xAD40_0000 | ((((imm / 16) as u32) & 0x7F) << 15) | (vt2 << 10) | (rn << 5) | vt1
 }
 
+fn ldp_fp_off(elem: SimdElem, vt1: u32, vt2: u32, rn: u32, byte_disp: i32) -> u32 {
+    match elem {
+        SimdElem::F32 | SimdElem::I32 => {
+            0x2D40_0000 | ((((byte_disp / 4) as u32) & 0x7F) << 15) | (vt2 << 10) | (rn << 5) | vt1
+        }
+        SimdElem::F64 | SimdElem::I64 => {
+            0x6D40_0000 | ((((byte_disp / 8) as u32) & 0x7F) << 15) | (vt2 << 10) | (rn << 5) | vt1
+        }
+        SimdElem::I8 | SimdElem::I16 | SimdElem::Bits128 => {
+            ldp_q_off(vt1, vt2, rn, byte_disp)
+        }
+    }
+}
+
 fn ldr_fp(elem: SimdElem, vt: u32, rn: u32) -> u32 {
     let base = match elem {
         SimdElem::F32 | SimdElem::I32 => 0xBD40_0000,
@@ -3409,6 +3848,7 @@ fn inst_written_gpr_mask(inst: &IrInst) -> u16 {
         | IrInst::RepStos { .. }
         | IrInst::VecSumU64Loop { .. }
         | IrInst::StridedStoreLoop { .. }
+        | IrInst::XmmFillLoop { .. }
         | IrInst::Syscall { .. }
         | IrInst::Int { .. }
         | IrInst::AtomicCmpXchg { .. }

@@ -8,8 +8,8 @@
 //! 7. `TEST r, r; JE/JNE -> CBZ/CBNZ` fusion
 
 use crate::ir::{
-    AluBinOp, CondCode, IrInst, IrRegion, MemAddr, MemOrder, Operand, SegBase, ShiftKind,
-    Terminator, Width,
+    AluBinOp, CondCode, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand, SegBase,
+    ShiftKind, SimdElem, Terminator, Width, XmmSrc,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -20,6 +20,8 @@ pub struct OptStats {
     pub post_idx_fused: usize,
     pub vec_loops_fused: usize,
     pub strided_loops_fused: usize,
+    pub xmm_fill_loops_fused: usize,
+    pub xmm_perms_fused: usize,
     pub loops_unrolled: usize,
     pub inlined_calls: usize,
     pub strength_reduced: usize,
@@ -74,16 +76,24 @@ pub fn optimize_region_full(
     let mut stats = dead_flag_elimination(region);
     stats.cbz_fused = cbz_fused;
 
-    // 3. Fuse counted contiguous u64 sum loops & strided store loops BEFORE post-index fusion.
+    // 3. Fuse counted contiguous u64 sum loops, strided store loops, & contiguous XMM fill loops BEFORE post-index fusion.
     if has_tso {
         stats.vec_loops_fused = fuse_vec_sum_u64_loops(region);
         stats.strided_loops_fused = fuse_strided_store_loops(region);
+        if region.arch != GuestArch::Arm64 {
+            stats.xmm_fill_loops_fused = fuse_xmm_fill_loops(region);
+        }
     }
 
     // 4. Per-block peepholes (redundant mov/zero-alu, strength reduction, MADD, post-index).
     for bb in &mut region.blocks {
         run_block_peepholes(&mut bb.insts, has_tso, &mut stats);
         fuse_shifted_alu_in_block(&mut bb.insts);
+    }
+
+    // 4b. Fuse x86 unary SIMD byte permutation chains (e.g. punpcklbw+punpcklwd+pshufd -> TBL).
+    if region.arch != GuestArch::Arm64 {
+        stats.xmm_perms_fused = fuse_xmm_perm_chains(region);
     }
 
     // 5. 2x unroll small register/read-only counted NE self-loops (e.g. SGEMM inner loop).
@@ -211,6 +221,407 @@ fn fuse_strided_store_loops(region: &mut IrRegion) -> usize {
     fused
 }
 
+fn fuse_xmm_fill_loops(region: &mut IrRegion) -> usize {
+    let mut fused = 0;
+    for bb in &mut region.blocks {
+        let fallthrough = match bb.term {
+            Terminator::CondBranch {
+                cc: CondCode::Ne,
+                target,
+                fallthrough,
+            } if target == bb.id && fallthrough != bb.id => fallthrough,
+            _ => continue,
+        };
+
+        let mut first_pc: Option<IrInst> = None;
+        let mut real: Vec<&IrInst> = Vec::with_capacity(bb.insts.len());
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::GuestPc(_)) {
+                if first_pc.is_none() {
+                    first_pc = Some(inst.clone());
+                }
+            } else {
+                real.push(inst);
+            }
+        }
+        // Require at least 2 contiguous XmmStore + Add + Cmp.
+        if real.len() < 4 {
+            continue;
+        }
+        let k = real.len() - 2;
+        if k > 64 {
+            continue;
+        }
+
+        let (idx, step) = match *real[k] {
+            IrInst::Alu {
+                op: AluBinOp::Add,
+                dst,
+                src: Operand::Imm(s),
+                width: Width::B64,
+                set_flags: false,
+            } => (dst, s),
+            _ => continue,
+        };
+        if step != (k as u64) * 16 {
+            continue;
+        }
+
+        let bound = match *real[k + 1] {
+            IrInst::Cmp {
+                lhs,
+                rhs,
+                width: Width::B64,
+            } if lhs == idx => rhs,
+            _ => continue,
+        };
+        let bound_ok = match bound {
+            Operand::Imm(_) => true,
+            Operand::Reg(b) => b != idx,
+            Operand::Mem(_) => false,
+        };
+        if !bound_ok {
+            continue;
+        }
+
+        let mut src_xmm_opt: Option<u8> = None;
+        let mut base_opt: Option<u8> = None;
+        let mut disps: Vec<i32> = Vec::with_capacity(k);
+        let mut ok = true;
+        for inst in &real[..k] {
+            match **inst {
+                IrInst::XmmStore {
+                    addr,
+                    src,
+                    elem: SimdElem::Bits128,
+                } if addr.seg == SegBase::None
+                    && addr.abs_base.is_none()
+                    && addr.scale == 1 =>
+                {
+                    let base = match (addr.base, addr.index) {
+                        (Some(a), Some(b)) if a == idx && b != idx => b,
+                        (Some(a), Some(b)) if b == idx && a != idx => a,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    if let Some(sx) = src_xmm_opt {
+                        if sx != src {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        src_xmm_opt = Some(src);
+                    }
+                    if let Some(prev_b) = base_opt {
+                        if prev_b != base {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        base_opt = Some(base);
+                    }
+                    disps.push(addr.disp);
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let (Some(src_xmm), Some(base)) = (src_xmm_opt, base_opt) else {
+            continue;
+        };
+        disps.sort_unstable();
+        let start_disp = disps[0];
+        let mut contiguous = true;
+        for (i, &d) in disps.iter().enumerate() {
+            match start_disp.checked_add((i as i32) * 16) {
+                Some(exp) if exp == d => {}
+                _ => {
+                    contiguous = false;
+                    break;
+                }
+            }
+        }
+        if !contiguous {
+            continue;
+        }
+
+        bb.insts.clear();
+        if let Some(pc) = first_pc {
+            bb.insts.push(pc);
+        }
+        bb.insts.push(IrInst::XmmFillLoop {
+            base,
+            idx,
+            src_xmm,
+            start_disp,
+            step_bytes: (k as u32) * 16,
+            bound,
+        });
+        bb.term = Terminator::Branch {
+            target: fallthrough,
+        };
+        fused += 1;
+    }
+    fused
+}
+
+fn pshufd_tbl(imm8: u8) -> [u8; 16] {
+    let mut tbl = [0u8; 16];
+    for lane in 0..4usize {
+        let sel = ((imm8 >> (lane * 2)) & 3) as u8;
+        for b in 0..4usize {
+            tbl[lane * 4 + b] = sel * 4 + b as u8;
+        }
+    }
+    tbl
+}
+
+fn compose_perm(first: [u8; 16], second: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = first[second[i] as usize];
+    }
+    out
+}
+
+fn unary_perm_table(inst: &IrInst) -> Option<(u8, u8, [u8; 16])> {
+    match *inst {
+        IrInst::XmmUnpack {
+            dst,
+            src: XmmSrc::Reg(s),
+            elem_size,
+            high,
+        } if dst == s => {
+            let eb = elem_size.bytes() as usize;
+            if !matches!(eb, 1 | 2 | 4 | 8) {
+                return None;
+            }
+            let base_off = if high { 8usize } else { 0usize };
+            let pairs = 8 / eb;
+            let mut tbl = [0u8; 16];
+            for p in 0..pairs {
+                let src_off = base_off + p * eb;
+                let dst_off = p * eb * 2;
+                for b in 0..eb {
+                    let v = (src_off + b) as u8;
+                    tbl[dst_off + b] = v;
+                    tbl[dst_off + eb + b] = v;
+                }
+            }
+            Some((dst, s, tbl))
+        }
+        IrInst::XmmPshufd {
+            dst,
+            src: XmmSrc::Reg(s),
+            imm8,
+        } => Some((dst, s, pshufd_tbl(imm8))),
+        IrInst::XmmPermBytes { dst, src, tbl } => Some((dst, src, tbl)),
+        _ => None,
+    }
+}
+
+/// Returns `(read_mask, write_mask, full128_overwrite_mask, is_barrier)` over guest XMM0..15.
+fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
+    let xb = |r: u8| if r < 16 { 1u16 << r } else { 0 };
+    let xsrc_r = |s: XmmSrc| match s {
+        XmmSrc::Reg(r) => xb(r),
+        XmmSrc::Mem(_) => 0,
+    };
+    match *inst {
+        IrInst::GuestPc(_)
+        | IrInst::Nop
+        | IrInst::Fence
+        | IrInst::Mov { .. }
+        | IrInst::MovZx { .. }
+        | IrInst::MovSx { .. }
+        | IrInst::Lea { .. }
+        | IrInst::Load { .. }
+        | IrInst::Store { .. }
+        | IrInst::LoadPostIdx { .. }
+        | IrInst::StorePostIdx { .. }
+        | IrInst::Alu { .. }
+        | IrInst::Alu3 { .. }
+        | IrInst::Alu3Shifted { .. }
+        | IrInst::AluMem { .. }
+        | IrInst::Neg { .. }
+        | IrInst::Not { .. }
+        | IrInst::Cmp { .. }
+        | IrInst::Test { .. }
+        | IrInst::CmpMem { .. }
+        | IrInst::TestMem { .. }
+        | IrInst::CMov { .. }
+        | IrInst::SetCc { .. }
+        | IrInst::Push { .. }
+        | IrInst::Pop { .. }
+        | IrInst::Xchg { .. }
+        | IrInst::SignExtendA { .. }
+        | IrInst::Div { .. }
+        | IrInst::MulWide { .. }
+        | IrInst::Adc { .. }
+        | IrInst::Sbb { .. }
+        | IrInst::Bswap { .. }
+        | IrInst::BitTest { .. }
+        | IrInst::BitScan { .. }
+        | IrInst::Rotate { .. }
+        | IrInst::Rotate3 { .. }
+        | IrInst::Madd { .. }
+        | IrInst::Msub { .. }
+        | IrInst::MulHigh { .. }
+        | IrInst::Div3 { .. }
+        | IrInst::CondSelect { .. }
+        | IrInst::CondCmp { .. }
+        | IrInst::RepMovs { .. }
+        | IrInst::RepStos { .. }
+        | IrInst::AtomicCmpXchg { .. }
+        | IrInst::AtomicXadd { .. }
+        | IrInst::StridedStoreLoop { .. } => (0, 0, 0, false),
+        IrInst::XmmMov { dst, src, elem } => {
+            let rm = xsrc_r(src);
+            let wm = xb(dst);
+            let full = if matches!(elem, SimdElem::Bits128 | SimdElem::I8 | SimdElem::I16)
+                || matches!(src, XmmSrc::Mem(_))
+            {
+                wm
+            } else {
+                0
+            };
+            (rm, wm, full, false)
+        }
+        IrInst::XmmStore { src, .. } => (xb(src), 0, 0, false),
+        IrInst::XmmFpBin { dst, src, .. } => (xb(dst) | xsrc_r(src), xb(dst), 0, false),
+        IrInst::XmmIntBin { dst, src, .. }
+        | IrInst::XmmBit { dst, src, .. }
+        | IrInst::XmmCmpEq { dst, src, .. }
+        | IrInst::XmmUnpack { dst, src, .. }
+        | IrInst::XmmPackUsWb { dst, src }
+        | IrInst::XmmMulW { dst, src, .. }
+        | IrInst::XmmUmaxB { dst, src }
+        | IrInst::XmmMulUdq { dst, src } => (xb(dst) | xsrc_r(src), xb(dst), 0, false),
+        IrInst::XmmSqrt { dst, src, .. } => (xb(dst) | xsrc_r(src), xb(dst), 0, false),
+        IrInst::XmmSqrtP { dst, src, .. }
+        | IrInst::XmmPshufd { dst, src, .. }
+        | IrInst::XmmPshufw { dst, src, .. }
+        | IrInst::XmmCvtIntToFpPacked { dst, src } => (xsrc_r(src), xb(dst), xb(dst), false),
+        IrInst::XmmCvtI32ToF64 { dst, src } => (xsrc_r(src), xb(dst), xb(dst), false),
+        IrInst::XmmPermBytes { dst, src, .. } => (xb(src), xb(dst), xb(dst), false),
+        IrInst::XmmCmp { lhs, rhs, .. } => (xb(lhs) | xsrc_r(rhs), 0, 0, false),
+        IrInst::XmmShiftImm { dst, .. } | IrInst::XmmShiftBytesRight { dst, .. } => {
+            (xb(dst), xb(dst), 0, false)
+        }
+        IrInst::XmmConst { dst, .. } => (0, xb(dst), xb(dst), false),
+        IrInst::XmmMovMaskB { src_xmm, .. } | IrInst::XmmToGpr { src_xmm, .. } => {
+            (xb(src_xmm), 0, 0, false)
+        }
+        IrInst::GprToXmm { dst_xmm, .. } => (0, xb(dst_xmm), xb(dst_xmm), false),
+        IrInst::CvtIntToFp { dst_xmm, .. } => (xb(dst_xmm), xb(dst_xmm), 0, false),
+        IrInst::CvtFpToInt { src_xmm, .. } => (xb(src_xmm), 0, 0, false),
+        IrInst::CvtFpToFp {
+            dst_xmm, src_xmm, ..
+        } => (xb(dst_xmm) | xb(src_xmm), xb(dst_xmm), 0, false),
+        IrInst::XmmFillLoop { src_xmm, .. } => (xb(src_xmm), 0, 0, true),
+        _ => (0xFFFF, 0xFFFF, 0, true),
+    }
+}
+
+fn fuse_xmm_perm_chains(region: &mut IrRegion) -> usize {
+    let mut fused = 0usize;
+    for bb in &mut region.blocks {
+        let n = bb.insts.len();
+        if n < 2 {
+            continue;
+        }
+        let mut modified = false;
+        for i in 0..n {
+            let (r, src0, tbl0) = match unary_perm_table(&bb.insts[i]) {
+                Some((d, s, t)) if d == s && d < 16 => (d, s, t),
+                _ => continue,
+            };
+            let _ = src0;
+            let mut cur_tbl = tbl0;
+            let mut inplace_indices = vec![i];
+            let mut fanout_rewrites: Vec<(usize, u8, [u8; 16])> = Vec::new();
+            let mut killed_at: Option<(usize, Option<[u8; 16]>)> = None;
+
+            for j in (i + 1)..n {
+                if matches!(bb.insts[j], IrInst::GuestPc(_) | IrInst::Nop) {
+                    continue;
+                }
+                if let Some((d, s, t)) = unary_perm_table(&bb.insts[j]) {
+                    if d == r && s == r {
+                        if fanout_rewrites.is_empty() {
+                            cur_tbl = compose_perm(cur_tbl, t);
+                            inplace_indices.push(j);
+                            continue;
+                        } else {
+                            killed_at = Some((j, Some(compose_perm(cur_tbl, t))));
+                            break;
+                        }
+                    }
+                    if s == r && d != r && matches!(bb.insts[j], IrInst::XmmPshufd { .. }) {
+                        fanout_rewrites.push((j, d, compose_perm(cur_tbl, t)));
+                        continue;
+                    }
+                }
+                let (rm, wm, full, barrier) = inst_xmm_rw(&bb.insts[j]);
+                if barrier {
+                    break;
+                }
+                let rb = 1u16 << r;
+                if (rm & rb) != 0 {
+                    break;
+                }
+                if (wm & rb) != 0 {
+                    if (full & rb) != 0 {
+                        killed_at = Some((j, None));
+                    }
+                    break;
+                }
+            }
+
+            if killed_at.is_some() && !fanout_rewrites.is_empty() {
+                for &idx in &inplace_indices {
+                    bb.insts[idx] = IrInst::Nop;
+                }
+                for (idx, d, t) in fanout_rewrites {
+                    bb.insts[idx] = IrInst::XmmPermBytes { dst: d, src: r, tbl: t };
+                }
+                if let Some((kj, Some(final_t))) = killed_at {
+                    bb.insts[kj] = IrInst::XmmPermBytes {
+                        dst: r,
+                        src: r,
+                        tbl: final_t,
+                    };
+                }
+                fused += inplace_indices.len();
+                modified = true;
+            } else if inplace_indices.len() >= 2 {
+                let last = *inplace_indices.last().unwrap();
+                for &idx in &inplace_indices[..inplace_indices.len() - 1] {
+                    bb.insts[idx] = IrInst::Nop;
+                }
+                bb.insts[last] = IrInst::XmmPermBytes {
+                    dst: r,
+                    src: r,
+                    tbl: cur_tbl,
+                };
+                fused += inplace_indices.len() - 1;
+                modified = true;
+            }
+        }
+        if modified {
+            bb.insts.retain(|inst| !matches!(inst, IrInst::Nop));
+        }
+    }
+    fused
+}
+
 fn unroll_counted_ne_loops(region: &mut IrRegion) -> usize {
     let orig_len = region.blocks.len();
     let mut unrolled = 0;
@@ -251,6 +662,7 @@ fn unroll_counted_ne_loops(region: &mut IrRegion) -> usize {
                     | IrInst::RepStos { .. }
                     | IrInst::VecSumU64Loop { .. }
                     | IrInst::StridedStoreLoop { .. }
+                    | IrInst::XmmFillLoop { .. }
             ) {
                 disallowed = true;
                 break;
@@ -1238,7 +1650,8 @@ fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
         | IrInst::XmmFma { .. }
         | IrInst::XmmConst { .. }
         | IrInst::XmmShiftImm { .. }
-        | IrInst::XmmShiftBytesRight { .. } => (0, 0),
+        | IrInst::XmmShiftBytesRight { .. }
+        | IrInst::XmmPermBytes { .. } => (0, 0),
         _ => (u32::MAX, u32::MAX),
     }
 }
