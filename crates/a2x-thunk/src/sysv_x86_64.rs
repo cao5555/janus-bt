@@ -1063,6 +1063,206 @@ pub fn thunk_x64_libc_start_main(st: &mut CpuState) {
     }
 }
 
+// --- Extended String, Number Parsing & POSIX Threading Thunks (16) ---
+
+pub fn thunk_x64_strcat(st: &mut CpuState) {
+    let dst = arg_ptr(st, REG_RDI);
+    let src = arg_ptr(st, REG_RSI) as *const u8;
+    if !dst.is_null() && !src.is_null() {
+        let mut d = 0usize;
+        unsafe {
+            while *dst.add(d) != 0 {
+                d += 1;
+            }
+            let mut s = 0usize;
+            loop {
+                let c = *src.add(s);
+                *dst.add(d + s) = c;
+                if c == 0 {
+                    break;
+                }
+                s += 1;
+            }
+        }
+    }
+    set_ret(st, dst as u64);
+}
+
+pub fn thunk_x64_strncat(st: &mut CpuState) {
+    let dst = arg_ptr(st, REG_RDI);
+    let src = arg_ptr(st, REG_RSI) as *const u8;
+    let n = arg_u64(st, REG_RDX) as usize;
+    if !dst.is_null() && !src.is_null() {
+        let mut d = 0usize;
+        unsafe {
+            while *dst.add(d) != 0 {
+                d += 1;
+            }
+            let mut s = 0usize;
+            while s < n {
+                let c = *src.add(s);
+                if c == 0 {
+                    break;
+                }
+                *dst.add(d + s) = c;
+                s += 1;
+            }
+            *dst.add(d + s) = 0;
+        }
+    }
+    set_ret(st, dst as u64);
+}
+
+pub fn thunk_x64_strdup(st: &mut CpuState) {
+    let s = arg_ptr(st, REG_RDI) as *const u8;
+    set_ret(st, fast_strdup(s as u64, 0, 0));
+}
+
+pub fn thunk_x64_strndup(st: &mut CpuState) {
+    let s = arg_ptr(st, REG_RDI) as *const u8;
+    let n = arg_u64(st, REG_RSI);
+    set_ret(st, fast_strndup(s as u64, n, 0));
+}
+
+unsafe fn parse_c_int(s_ptr: *const u8, endptr: *mut *const u8, mut base: i32, signed: bool) -> u64 {
+    if s_ptr.is_null() {
+        return 0;
+    }
+    let mut i = 0usize;
+    while matches!(*s_ptr.add(i), b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let mut neg = false;
+    match *s_ptr.add(i) {
+        b'-' => {
+            neg = true;
+            i += 1;
+        }
+        b'+' => i += 1,
+        _ => {}
+    }
+    if base == 0 {
+        if *s_ptr.add(i) == b'0' {
+            if matches!(*s_ptr.add(i + 1), b'x' | b'X') {
+                base = 16;
+                i += 2;
+            } else {
+                base = 8;
+            }
+        } else {
+            base = 10;
+        }
+    } else if base == 16 && *s_ptr.add(i) == b'0' && matches!(*s_ptr.add(i + 1), b'x' | b'X') {
+        i += 2;
+    }
+    let b = base as u32;
+    let mut val = 0u64;
+    let mut any = false;
+    loop {
+        let ch = *s_ptr.add(i);
+        let d = match ch {
+            b'0'..=b'9' => (ch - b'0') as u32,
+            b'a'..=b'z' => (ch - b'a' + 10) as u32,
+            b'A'..=b'Z' => (ch - b'A' + 10) as u32,
+            _ => break,
+        };
+        if d >= b {
+            break;
+        }
+        any = true;
+        val = val.wrapping_mul(b as u64).wrapping_add(d as u64);
+        i += 1;
+    }
+    if !endptr.is_null() {
+        *endptr = if any { s_ptr.add(i) } else { s_ptr };
+    }
+    let _ = signed;
+    if neg {
+        val.wrapping_neg()
+    } else {
+        val
+    }
+}
+
+pub fn thunk_x64_strtol(st: &mut CpuState) {
+    let s = arg_ptr(st, REG_RDI) as *const u8;
+    let endptr = arg_ptr(st, REG_RSI) as *mut *const u8;
+    let base = arg_u64(st, REG_RDX) as i32;
+    set_ret(st, unsafe { parse_c_int(s, endptr, base, true) });
+}
+
+pub fn thunk_x64_strtoul(st: &mut CpuState) {
+    let s = arg_ptr(st, REG_RDI) as *const u8;
+    let endptr = arg_ptr(st, REG_RSI) as *mut *const u8;
+    let base = arg_u64(st, REG_RDX) as i32;
+    set_ret(st, unsafe { parse_c_int(s, endptr, base, false) });
+}
+
+pub fn thunk_x64_strtod(st: &mut CpuState) {
+    let s_ptr = arg_ptr(st, REG_RDI) as *const u8;
+    let endptr = arg_ptr(st, REG_RSI) as *mut *const u8;
+    if s_ptr.is_null() {
+        set_xmm0_f64(st, 0.0);
+        return;
+    }
+    let bs = unsafe { read_cstr_bytes(s_ptr) };
+    let mut i = 0usize;
+    while i < bs.len() && matches!(bs[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    let start = i;
+    if i < bs.len() && matches!(bs[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut digits = false;
+    while i < bs.len() && bs[i].is_ascii_digit() {
+        digits = true;
+        i += 1;
+    }
+    if i < bs.len() && bs[i] == b'.' {
+        i += 1;
+        while i < bs.len() && bs[i].is_ascii_digit() {
+            digits = true;
+            i += 1;
+        }
+    }
+    if digits && i < bs.len() && matches!(bs[i], b'e' | b'E') {
+        let epos = i;
+        i += 1;
+        if i < bs.len() && matches!(bs[i], b'+' | b'-') {
+            i += 1;
+        }
+        let mut edig = false;
+        while i < bs.len() && bs[i].is_ascii_digit() {
+            edig = true;
+            i += 1;
+        }
+        if !edig {
+            i = epos;
+        }
+    }
+    let val = if digits {
+        std::str::from_utf8(&bs[start..i])
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    if !endptr.is_null() {
+        unsafe { *endptr = if digits { s_ptr.add(i) } else { s_ptr } };
+    }
+    set_xmm0_f64(st, val);
+}
+
+pub fn thunk_x64_pthread_self(st: &mut CpuState) {
+    set_ret(st, 1);
+}
+
+pub fn thunk_x64_ret0(st: &mut CpuState) {
+    set_ret(st, 0);
+}
+
 const SYSV_X86_64_THUNKS: &[(&str, NativeThunkFn)] = &[
     ("memcpy", thunk_x64_memcpy),
     ("memmove", thunk_x64_memmove),
@@ -1123,6 +1323,22 @@ const SYSV_X86_64_THUNKS: &[(&str, NativeThunkFn)] = &[
     ("abort", thunk_x64_abort),
     ("__stack_chk_fail", thunk_x64_stack_chk_fail),
     ("__libc_start_main", thunk_x64_libc_start_main),
+    ("strcat", thunk_x64_strcat),
+    ("strncat", thunk_x64_strncat),
+    ("strdup", thunk_x64_strdup),
+    ("strndup", thunk_x64_strndup),
+    ("strtol", thunk_x64_strtol),
+    ("strtoul", thunk_x64_strtoul),
+    ("strtoll", thunk_x64_strtol),
+    ("strtoull", thunk_x64_strtoul),
+    ("strtod", thunk_x64_strtod),
+    ("pthread_self", thunk_x64_pthread_self),
+    ("pthread_mutex_init", thunk_x64_ret0),
+    ("pthread_mutex_destroy", thunk_x64_ret0),
+    ("pthread_mutex_lock", thunk_x64_ret0),
+    ("pthread_mutex_trylock", thunk_x64_ret0),
+    ("pthread_mutex_unlock", thunk_x64_ret0),
+    ("sched_yield", thunk_x64_ret0),
 ];
 
 /// Strip optional leading `_` and `@GLIBC_...` / `@@GLIBC_...` symbol version suffix.
@@ -1431,6 +1647,100 @@ extern "C" fn fast_abs(v: u64, _a1: u64, _a2: u64) -> u64 {
 extern "C" fn fast_labs(v: u64, _a1: u64, _a2: u64) -> u64 {
     (v as i64).wrapping_abs() as u64
 }
+extern "C" fn fast_strcat(dst: u64, src: u64, _a2: u64) -> u64 {
+    if dst != 0 && src != 0 {
+        let d = dst as *mut u8;
+        let s = src as *const u8;
+        let mut i = 0usize;
+        unsafe {
+            while *d.add(i) != 0 {
+                i += 1;
+            }
+            let mut j = 0usize;
+            loop {
+                let c = *s.add(j);
+                *d.add(i + j) = c;
+                if c == 0 {
+                    break;
+                }
+                j += 1;
+            }
+        }
+    }
+    dst
+}
+extern "C" fn fast_strncat(dst: u64, src: u64, n: u64) -> u64 {
+    if dst != 0 && src != 0 {
+        let d = dst as *mut u8;
+        let s = src as *const u8;
+        let max_n = n as usize;
+        let mut i = 0usize;
+        unsafe {
+            while *d.add(i) != 0 {
+                i += 1;
+            }
+            let mut j = 0usize;
+            while j < max_n {
+                let c = *s.add(j);
+                if c == 0 {
+                    break;
+                }
+                *d.add(i + j) = c;
+                j += 1;
+            }
+            *d.add(i + j) = 0;
+        }
+    }
+    dst
+}
+extern "C" fn fast_strdup(s: u64, _a1: u64, _a2: u64) -> u64 {
+    if s == 0 {
+        return 0;
+    }
+    let p = s as *const u8;
+    unsafe {
+        let mut n = 0usize;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        let dst = malloc(n + 1) as *mut u8;
+        if !dst.is_null() {
+            ptr::copy_nonoverlapping(p, dst, n + 1);
+        }
+        dst as u64
+    }
+}
+extern "C" fn fast_strndup(s: u64, max_n: u64, _a2: u64) -> u64 {
+    if s == 0 {
+        return 0;
+    }
+    let p = s as *const u8;
+    let m = max_n as usize;
+    unsafe {
+        let mut n = 0usize;
+        while n < m && *p.add(n) != 0 {
+            n += 1;
+        }
+        let dst = malloc(n + 1) as *mut u8;
+        if !dst.is_null() {
+            ptr::copy_nonoverlapping(p, dst, n);
+            *dst.add(n) = 0;
+        }
+        dst as u64
+    }
+}
+extern "C" fn fast_strtol(s: u64, endptr: u64, base: u64) -> u64 {
+    unsafe { parse_c_int(s as *const u8, endptr as *mut *const u8, base as i32, true) }
+}
+extern "C" fn fast_strtoul(s: u64, endptr: u64, base: u64) -> u64 {
+    unsafe { parse_c_int(s as *const u8, endptr as *mut *const u8, base as i32, false) }
+}
+extern "C" fn fast_pthread_self(_a0: u64, _a1: u64, _a2: u64) -> u64 {
+    1
+}
+extern "C" fn fast_ret0(_a0: u64, _a1: u64, _a2: u64) -> u64 {
+    0
+}
 
 pub fn lookup_sysv_x86_64_fast_thunk(name: &str) -> Option<FastThunkKind> {
     Some(match normalize_sym(name) {
@@ -1474,6 +1784,19 @@ pub fn lookup_sysv_x86_64_fast_thunk(name: &str) -> Option<FastThunkKind> {
         "atol" => FastThunkKind::DirectSysVInt3(fast_atol as *const () as usize),
         "abs" => FastThunkKind::DirectSysVInt3(fast_abs as *const () as usize),
         "labs" => FastThunkKind::DirectSysVInt3(fast_labs as *const () as usize),
+        "strcat" => FastThunkKind::DirectSysVInt3(fast_strcat as *const () as usize),
+        "strncat" => FastThunkKind::DirectSysVInt3(fast_strncat as *const () as usize),
+        "strdup" => FastThunkKind::DirectSysVInt3(fast_strdup as *const () as usize),
+        "strndup" => FastThunkKind::DirectSysVInt3(fast_strndup as *const () as usize),
+        "strtol" | "strtoll" => FastThunkKind::DirectSysVInt3(fast_strtol as *const () as usize),
+        "strtoul" | "strtoull" => FastThunkKind::DirectSysVInt3(fast_strtoul as *const () as usize),
+        "pthread_self" => FastThunkKind::DirectSysVInt3(fast_pthread_self as *const () as usize),
+        "pthread_mutex_init"
+        | "pthread_mutex_destroy"
+        | "pthread_mutex_lock"
+        | "pthread_mutex_trylock"
+        | "pthread_mutex_unlock"
+        | "sched_yield" => FastThunkKind::DirectSysVInt3(fast_ret0 as *const () as usize),
         _ => return None,
     })
 }
@@ -1500,7 +1823,7 @@ mod tests {
 
     #[test]
     fn test_sysv_x64_mem_and_string_thunks() {
-        assert_eq!(sysv_x86_64_thunk_count(), 59);
+        assert_eq!(sysv_x86_64_thunk_count(), 75);
         assert!(lookup_sysv_x86_64_thunk("memcpy@GLIBC_2.14").is_some());
         assert!(lookup_sysv_x86_64_thunk("pow@@GLIBC_2.29").is_some());
         assert!(lookup_sysv_x86_64_thunk("_strlen").is_some());
@@ -1799,5 +2122,60 @@ mod tests {
         thunk_x64_snprintf(&mut st);
         assert_eq!(st.regs[REG_RAX as usize], 17);
         assert_eq!(&tiny[..6], b"val=0\0");
+    }
+
+    #[test]
+    fn test_phase66_extended_string_strto_and_pthread_thunks() {
+        let mut st = CpuState::default();
+        // strcat / strncat
+        let mut cbuf = [0u8; 32];
+        cbuf[..3].copy_from_slice(b"hi\0");
+        st.regs[REG_RDI as usize] = cbuf.as_mut_ptr() as u64;
+        st.regs[REG_RSI as usize] = b" a2x\0".as_ptr() as u64;
+        thunk_x64_strcat(&mut st);
+        assert_eq!(&cbuf[..7], b"hi a2x\0");
+        st.regs[REG_RSI as usize] = b"!xyz\0".as_ptr() as u64;
+        st.regs[REG_RDX as usize] = 2;
+        thunk_x64_strncat(&mut st);
+        assert_eq!(&cbuf[..9], b"hi a2x!x\0");
+
+        // strdup / strndup
+        st.regs[REG_RDI as usize] = b"hello\0".as_ptr() as u64;
+        thunk_x64_strdup(&mut st);
+        let p1 = st.regs[REG_RAX as usize];
+        assert_ne!(p1, 0);
+        assert_eq!(unsafe { std::slice::from_raw_parts(p1 as *const u8, 6) }, b"hello\0");
+        fast_free(p1, 0, 0);
+        st.regs[REG_RDI as usize] = b"hello\0".as_ptr() as u64;
+        st.regs[REG_RSI as usize] = 3;
+        thunk_x64_strndup(&mut st);
+        let p2 = st.regs[REG_RAX as usize];
+        assert_ne!(p2, 0);
+        assert_eq!(unsafe { std::slice::from_raw_parts(p2 as *const u8, 4) }, b"hel\0");
+        fast_free(p2, 0, 0);
+
+        // strtol / strtoul / strtod with endptr
+        let s_hex = b"  -0x2a!\0";
+        let mut end: *const u8 = ptr::null();
+        st.regs[REG_RDI as usize] = s_hex.as_ptr() as u64;
+        st.regs[REG_RSI as usize] = (&mut end as *mut *const u8) as u64;
+        st.regs[REG_RDX as usize] = 0;
+        thunk_x64_strtol(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize] as i64, -42);
+        assert_eq!(unsafe { *end }, b'!');
+
+        let s_dbl = b" 3.25e2z\0";
+        st.regs[REG_RDI as usize] = s_dbl.as_ptr() as u64;
+        st.regs[REG_RSI as usize] = (&mut end as *mut *const u8) as u64;
+        thunk_x64_strtod(&mut st);
+        assert!((xmm_f64(&st, 0) - 325.0).abs() < 1e-12);
+        assert_eq!(unsafe { *end }, b'z');
+
+        // pthread stubs
+        assert_eq!(fast_pthread_self(0, 0, 0), 1);
+        assert_eq!(fast_ret0(0, 0, 0), 0);
+        assert!(lookup_sysv_x86_64_fast_thunk("pthread_mutex_lock").is_some());
+        assert!(lookup_sysv_x86_64_fast_thunk("strtol").is_some());
+        assert!(lookup_sysv_x86_64_fast_thunk("strtod").is_none());
     }
 }

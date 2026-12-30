@@ -1033,6 +1033,45 @@ fn compute_multiblock_licm(
     (preheader_hoists, block_loop_hoists)
 }
 
+fn is_pure_rsp_leaf(region: &IrRegion) -> bool {
+    if region.arch != GuestArch::X86_64 || region.blocks.len() != 1 {
+        return false;
+    }
+    let bb = &region.blocks[0];
+    if !matches!(bb.term, Terminator::Return) || bb.insts.len() > 24 {
+        return false;
+    }
+    let op_ok = |op: &Operand| !matches!(op, Operand::Reg(r) if *r == REG_RSP);
+    let addr_ok = |a: &MemAddr| {
+        a.base != Some(REG_RSP) && a.index != Some(REG_RSP) && a.abs_base.is_none()
+    };
+    bb.insts.iter().all(|inst| match inst {
+        IrInst::Nop | IrInst::GuestPc(_) => true,
+        IrInst::Mov { dst, src, .. } => *dst != REG_RSP && op_ok(src),
+        IrInst::MovZx { dst, src, .. } | IrInst::MovSx { dst, src, .. } => {
+            *dst != REG_RSP && op_ok(src)
+        }
+        IrInst::Lea { dst, addr, .. } => *dst != REG_RSP && addr_ok(addr),
+        IrInst::Alu { dst, src, .. } => *dst != REG_RSP && op_ok(src),
+        IrInst::Alu3 { dst, lhs, rhs, .. } => *dst != REG_RSP && *lhs != REG_RSP && op_ok(rhs),
+        IrInst::Alu3Ext { dst, lhs, rhs, .. } | IrInst::Alu3Shifted { dst, lhs, rhs, .. } => {
+            *dst != REG_RSP && *lhs != REG_RSP && *rhs != REG_RSP
+        }
+        IrInst::Neg { dst, .. } | IrInst::Not { dst, .. } | IrInst::Bswap { dst, .. } => {
+            *dst != REG_RSP
+        }
+        IrInst::CMov { dst, src, .. } => *dst != REG_RSP && op_ok(src),
+        IrInst::SetCc { dst, .. } => *dst != REG_RSP,
+        IrInst::Cmp { lhs, rhs, .. } | IrInst::Test { lhs, rhs, .. } => {
+            *lhs != REG_RSP && op_ok(rhs)
+        }
+        IrInst::BitScan { dst, src, .. } => *dst != REG_RSP && op_ok(src),
+        IrInst::Rotate { dst, count, .. } => *dst != REG_RSP && op_ok(count),
+        IrInst::Rotate3 { dst, src, .. } => *dst != REG_RSP && *src != REG_RSP,
+        _ => false,
+    })
+}
+
 pub struct Arm64Backend;
 
 impl HostBackend for Arm64Backend {
@@ -1184,6 +1223,8 @@ impl Arm64Backend {
         let mut pic_cold_stubs: Vec<PicColdStub> = Vec::new();
         let mut switch_tables: Vec<SwitchTableEmit> = Vec::new();
         let mut ret_compat_fixups: Vec<LabelFixup> = Vec::new();
+        let body_start_w = em.words.len();
+        let mut leaf_ret_start_w: Option<usize> = None;
 
         for (idx, bb) in region.blocks.iter().enumerate() {
             bb_offsets[idx] = em.words.len();
@@ -4505,6 +4546,9 @@ impl Arm64Backend {
                     }
                 }
                 Terminator::Return => {
+                    if idx == 0 {
+                        leaf_ret_start_w = Some(em.words.len());
+                    }
                     if has_direct_calls {
                         em.emit(ldp_post(22, 30, SP, 16));
                     }
@@ -4657,6 +4701,19 @@ impl Arm64Backend {
         em.emit(ldp_post(29, 30, SP, 224));
         em.emit(0xD65F_03C0); // RET
 
+        // --- Pure-leaf `BL` zero-load fast entry (strictly for `is_call == true` patch sites) ---
+        let mut leaf_bl_offset: Option<u32> = None;
+        if is_pure_rsp_leaf(region) && em.relocs.is_empty() && !has_direct_calls {
+            if let Some(ret_w) = leaf_ret_start_w {
+                leaf_bl_offset = Some((em.words.len() * 4) as u32);
+                for wi in body_start_w..ret_w {
+                    em.emit(em.words[wi]);
+                }
+                em.emit(add_imm12(true, false, REG_RSP as u32, REG_RSP as u32, ptr_w.bytes()));
+                em.emit(0xD65F_03C0); // RET (hardware ARM64 RAS, zero guest-stack load!)
+            }
+        }
+
         // --- Emit Switch Jump Tables (4-byte relative offsets from table start) ---
         for st in switch_tables {
             let tbl_word_off = em.words.len();
@@ -4713,6 +4770,7 @@ impl Arm64Backend {
         Ok(CompiledCode {
             code,
             body_entry_offset: BODY_ENTRY_OFFSET,
+            leaf_bl_offset,
             side_table: em.side_table,
             patch_sites: em.patch_sites,
             pic_sites: em.pic_sites,

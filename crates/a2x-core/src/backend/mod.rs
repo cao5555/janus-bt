@@ -47,6 +47,9 @@ pub struct AotReloc {
 pub struct CompiledCode {
     pub code: Vec<u8>,
     pub body_entry_offset: usize,
+    /// Optional pure register-leaf entry point (`is_call == true` `BL` sites only) that skips
+    /// `RSP==0` check, guest stack load, and shadow-RAS compare, emitting `ADD RSP, #8; RET`.
+    pub leaf_bl_offset: Option<u32>,
     pub side_table: Vec<SideTableEntry>,
     pub patch_sites: Vec<DirectPatchSite>,
     pub pic_sites: Vec<PicSite>,

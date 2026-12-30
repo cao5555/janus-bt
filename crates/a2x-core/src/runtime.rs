@@ -113,6 +113,7 @@ pub struct CompiledRegion {
     backing: CodeBacking,
     pub code_len: usize,
     pub body_entry_offset: usize,
+    pub leaf_bl_offset: Option<usize>,
     pub side_table: Vec<SideTableEntry>,
     pub patch_sites: Vec<DirectPatchSite>,
     pub pic_sites: Vec<PicSite>,
@@ -147,6 +148,15 @@ impl CompiledRegion {
         unsafe { self.backing.as_ptr().add(self.body_entry_offset) }
     }
 
+    /// Pure register-leaf `BL` fast entry (skips `RSP==0` check and guest stack load).
+    /// Must only be used by `is_call == true` patch sites that just pushed `ret_va`.
+    pub fn call_body_ptr(&self) -> *const u8 {
+        match self.leaf_bl_offset {
+            Some(off) => unsafe { self.backing.as_ptr().add(off) },
+            None => self.body_ptr(),
+        }
+    }
+
     pub fn execute_once(&self, state: &mut CpuState) {
         let f = self.backing.as_fn();
         f(state as *mut CpuState);
@@ -156,6 +166,7 @@ impl CompiledRegion {
 struct CompiledBytes {
     code: Vec<u8>,
     body_entry_offset: usize,
+    leaf_bl_offset: Option<usize>,
     side_table: Vec<SideTableEntry>,
     patch_sites: Vec<DirectPatchSite>,
     pic_sites: Vec<PicSite>,
@@ -358,6 +369,7 @@ impl ExecutionEngine {
                 return Ok(CompiledBytes {
                     code: hit.code,
                     body_entry_offset: hit.body_entry_offset as usize,
+                    leaf_bl_offset: (hit.leaf_bl_offset != 0).then_some(hit.leaf_bl_offset as usize),
                     side_table: hit.side_table,
                     patch_sites: hit.patch_sites,
                     pic_sites: hit.pic_sites,
@@ -440,6 +452,7 @@ impl ExecutionEngine {
             let art = CachedArtifact {
                 code: compiled.code.clone(),
                 body_entry_offset: compiled.body_entry_offset as u32,
+                leaf_bl_offset: compiled.leaf_bl_offset.unwrap_or(0),
                 side_table: compiled.side_table.clone(),
                 patch_sites: compiled.patch_sites.clone(),
                 pic_sites: compiled.pic_sites.clone(),
@@ -453,6 +466,7 @@ impl ExecutionEngine {
         Ok(CompiledBytes {
             code: compiled.code,
             body_entry_offset: compiled.body_entry_offset,
+            leaf_bl_offset: compiled.leaf_bl_offset.map(|x| x as usize),
             side_table: compiled.side_table,
             patch_sites: compiled.patch_sites,
             pic_sites: compiled.pic_sites,
@@ -481,6 +495,7 @@ impl ExecutionEngine {
             backing: CodeBacking::Owned(mem),
             code_len: cb.code.len(),
             body_entry_offset: cb.body_entry_offset,
+            leaf_bl_offset: cb.leaf_bl_offset,
             side_table: cb.side_table,
             patch_sites: cb.patch_sites,
             pic_sites: cb.pic_sites,
@@ -591,7 +606,17 @@ impl ExecutionEngine {
                         let w3 = if is_call { 0x5400_0081u32 } else { 0x5400_0061u32 }; // b.ne +16 / +12
                         let br_op = if is_call { 0x9400_0000u32 } else { 0x1400_0000u32 };
                         let w4 = br_op | (((rel_bytes >> 2) as u32) & 0x03FF_FFFF);
-                        let w5 = 0xD503_201Fu32; // NOP (falls into w6 = B fallthrough for is_call)
+                        let mut w5 = 0xD503_201Fu32; // NOP (falls into w6 = B fallthrough for is_call)
+                        if is_call {
+                            // Fold trailing `B fallthrough` from w6 into w5 to save 1 cycle on return.
+                            let w6 = u32::from_le_bytes(unsafe {
+                                std::slice::from_raw_parts(slot_ptr.add(24), 4)
+                            }.try_into().unwrap());
+                            if (w6 & 0xFC00_0000) == 0x1400_0000 {
+                                let rel6 = ((w6 as i32) << 6) >> 6;
+                                w5 = 0x1400_0000u32 | (((rel6 + 1) as u32) & 0x03FF_FFFF);
+                            }
+                        }
                         let mut tail = [0u8; 20];
                         for (i, w) in [w1, w2, w3, w4, w5].into_iter().enumerate() {
                             tail[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
@@ -674,6 +699,7 @@ impl ExecutionEngine {
                     CachedArtifact {
                         code: cb.code,
                         body_entry_offset: cb.body_entry_offset as u32,
+                        leaf_bl_offset: cb.leaf_bl_offset.unwrap_or(0) as u32,
                         side_table: cb.side_table,
                         patch_sites: cb.patch_sites,
                         pic_sites: cb.pic_sites,
@@ -717,6 +743,7 @@ impl ExecutionEngine {
                 CachedArtifact {
                     code: compiled.code,
                     body_entry_offset: compiled.body_entry_offset as u32,
+                    leaf_bl_offset: compiled.leaf_bl_offset.unwrap_or(0),
                     side_table: compiled.side_table,
                     patch_sites: compiled.patch_sites,
                     pic_sites: compiled.pic_sites,
@@ -818,6 +845,7 @@ impl ExecutionEngine {
                     backing: CodeBacking::Arena(host_ptr),
                     code_len: code_buf.len(),
                     body_entry_offset: art.body_entry_offset as usize,
+                    leaf_bl_offset: (art.leaf_bl_offset != 0).then_some(art.leaf_bl_offset as usize),
                     side_table,
                     patch_sites,
                     pic_sites: art.pic_sites.clone(),
@@ -843,7 +871,12 @@ impl ExecutionEngine {
                 for ps in &reg.patch_sites {
                     let site_ptr = unsafe { reg.host_ptr().add(ps.host_offset as usize) };
                     if let Some(target_reg) = self.regions.get(&ps.target_va) {
-                        patches.push((site_ptr, target_reg.body_ptr(), ps.is_call));
+                        let dst = if ps.is_call {
+                            target_reg.call_body_ptr()
+                        } else {
+                            target_reg.body_ptr()
+                        };
+                        patches.push((site_ptr, dst, ps.is_call));
                     } else if let Some(&thunk) = self.native_thunks.get(&ps.target_va) {
                         if bundle.guest_arch == GuestArch::X86_64 {
                             thunk_targets.push((ps.target_va, thunk));
@@ -902,6 +935,10 @@ impl ExecutionEngine {
         let arena = self.arena.as_mut().unwrap();
         let host_ptr = arena.alloc_code(&cb.code)?;
         let new_body = unsafe { host_ptr.add(cb.body_entry_offset) };
+        let new_call_body = match cb.leaf_bl_offset {
+            Some(off) => unsafe { host_ptr.add(off) },
+            None => new_body,
+        };
         let end_va = base_va + code.len() as u64;
         let mut unresolved_calls = Vec::new();
 
@@ -915,7 +952,8 @@ impl ExecutionEngine {
             // Back-patch any earlier sites waiting for `entry_va`.
             if let Some(sites) = self.pending_patches.remove(&entry_va) {
                 for (site_ptr, is_call) in sites {
-                    if Self::patch_branch_if_in_range(arena, site_ptr, new_body, is_call) {
+                    let dst = if is_call { new_call_body } else { new_body };
+                    if Self::patch_branch_if_in_range(arena, site_ptr, dst, is_call) {
                         self.direct_patches_applied += 1;
                     }
                 }
@@ -926,16 +964,17 @@ impl ExecutionEngine {
             for ps in &cb.patch_sites {
                 let site_ptr = unsafe { host_ptr.add(ps.host_offset as usize) };
                 if ps.target_va == entry_va {
-                    if Self::patch_branch_if_in_range(arena, site_ptr, new_body, ps.is_call) {
+                    let dst = if ps.is_call { new_call_body } else { new_body };
+                    if Self::patch_branch_if_in_range(arena, site_ptr, dst, ps.is_call) {
                         self.direct_patches_applied += 1;
                     }
                 } else if let Some(target_reg) = self.regions.get(&ps.target_va) {
-                    if Self::patch_branch_if_in_range(
-                        arena,
-                        site_ptr,
-                        target_reg.body_ptr(),
-                        ps.is_call,
-                    ) {
+                    let dst = if ps.is_call {
+                        target_reg.call_body_ptr()
+                    } else {
+                        target_reg.body_ptr()
+                    };
+                    if Self::patch_branch_if_in_range(arena, site_ptr, dst, ps.is_call) {
                         self.direct_patches_applied += 1;
                     }
                 } else if let Some(&thunk) = self.native_thunks.get(&ps.target_va) {
@@ -970,6 +1009,7 @@ impl ExecutionEngine {
             backing: CodeBacking::Arena(host_ptr),
             code_len: cb.code.len(),
             body_entry_offset: cb.body_entry_offset,
+            leaf_bl_offset: cb.leaf_bl_offset,
             side_table: cb.side_table,
             patch_sites: cb.patch_sites,
             pic_sites: cb.pic_sites,
@@ -1124,10 +1164,12 @@ impl ExecutionEngine {
                             None
                         }
                     } else {
-                        Some(
-                            self.ensure_region_and_ibc(code, base_va, state.rip, arch)?
-                                .body_ptr(),
-                        )
+                        let reg = self.ensure_region_and_ibc(code, base_va, state.rip, arch)?;
+                        Some(if is_call {
+                            reg.call_body_ptr()
+                        } else {
+                            reg.body_ptr()
+                        })
                     };
                     if let Some(arena) = self.arena.as_ref() {
                         if !slot_ptr.is_null() {
@@ -1201,11 +1243,15 @@ pub struct X86_64Runtime {
     regions: HashMap<u64, X64CompiledRegion>,
     pending_patches: HashMap<u64, Vec<(*const u8, bool)>>,
     native_thunks: HashMap<u64, NativeThunkFn>,
+    thunk_trampolines: HashMap<usize, *const u8>,
     ibc: Box<[IbcEntry; IBC_SIZE]>,
     pub direct_patches_applied: usize,
     pub pic_patches_applied: usize,
     pub native_thunk_hits: usize,
     pub jit_compiles: usize,
+    /// Inline `CALL rel32` native thunk trampolines (enabled by default on native x86_64 hosts;
+    /// disabled on ARM64 roundtrip hosts where `invoke_native_thunk_fast` is not x86_64 code).
+    pub enable_inline_thunks: bool,
 }
 
 unsafe impl Send for X86_64Runtime {}
@@ -1222,11 +1268,13 @@ impl X86_64Runtime {
             regions: HashMap::new(),
             pending_patches: HashMap::new(),
             native_thunks: HashMap::new(),
+            thunk_trampolines: HashMap::new(),
             ibc,
             direct_patches_applied: 0,
             pic_patches_applied: 0,
             native_thunk_hits: 0,
             jit_compiles: 0,
+            enable_inline_thunks: cfg!(target_arch = "x86_64"),
         })
     }
 
@@ -1236,6 +1284,21 @@ impl X86_64Runtime {
 
     pub fn register_native_thunk(&mut self, guest_va: u64, handler: NativeThunkFn) {
         self.native_thunks.insert(guest_va, handler);
+    }
+
+    fn ensure_x64_thunk_trampoline(&mut self, thunk: NativeThunkFn) -> Result<*const u8, String> {
+        let key = thunk as usize;
+        if let Some(&ptr) = self.thunk_trampolines.get(&key) {
+            return Ok(ptr);
+        }
+        let code = crate::backend::x86_64::emit_x64_arm64_thunk_trampoline(
+            key,
+            invoke_native_thunk_fast as *const () as usize,
+            self.abi,
+        );
+        let ptr = self.arena.alloc_code(&code)?;
+        self.thunk_trampolines.insert(key, ptr);
+        Ok(ptr)
     }
 
     pub fn patch_x64_branch_if_in_range(
@@ -1384,16 +1447,41 @@ impl X86_64Runtime {
         }
         if self.config.enable_ibc {
             let mut patches = Vec::new();
+            let mut thunk_targets: Vec<(u64, NativeThunkFn)> = Vec::new();
             for reg in self.regions.values() {
                 for ps in &reg.patch_sites {
                     let site_ptr = unsafe { reg.host_ptr.add(ps.host_offset as usize) };
                     if let Some(target_reg) = self.regions.get(&ps.target_va) {
                         patches.push((site_ptr, target_reg.body_ptr(), ps.is_call));
-                    } else if !self.native_thunks.contains_key(&ps.target_va) {
+                    } else if let Some(&thunk) = self.native_thunks.get(&ps.target_va) {
+                        if self.enable_inline_thunks && ps.is_call {
+                            thunk_targets.push((ps.target_va, thunk));
+                        }
+                    } else {
                         self.pending_patches
                             .entry(ps.target_va)
                             .or_default()
                             .push((site_ptr, ps.is_call));
+                    }
+                }
+            }
+            let mut resolved_thunks: HashMap<u64, *const u8> = HashMap::new();
+            for (tva, thunk) in thunk_targets {
+                if !resolved_thunks.contains_key(&tva) {
+                    if let Ok(tp) = self.ensure_x64_thunk_trampoline(thunk) {
+                        resolved_thunks.insert(tva, tp);
+                    }
+                }
+            }
+            if !resolved_thunks.is_empty() {
+                for reg in self.regions.values() {
+                    for ps in &reg.patch_sites {
+                        if ps.is_call {
+                            if let Some(&tp) = resolved_thunks.get(&ps.target_va) {
+                                let site_ptr = unsafe { reg.host_ptr.add(ps.host_offset as usize) };
+                                patches.push((site_ptr, tp, true));
+                            }
+                        }
                     }
                 }
             }
@@ -1472,6 +1560,14 @@ impl X86_64Runtime {
                     ) {
                         self.direct_patches_applied += 1;
                     }
+                } else if let Some(&thunk) = self.native_thunks.get(&ps.target_va) {
+                    if self.enable_inline_thunks && ps.is_call {
+                        if let Ok(tp) = self.ensure_x64_thunk_trampoline(thunk) {
+                            if Self::patch_x64_branch_if_in_range(&self.arena, site_ptr, tp, true) {
+                                self.direct_patches_applied += 1;
+                            }
+                        }
+                    }
                 } else {
                     self.pending_patches
                         .entry(ps.target_va)
@@ -1480,7 +1576,6 @@ impl X86_64Runtime {
                     if ps.is_call
                         && ps.target_va >= base_va
                         && ps.target_va < end_va
-                        && !self.native_thunks.contains_key(&ps.target_va)
                     {
                         unresolved_calls.push(ps.target_va);
                     }
@@ -1586,6 +1681,10 @@ impl X86_64Runtime {
             let host_ptr = self.compile_and_link(code, base_va, cur_pc)?;
             let f: extern "C" fn(*mut CpuState) = unsafe { std::mem::transmute(host_ptr) };
             f(state as *mut CpuState);
+            if state.native_thunk_hits != 0 {
+                self.native_thunk_hits += state.native_thunk_hits as usize;
+                state.native_thunk_hits = 0;
+            }
             match state.exit_reason {
                 EXIT_RETURN => return Ok(()),
                 EXIT_BRANCH => {

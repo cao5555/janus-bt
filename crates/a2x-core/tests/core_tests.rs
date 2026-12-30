@@ -4498,3 +4498,117 @@ fn test_phase65_fast_direct_abi_and_inline_sqrt_trampoline() {
     assert_eq!(eng.region_count(), 1);
     let _ = REG_RDI;
 }
+
+#[test]
+fn test_phase66_pure_leaf_bl_zero_load_entry_and_vtable4() {
+    use a2x_core::backend::arm64::Arm64Backend;
+    use a2x_core::caps::TargetCaps;
+    use a2x_core::frontend::x86::X86Frontend;
+    use a2x_core::frontend::GuestFrontend;
+    use a2x_core::backend::HostBackend;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
+
+    // Pure register-leaf @ 0x60: lea rax, [rdi + 13]; ret
+    let mut code = vec![0x90u8; 0xA0];
+    code[0x60..0x65].copy_from_slice(&[0x48, 0x8D, 0x47, 0x0D, 0xC3]);
+    let base_va = code.as_ptr() as u64;
+    let ir = X86Frontend
+        .lift_region(&code, base_va, base_va + 0x60, GuestArch::X86_64)
+        .expect("lift leaf");
+    let compiled = Arm64Backend
+        .compile(&ir, TargetCaps::detect_host())
+        .expect("compile leaf");
+    assert!(compiled.leaf_bl_offset.is_some(), "expected pure-leaf BL fast entry");
+
+    // 4-target indirect call table loop (`call qword ptr [r14 + rcx*8]` via `mov rcx, [r14+rcx*8]; call rcx`)
+    let mut tbl = [
+        base_va + 0x60, // +13
+        base_va + 0x70, // +17
+        base_va + 0x80, // +23
+        base_va + 0x90, // +29
+    ];
+    code[0x70..0x75].copy_from_slice(&[0x48, 0x8D, 0x47, 0x11, 0xC3]);
+    code[0x80..0x85].copy_from_slice(&[0x48, 0x8D, 0x47, 0x17, 0xC3]);
+    code[0x90..0x95].copy_from_slice(&[0x48, 0x8D, 0x47, 0x1D, 0xC3]);
+
+    // 0x00: mov r14, rdi                  (49 89 FE)
+    // 0x03: xor eax, eax                  (31 C0)
+    // 0x05: xor ebx, ebx                  (31 DB)
+    // 0x07: mov ecx, ebx                  (89 D9)
+    // 0x09: and ecx, 3                    (83 E1 03)
+    // 0x0C: mov rcx, [r14 + rcx*8]        (49 8B 0C CE)
+    // 0x10: mov rdi, rax                  (48 89 C7)
+    // 0x13: call rcx                      (FF D1)
+    // 0x15: inc rbx                       (48 FF C3)
+    // 0x18: cmp rbx, 400                  (48 81 FB 90 01 00 00)
+    // 0x1F: jne 0x07                      (75 E6) -> 0x21 - 26 = 0x07
+    // 0x21: ret                           (C3)
+    let loop_code: Vec<u8> = vec![
+        0x49, 0x89, 0xFE,
+        0x31, 0xC0,
+        0x31, 0xDB,
+        0x89, 0xD9,
+        0x83, 0xE1, 0x03,
+        0x49, 0x8B, 0x0C, 0xCE,
+        0x48, 0x89, 0xC7,
+        0xFF, 0xD1,
+        0x48, 0xFF, 0xC3,
+        0x48, 0x81, 0xFB, 0x90, 0x01, 0x00, 0x00,
+        0x75, 0xE6,
+        0xC3,
+    ];
+    code[..loop_code.len()].copy_from_slice(&loop_code);
+
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    let mut eng = ExecutionEngine::new(cfg);
+    let mut stack = [0u64; 16];
+    stack[12] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(base_va, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(12) } as u64;
+    st.regs[REG_RDI as usize] = tbl.as_mut_ptr() as u64;
+    eng.call_guest_fn(&code, base_va, GuestArch::X86_64, &mut st)
+        .expect("4-slot call-PIC pure leaf loop");
+    assert_eq!(st.regs[REG_RAX as usize], 100 * (13 + 17 + 23 + 29));
+    assert!(eng.pic_patches_applied >= 4, "expected all 4 targets patched in 4-slot Call-PIC, got {}", eng.pic_patches_applied);
+}
+
+#[test]
+fn test_phase66_x64_inline_arm64_thunk_trampoline_win64_and_sysv() {
+    use a2x_core::backend::x86_64::{emit_x64_arm64_thunk_trampoline, verify_x86_64_encoding};
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::runtime::{EngineConfig, X86_64Runtime};
+    use a2x_core::state::CpuState;
+
+    fn dummy_thunk(st: &mut CpuState) {
+        st.set_arm64_reg(0, 77);
+    }
+
+    for abi in [X86HostAbi::Win64, X86HostAbi::SysV] {
+        let bytes = emit_x64_arm64_thunk_trampoline(
+            dummy_thunk as *const () as usize,
+            dummy_thunk as *const () as usize,
+            abi,
+        );
+        let n = verify_x86_64_encoding(&bytes).expect("valid x64 thunk trampoline");
+        assert!(n >= 20, "expected >= 20 insns in {abi:?} trampoline, got {n}");
+    }
+
+    // Verify X86_64Runtime patches BL -> CALL rel32 trampoline for a registered native thunk.
+    let code = arm64_words_to_bytes(&[
+        0x9400_0003, // bl +12 (0x1000C)
+        0xD65F_03C0, // ret
+        0xD503_201F, // nop
+        0xD65F_03C0, // ret (thunk target)
+    ]);
+    let mut cfg = EngineConfig::default();
+    cfg.enable_inline = false;
+    cfg.count_ibc_hits = false;
+    let mut rt = X86_64Runtime::new(cfg, X86HostAbi::Win64).expect("X86_64Runtime");
+    rt.enable_inline_thunks = true;
+    rt.register_native_thunk(0x1000C, dummy_thunk);
+    let ptr = rt.compile_and_link(&code, 0x10000, 0x10000).expect("compile_and_link");
+    assert!(!ptr.is_null());
+    assert!(rt.direct_patches_applied >= 1, "expected direct CALL rel32 patch to thunk trampoline");
+}

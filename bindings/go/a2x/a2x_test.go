@@ -22,8 +22,8 @@ func TestABIv3AndThunks(t *testing.T) {
 	if d := DarwinThunkCount(); d < 45 {
 		t.Fatalf("expected >= 45 Darwin thunks, got %d", d)
 	}
-	if s := SysvThunkCount(); s < 59 {
-		t.Fatalf("expected >= 59 SysV thunks, got %d", s)
+	if s := SysvThunkCount(); s < 75 {
+		t.Fatalf("expected >= 75 SysV thunks, got %d", s)
 	}
 }
 

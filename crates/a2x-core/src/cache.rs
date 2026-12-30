@@ -1,4 +1,4 @@
-//! Persistent `.a2xcache` AOT region cache (v5) and ASLR-relocatable `.a2xbin` v2 bundle.
+//! Persistent `.a2xcache` AOT region cache (v6) and ASLR-relocatable `.a2xbin` v3 bundle.
 
 use crate::backend::{AotReloc, AotRelocKind, DirectPatchSite, PicSite};
 use crate::caps::TargetCaps;
@@ -6,8 +6,8 @@ use crate::ir::{GuestArch, SideTableEntry};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"A2XCH005";
-const BUNDLE_MAGIC: &[u8; 8] = b"A2XBIN02";
+const MAGIC: &[u8; 8] = b"A2XCH006";
+const BUNDLE_MAGIC: &[u8; 8] = b"A2XBIN03";
 
 /// Rewrite a recorded guest-VA immediate inside translated machine code for `new_base_va`.
 pub fn apply_aot_reloc(code: &mut [u8], reloc: AotReloc, new_base_va: u64) -> bool {
@@ -68,6 +68,7 @@ impl AotHostTarget {
 pub struct CachedArtifact {
     pub code: Vec<u8>,
     pub body_entry_offset: u32,
+    pub leaf_bl_offset: u32,
     pub side_table: Vec<SideTableEntry>,
     pub patch_sites: Vec<DirectPatchSite>,
     pub pic_sites: Vec<PicSite>,
@@ -276,7 +277,7 @@ impl AotCache {
 
 fn encode_artifact(a: &CachedArtifact) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        40 + a.code.len()
+        44 + a.code.len()
             + a.side_table.len() * 12
             + a.patch_sites.len() * 13
             + a.pic_sites.len() * 4
@@ -285,6 +286,7 @@ fn encode_artifact(a: &CachedArtifact) -> Vec<u8> {
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&(a.code.len() as u32).to_le_bytes());
     out.extend_from_slice(&a.body_entry_offset.to_le_bytes());
+    out.extend_from_slice(&a.leaf_bl_offset.to_le_bytes());
     out.extend_from_slice(&(a.side_table.len() as u32).to_le_bytes());
     out.extend_from_slice(&(a.patch_sites.len() as u32).to_le_bytes());
     out.extend_from_slice(&(a.pic_sites.len() as u32).to_le_bytes());
@@ -313,18 +315,19 @@ fn encode_artifact(a: &CachedArtifact) -> Vec<u8> {
 }
 
 fn decode_artifact(data: &[u8]) -> Option<CachedArtifact> {
-    if data.len() < 40 || &data[0..8] != MAGIC {
+    if data.len() < 44 || &data[0..8] != MAGIC {
         return None;
     }
     let code_len = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
     let body_entry_offset = u32::from_le_bytes(data[12..16].try_into().ok()?);
-    let st_len = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
-    let ps_len = u32::from_le_bytes(data[20..24].try_into().ok()?) as usize;
-    let pic_len = u32::from_le_bytes(data[24..28].try_into().ok()?) as usize;
-    let reloc_len = u32::from_le_bytes(data[28..32].try_into().ok()?) as usize;
-    let flags_before = u32::from_le_bytes(data[32..36].try_into().ok()?);
-    let flags_eliminated = u32::from_le_bytes(data[36..40].try_into().ok()?);
-    let need = 40usize
+    let leaf_bl_offset = u32::from_le_bytes(data[16..20].try_into().ok()?);
+    let st_len = u32::from_le_bytes(data[20..24].try_into().ok()?) as usize;
+    let ps_len = u32::from_le_bytes(data[24..28].try_into().ok()?) as usize;
+    let pic_len = u32::from_le_bytes(data[28..32].try_into().ok()?) as usize;
+    let reloc_len = u32::from_le_bytes(data[32..36].try_into().ok()?) as usize;
+    let flags_before = u32::from_le_bytes(data[36..40].try_into().ok()?);
+    let flags_eliminated = u32::from_le_bytes(data[40..44].try_into().ok()?);
+    let need = 44usize
         .checked_add(code_len)?
         .checked_add(st_len.checked_mul(12)?)?
         .checked_add(ps_len.checked_mul(13)?)?
@@ -333,9 +336,9 @@ fn decode_artifact(data: &[u8]) -> Option<CachedArtifact> {
     if data.len() != need {
         return None;
     }
-    let code = data[40..40 + code_len].to_vec();
+    let code = data[44..44 + code_len].to_vec();
     let mut side_table = Vec::with_capacity(st_len);
-    let mut off = 40 + code_len;
+    let mut off = 44 + code_len;
     for _ in 0..st_len {
         let host_offset = u32::from_le_bytes(data[off..off + 4].try_into().ok()?);
         let guest_pc = u64::from_le_bytes(data[off + 4..off + 12].try_into().ok()?);
@@ -375,6 +378,7 @@ fn decode_artifact(data: &[u8]) -> Option<CachedArtifact> {
     Some(CachedArtifact {
         code,
         body_entry_offset,
+        leaf_bl_offset,
         side_table,
         patch_sites,
         pic_sites,

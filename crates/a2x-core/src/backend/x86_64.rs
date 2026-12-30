@@ -114,6 +114,113 @@ struct X64SwitchTableEmit {
     targets: Vec<usize>,
 }
 
+/// Emit a self-contained x86_64 trampoline that invokes a `NativeThunkFn` directly from an
+/// `ARM64 -> x86_64` `CALL rel32` site (`reimsgo` Win64 / SysV) without tearing down the
+/// caller's prologue/epilogue.
+pub fn emit_x64_arm64_thunk_trampoline(
+    thunk_fn_ptr: usize,
+    helper_ptr: usize,
+    abi: X86HostAbi,
+) -> Vec<u8> {
+    let mut em = X64Emitter {
+        code: Vec::with_capacity(256),
+        side_table: Vec::new(),
+        patch_sites: Vec::new(),
+        pic_sites: Vec::new(),
+        reloc_range: None,
+        relocs: Vec::new(),
+        is_arm64: true,
+        has_avx2: false,
+        has_fma: false,
+        gpr_map: [None; 32],
+        xmm_map: [None; 32],
+        remap: RegRemapPlan::default(),
+        tso_plain_loads: 0,
+        addr_modes_fused: 0,
+        imm_shifts_emitted: 0,
+        vex_insts_emitted: 0,
+    };
+
+    for &(g, h) in &PINNED_GPRS {
+        em.mov_store_mr(Width::B64, RBP, arm64_reg_offset(g), h);
+    }
+    em.mov_store_mr(Width::B64, RBP, arm64_reg_offset(31), R15);
+    for v in 0..14u8 {
+        em.movups_store_mem(RBP, arm64_xmm_offset(v), v);
+    }
+
+    // Preserve host RSP in R12 (callee-saved in both SysV and Win64), align RSP to 16B.
+    em.mov_rr(true, R12, RSP);
+    em.emit_bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    match abi {
+        X86HostAbi::Win64 => {
+            em.sub_r64_imm32(RSP, 32);
+            em.mov_rr(true, RCX, RBP);
+            em.mov_r_imm64(RDX, thunk_fn_ptr as u64);
+        }
+        X86HostAbi::SysV => {
+            em.mov_rr(true, RDI, RBP);
+            em.mov_r_imm64(RSI, thunk_fn_ptr as u64);
+        }
+    }
+    em.mov_r_imm64(RAX, helper_ptr as u64);
+    em.emit_bytes(&[0xFF, 0xD0]); // call rax -> invoke_native_thunk_fast(state, thunk_ptr)
+    em.mov_rr(true, RSP, R12);
+
+    for &(g, h) in &PINNED_GPRS {
+        em.mov_load_rm(Width::B64, h, RBP, arm64_reg_offset(g));
+    }
+    em.mov_load_rm(Width::B64, R15, RBP, arm64_reg_offset(31));
+    for v in 0..14u8 {
+        em.movups_load_mem(v, RBP, arm64_xmm_offset(v));
+    }
+
+    // Fast return unless thunk requested EXIT_HALT (exit/abort/__stack_chk_fail).
+    em.mov_load_rm(Width::B32, RAX, RBP, OFF_EXIT_REASON as i32);
+    em.cmp_r64_imm32(RAX, crate::state::EXIT_HALT);
+    let je_slow = em.jcc_rel32_placeholder(4 /* E */);
+    em.emit_u8(0xC3); // ret (hardware x86_64 RAS!)
+
+    // slow_exit: unwind to caller's saved host SP and return EXIT_HALT.
+    let slow_off = em.code.len();
+    let rel_jne = (slow_off as isize - (je_slow as isize + 4)) as i32;
+    em.code[je_slow..je_slow + 4].copy_from_slice(&rel_jne.to_le_bytes());
+    em.mov_load_rm(Width::B64, RAX, RBP, arm64_reg_offset(30));
+    em.mov_store_mr(Width::B64, RBP, OFF_RIP as i32, RAX);
+    em.mov_r_imm32(RCX, crate::state::EXIT_HALT);
+    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_REASON as i32, RCX);
+    em.mov_r_imm32(RDX, 0);
+    em.mov_store_mr(Width::B32, RBP, OFF_EXIT_IMM as i32, RDX);
+    em.mov_load_rm(Width::B64, RSP, RBP, OFF_X64_HOST_SP as i32);
+    match abi {
+        X86HostAbi::SysV => {
+            em.add_r64_imm32(RSP, 8);
+            em.pop_r64(R15);
+            em.pop_r64(R14);
+            em.pop_r64(R13);
+            em.pop_r64(R12);
+            em.pop_r64(RBP);
+            em.pop_r64(RBX);
+        }
+        X86HostAbi::Win64 => {
+            for k in 0..10u8 {
+                em.movups_load_mem(6 + k, RSP, (k as i32) * 16);
+            }
+            em.add_r64_imm32(RSP, 168);
+            em.pop_r64(R15);
+            em.pop_r64(R14);
+            em.pop_r64(R13);
+            em.pop_r64(R12);
+            em.pop_r64(RSI);
+            em.pop_r64(RDI);
+            em.pop_r64(RBP);
+            em.pop_r64(RBX);
+        }
+    }
+    em.emit_u8(0xC3); // ret
+    em.code
+}
+
 /// Encode a 19-byte x86_64 2-slot PIC entry (`mov rcx, guest_va; cmp rax, rcx; je target_body`).
 pub fn encode_x64_pic_slot(
     slot_va: usize,
@@ -1140,6 +1247,7 @@ impl X86_64Backend {
         Ok(CompiledCode {
             code: em.code,
             body_entry_offset,
+            leaf_bl_offset: None,
             side_table: em.side_table,
             patch_sites: em.patch_sites,
             pic_sites: em.pic_sites,
