@@ -4571,7 +4571,11 @@ fn test_phase66_pure_leaf_bl_zero_load_entry_and_vtable4() {
     eng.call_guest_fn(&code, base_va, GuestArch::X86_64, &mut st)
         .expect("4-slot call-PIC pure leaf loop");
     assert_eq!(st.regs[REG_RAX as usize], 100 * (13 + 17 + 23 + 29));
-    assert!(eng.pic_patches_applied >= 4, "expected all 4 targets patched in 4-slot Call-PIC, got {}", eng.pic_patches_applied);
+    assert!(
+        (3..=4).contains(&eng.pic_patches_applied),
+        "expected 2 Call-PIC slots + 1 promote (+1 cold ret_va region slot-0), got {}",
+        eng.pic_patches_applied
+    );
 }
 
 #[test]
@@ -4611,4 +4615,148 @@ fn test_phase66_x64_inline_arm64_thunk_trampoline_win64_and_sysv() {
     let ptr = rt.compile_and_link(&code, 0x10000, 0x10000).expect("compile_and_link");
     assert!(!ptr.is_null());
     assert!(rt.direct_patches_applied >= 1, "expected direct CALL rel32 patch to thunk trampoline");
+}
+
+#[test]
+fn test_phase67_call_ibc_offset_and_polymorphic_promote() {
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::ir::GuestArch;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine, X86_64Runtime};
+    use a2x_core::state::{
+        CpuState, OFF_CALL_IBC_PTR, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA,
+    };
+
+    let s0 = CpuState::default();
+    let off = (&s0.call_ibc_ptr as *const _ as usize) - (&s0 as *const CpuState as usize);
+    assert_eq!(off, OFF_CALL_IBC_PTR as usize, "OFF_CALL_IBC_PTR mismatch");
+
+    // 4 pure-leaf targets returning rdi + {3, 5, 7, 11}, called 1000 times round-robin.
+    let base_va: u64 = 0x50000;
+    let mut code = vec![0x90u8; 256];
+    let mut tbl = [0u64; 4];
+    for (i, k) in [3u8, 5, 7, 11].into_iter().enumerate() {
+        let off = 64 + i * 16;
+        code[off..off + 5].copy_from_slice(&[0x48, 0x8D, 0x47, k, 0xC3]); // lea k(%rdi), %rax; ret
+        tbl[i] = base_va + off as u64;
+    }
+    // Loop: rax=0, rbx=0; rcx=tbl[rbx&3]; rdi=rax; call *rcx; inc rbx; cmp rbx, 1000; jne loop; ret
+    let loop_code = [
+        0x31, 0xC0,
+        0x31, 0xDB,
+        0x49, 0x89, 0xFE, // mov %rdi, %r14
+        0x89, 0xD9,
+        0x83, 0xE1, 0x03,
+        0x49, 0x8B, 0x0C, 0xCE,
+        0x48, 0x89, 0xC7,
+        0xFF, 0xD1,
+        0x48, 0xFF, 0xC3,
+        0x48, 0x81, 0xFB, 0xE8, 0x03, 0x00, 0x00, // 1000
+        0x75, 0xE6,
+        0xC3,
+    ];
+    code[..loop_code.len()].copy_from_slice(&loop_code);
+
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    let mut eng = ExecutionEngine::new(cfg);
+    let mut stack = [0u64; 16];
+    stack[12] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(base_va, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(12) } as u64;
+    st.regs[REG_RDI as usize] = tbl.as_mut_ptr() as u64;
+    eng.call_guest_fn(&code, base_va, GuestArch::X86_64, &mut st)
+        .expect("polymorphic call-PIC promote");
+    assert_eq!(st.regs[REG_RAX as usize], 250 * (3 + 5 + 7 + 11));
+    assert!(
+        (3..=4).contains(&eng.pic_patches_applied),
+        "expected 2 slots + 1 promote (+1 cold ret_va region slot-0), got {}",
+        eng.pic_patches_applied
+    );
+
+    // Verify Win64 X86_64Runtime::seed_arm64_thunk_trampolines_in_ibc populates IBC cleanly.
+    fn dummy_win64_thunk(st: &mut CpuState) {
+        st.set_arm64_reg(0, 99);
+    }
+    let mut rt_cfg = EngineConfig::default();
+    rt_cfg.count_ibc_hits = false;
+    let mut rt = X86_64Runtime::new(rt_cfg, X86HostAbi::Win64).expect("X86_64Runtime Win64");
+    rt.enable_inline_thunks = true;
+    rt.register_native_thunk(0x20000, dummy_win64_thunk);
+    rt.seed_arm64_thunk_trampolines_in_ibc();
+    let slot = ((0x20000u64 >> 2) as usize) & a2x_core::state::IBC_MASK;
+    let entry = unsafe { *rt.ibc_mut_ptr().add(slot) };
+    assert_eq!(entry.guest_rip, 0x20000);
+    assert!(!entry.host_ptr.is_null());
+}
+
+#[test]
+fn test_phase67_store_high_byte_ch_to_mem() {
+    use a2x_core::ir::GuestArch;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RCX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
+
+    // mov %ch, 2(%rdi) ; ret
+    let code = [0x88u8, 0x6F, 0x02, 0xC3];
+    let mut buf = [0xAAu8; 8];
+    let mut stack = [0u64; 8];
+    stack[4] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(0x1000, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(4) } as u64;
+    st.regs[REG_RDI as usize] = buf.as_mut_ptr() as u64;
+    st.regs[REG_RCX as usize] = 0x1122_3344_5566_7788;
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    eng.call_guest_fn(&code, 0x1000, GuestArch::X86_64, &mut st)
+        .expect("movb %ch, 2(%rdi)");
+    assert_eq!(buf[2], 0x77, "expected CH (0x77) written to [rdi+2]");
+    assert_eq!(buf[0], 0xAA);
+    assert_eq!(buf[1], 0xAA);
+    assert_eq!(buf[3], 0xAA);
+    assert_eq!(st.regs[REG_RCX as usize], 0x1122_3344_5566_7788);
+    assert_eq!(st.regs[REG_RDI as usize], buf.as_mut_ptr() as u64);
+}
+
+#[test]
+fn test_phase67_cbz_fusion_preserves_live_flags_for_three_way_branch() {
+    use a2x_core::ir::GuestArch;
+    use a2x_core::opt::optimize_region_full;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
+
+    // test %edi, %edi ; je eq ; jns pos ; mov $-1, %eax ; ret ; eq: xor %eax, %eax ; ret ; pos: mov $1, %eax ; ret
+    let code = [
+        0x85, 0xFF,                         // 0: test %edi, %edi
+        0x74, 0x08,                         // 2: je +8 (12)
+        0x79, 0x09,                         // 4: jns +9 (15)
+        0xB8, 0xFF, 0xFF, 0xFF, 0xFF,       // 6: mov $-1, %eax
+        0xC3,                               // 11: ret
+        0x31, 0xC0,                         // 12: xor %eax, %eax
+        0xC3,                               // 14: ret
+        0xB8, 0x01, 0x00, 0x00, 0x00,       // 15: mov $1, %eax
+        0xC3,                               // 20: ret
+    ];
+
+    let eng = ExecutionEngine::new(EngineConfig::default());
+    let mut ir = eng
+        .lift(&code, 0x1000, 0x1000, GuestArch::X86_64)
+        .expect("lift three-way branch");
+    let stats = optimize_region_full(&mut ir, true, true, false);
+    assert_eq!(
+        stats.cbz_fused, 0,
+        "must not fuse TEST/JE into CBZ when fallthrough JNS reads SF"
+    );
+
+    let mut eng = ExecutionEngine::new(EngineConfig {
+        enable_dfe: true,
+        ..EngineConfig::default()
+    });
+    for (input, expected) in [(-5i32, -1i32), (0i32, 0i32), (5i32, 1i32)] {
+        let mut stack = [0u64; 8];
+        stack[4] = SENTINEL_RETURN_VA;
+        let mut st = CpuState::new(0x1000, false);
+        st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(4) } as u64;
+        st.regs[REG_RDI as usize] = input as u32 as u64;
+        eng.call_guest_fn(&code, 0x1000, GuestArch::X86_64, &mut st)
+            .expect("run three-way branch");
+        assert_eq!(st.regs[REG_RAX as usize] as u32 as i32, expected, "input={input}");
+    }
 }

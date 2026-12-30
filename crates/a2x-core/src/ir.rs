@@ -810,6 +810,12 @@ pub enum IrInst {
         delta: i16,
         width: Width,
     },
+    /// Store high byte (bits 8..15) of x86 legacy GPR (`AH`/`CH`/`DH`/`BH`) to memory.
+    StoreHighByte {
+        addr: MemAddr,
+        src_base: u8,
+        order: MemOrder,
+    },
     Madd {
         dst: u8,
         mul_lhs: u8,

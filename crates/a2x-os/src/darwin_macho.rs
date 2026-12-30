@@ -7,11 +7,9 @@ use a2x_core::runtime::EngineConfig;
 use a2x_core::runtime::ExecutionEngine;
 use a2x_core::runtime::X86_64Runtime;
 use a2x_core::backend::X86HostAbi;
-use a2x_core::state::{
-    CpuState, EXIT_BRANCH, EXIT_HALT, EXIT_RETURN, SENTINEL_RETURN_VA,
-};
 #[cfg(not(target_arch = "x86_64"))]
-use a2x_core::state::{REG_RDI, REG_RSP};
+use a2x_core::state::{EXIT_BRANCH, EXIT_HALT, EXIT_RETURN, REG_RDI, REG_RSP};
+use a2x_core::state::{CpuState, SENTINEL_RETURN_VA};
 use a2x_thunk::darwin_arm64::{DARWIN_FAKE_STDERR, DARWIN_FAKE_STDOUT};
 use std::collections::HashMap;
 

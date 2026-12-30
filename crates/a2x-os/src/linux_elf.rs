@@ -2,9 +2,11 @@
 
 use a2x_core::ir::GuestArch;
 use a2x_core::runtime::SyscallHandler;
+#[cfg(unix)]
+use a2x_core::state::{REG_R8, REG_R9, REG_R10};
 use a2x_core::state::{
-    CpuState, REG_R10, REG_R8, REG_R9, REG_RAX, REG_RBX, REG_RCX, REG_RDI, REG_RDX, REG_RSI,
-    SENTINEL_RETURN_VA, SENTINEL_RETURN_VA_32,
+    CpuState, REG_RAX, REG_RBX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, SENTINEL_RETURN_VA,
+    SENTINEL_RETURN_VA_32,
 };
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -59,6 +61,7 @@ pub struct LoadedElf {
 pub struct MappedGuestBuf {
     ptr: *mut u8,
     len: usize,
+    #[cfg(unix)]
     mmap_len: usize,
 }
 
@@ -115,6 +118,7 @@ impl MappedGuestBuf {
         Self {
             ptr,
             len,
+            #[cfg(unix)]
             mmap_len: 0,
         }
     }
@@ -835,66 +839,128 @@ impl SyscallHandler for LinuxSyscallHandler {
             }
             9 => {
                 // mmap(addr, len, prot, flags, fd, off)
-                extern "C" {
-                    fn mmap(
-                        addr: *mut u8,
-                        len: usize,
-                        prot: i32,
-                        flags: i32,
-                        fd: i32,
-                        off: i64,
-                    ) -> *mut u8;
-                }
-                let addr = state.regs[REG_RDI as usize] as *mut u8;
-                let len = state.regs[REG_RSI as usize] as usize;
-                let prot = state.regs[REG_RDX as usize] as i32;
-                let flags = state.regs[REG_R10 as usize] as i32;
-                let fd = state.regs[REG_R8 as usize] as i32;
-                let off = state.regs[REG_R9 as usize] as i64;
-                let host_flags = if cfg!(target_os = "macos") {
-                    let mut f = flags & 0x0013; // MAP_SHARED | MAP_PRIVATE | MAP_FIXED
-                    if (flags & 0x20) != 0 {
-                        f |= 0x1000; // macOS MAP_ANON
+                #[cfg(unix)]
+                {
+                    extern "C" {
+                        fn mmap(
+                            addr: *mut u8,
+                            len: usize,
+                            prot: i32,
+                            flags: i32,
+                            fd: i32,
+                            off: i64,
+                        ) -> *mut u8;
                     }
-                    f
-                } else {
-                    flags
-                };
-                let p = unsafe { mmap(addr, len, prot, host_flags, fd, off) };
-                if (p as isize) == -1 {
-                    state.regs[REG_RAX as usize] = (-12i64) as u64; // -ENOMEM
-                } else {
-                    state.regs[REG_RAX as usize] = p as u64;
+                    let addr = state.regs[REG_RDI as usize] as *mut u8;
+                    let len = state.regs[REG_RSI as usize] as usize;
+                    let prot = state.regs[REG_RDX as usize] as i32;
+                    let flags = state.regs[REG_R10 as usize] as i32;
+                    let fd = state.regs[REG_R8 as usize] as i32;
+                    let off = state.regs[REG_R9 as usize] as i64;
+                    let host_flags = if cfg!(target_os = "macos") {
+                        let mut f = flags & 0x0013; // MAP_SHARED | MAP_PRIVATE | MAP_FIXED
+                        if (flags & 0x20) != 0 {
+                            f |= 0x1000; // macOS MAP_ANON
+                        }
+                        f
+                    } else {
+                        flags
+                    };
+                    let p = unsafe { mmap(addr, len, prot, host_flags, fd, off) };
+                    if (p as isize) == -1 {
+                        state.regs[REG_RAX as usize] = (-12i64) as u64; // -ENOMEM
+                    } else {
+                        state.regs[REG_RAX as usize] = p as u64;
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    extern "system" {
+                        fn VirtualAlloc(
+                            lp_address: *mut u8,
+                            dw_size: usize,
+                            fl_allocation_type: u32,
+                            fl_protect: u32,
+                        ) -> *mut u8;
+                    }
+                    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+                    const PAGE_READWRITE: u32 = 0x04;
+                    let len = state.regs[REG_RSI as usize] as usize;
+                    let p = unsafe {
+                        VirtualAlloc(std::ptr::null_mut(), len.max(4096), MEM_COMMIT_RESERVE, PAGE_READWRITE)
+                    };
+                    state.regs[REG_RAX as usize] = if p.is_null() {
+                        (-12i64) as u64 // -ENOMEM
+                    } else {
+                        p as u64
+                    };
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    state.regs[REG_RAX as usize] = (-38i64) as u64; // -ENOSYS
                 }
                 Ok(true)
             }
             10 => {
                 // mprotect(addr, len, prot)
-                extern "C" {
-                    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+                #[cfg(unix)]
+                {
+                    extern "C" {
+                        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+                    }
+                    let r = unsafe {
+                        mprotect(
+                            state.regs[REG_RDI as usize] as *mut u8,
+                            state.regs[REG_RSI as usize] as usize,
+                            state.regs[REG_RDX as usize] as i32,
+                        )
+                    };
+                    state.regs[REG_RAX as usize] = r as i64 as u64;
                 }
-                let r = unsafe {
-                    mprotect(
-                        state.regs[REG_RDI as usize] as *mut u8,
-                        state.regs[REG_RSI as usize] as usize,
-                        state.regs[REG_RDX as usize] as i32,
-                    )
-                };
-                state.regs[REG_RAX as usize] = r as i64 as u64;
+                #[cfg(windows)]
+                {
+                    state.regs[REG_RAX as usize] = 0;
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    state.regs[REG_RAX as usize] = (-38i64) as u64; // -ENOSYS
+                }
                 Ok(true)
             }
             11 => {
                 // munmap(addr, len)
-                extern "C" {
-                    fn munmap(addr: *mut u8, len: usize) -> i32;
+                #[cfg(unix)]
+                {
+                    extern "C" {
+                        fn munmap(addr: *mut u8, len: usize) -> i32;
+                    }
+                    let r = unsafe {
+                        munmap(
+                            state.regs[REG_RDI as usize] as *mut u8,
+                            state.regs[REG_RSI as usize] as usize,
+                        )
+                    };
+                    state.regs[REG_RAX as usize] = r as i64 as u64;
                 }
-                let r = unsafe {
-                    munmap(
-                        state.regs[REG_RDI as usize] as *mut u8,
-                        state.regs[REG_RSI as usize] as usize,
-                    )
-                };
-                state.regs[REG_RAX as usize] = r as i64 as u64;
+                #[cfg(windows)]
+                {
+                    extern "system" {
+                        fn VirtualFree(
+                            lp_address: *mut u8,
+                            dw_size: usize,
+                            dw_free_type: u32,
+                        ) -> i32;
+                    }
+                    const MEM_RELEASE: u32 = 0x8000;
+                    let ok = unsafe {
+                        VirtualFree(state.regs[REG_RDI as usize] as *mut u8, 0, MEM_RELEASE)
+                    };
+                    state.regs[REG_RAX as usize] = if ok != 0 { 0 } else { (-22i64) as u64 };
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    state.regs[REG_RAX as usize] = (-38i64) as u64; // -ENOSYS
+                }
                 Ok(true)
             }
             12 => {
@@ -1044,10 +1110,30 @@ impl SyscallHandler for LinuxSyscallHandler {
                 let buf = state.regs[REG_RDI as usize] as *mut u8;
                 let len = state.regs[REG_RSI as usize] as usize;
                 let mut filled = 0usize;
-                if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-                    use std::io::Read;
+                if !buf.is_null() && len > 0 {
                     let slice = unsafe { std::slice::from_raw_parts_mut(buf, len) };
-                    filled = f.read(slice).unwrap_or(0);
+                    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                        use std::io::Read;
+                        filled = f.read(slice).unwrap_or(0);
+                    }
+                    if filled < len {
+                        // Portable SplitMix64 fallback (e.g. Windows host without /dev/urandom).
+                        let mut z = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64
+                            ^ (buf as usize as u64);
+                        for chunk in slice[filled..].chunks_mut(8) {
+                            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                            let mut x = z;
+                            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                            x ^= x >> 31;
+                            let bytes = x.to_le_bytes();
+                            chunk.copy_from_slice(&bytes[..chunk.len()]);
+                        }
+                        filled = len;
+                    }
                 }
                 state.regs[REG_RAX as usize] = filled as u64;
                 Ok(true)

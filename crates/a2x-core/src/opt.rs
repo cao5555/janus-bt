@@ -477,6 +477,7 @@ fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
         | IrInst::Lea { .. }
         | IrInst::Load { .. }
         | IrInst::Store { .. }
+        | IrInst::StoreHighByte { .. }
         | IrInst::LoadPostIdx { .. }
         | IrInst::StorePostIdx { .. }
         | IrInst::Alu { .. }
@@ -1432,6 +1433,7 @@ fn unroll_counted_ne_loops(region: &mut IrRegion, stats: &mut OptStats) -> usize
             if matches!(
                 inst,
                 IrInst::Store { .. }
+                    | IrInst::StoreHighByte { .. }
                     | IrInst::StorePostIdx { .. }
                     | IrInst::AluMem { .. }
                     | IrInst::XmmStore { .. }
@@ -2124,6 +2126,7 @@ fn fuse_vec_sum_u64_loops(region: &mut IrRegion) -> usize {
 }
 
 fn fuse_cbz_branches(region: &mut IrRegion) -> usize {
+    let live_in = compute_flags_live_in(region);
     let mut fused = 0;
     for bb in &mut region.blocks {
         let (cc, target, fallthrough) = match bb.term {
@@ -2134,6 +2137,10 @@ fn fuse_cbz_branches(region: &mut IrRegion) -> usize {
             } => (cc, target, fallthrough),
             _ => continue,
         };
+        // Only fuse when neither successor reads the flags set by TEST (e.g., `test; je; jns`).
+        if live_in[target] || live_in[fallthrough] {
+            continue;
+        }
         // Find last non-GuestPc instruction.
         let mut pos = bb.insts.len();
         while pos > 0 {
@@ -2490,6 +2497,10 @@ fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
             addr.base.map_or(0, bit) | addr.index.map_or(0, bit) | op_r(src),
             0,
         ),
+        IrInst::StoreHighByte { addr, src_base, .. } => (
+            addr.base.map_or(0, bit) | addr.index.map_or(0, bit) | bit(*src_base),
+            0,
+        ),
         IrInst::Cmp { lhs, rhs, .. } | IrInst::Test { lhs, rhs, .. } => (bit(*lhs) | op_r(rhs), 0),
         IrInst::Madd { dst, mul_lhs, mul_rhs, addend, .. } => {
             (bit(*mul_lhs) | bit(*mul_rhs) | bit(*addend), bit(*dst))
@@ -2656,7 +2667,7 @@ fn fuse_shifted_alu_in_block(insts: &mut Vec<IrInst>) {
     }
 }
 
-fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
+fn compute_flags_live_in(region: &IrRegion) -> Vec<bool> {
     let n = region.blocks.len();
     let mut live_in = vec![false; n];
 
@@ -2720,6 +2731,12 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             }
         }
     }
+    live_in
+}
+
+fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
+    let n = region.blocks.len();
+    let live_in = compute_flags_live_in(region);
 
     let mut before = 0;
     let mut eliminated = 0;

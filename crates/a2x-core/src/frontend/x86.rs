@@ -1339,6 +1339,16 @@ fn lift_mov(inst: &Instruction, insts: &mut Vec<IrInst>) -> Result<(), String> {
         }
         (OpKind::Memory, _) => {
             let addr = extract_mem_addr(inst)?;
+            if k1 == OpKind::Register {
+                if let Some(src_base) = high_byte_base_reg(inst.op_register(1)) {
+                    insts.push(IrInst::StoreHighByte {
+                        addr,
+                        src_base,
+                        order: MemOrder::Tso,
+                    });
+                    return Ok(());
+                }
+            }
             let width = mem_width(inst);
             let src = extract_operand(inst, 1, width)?;
             insts.push(IrInst::Store {

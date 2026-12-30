@@ -214,6 +214,7 @@ pub struct ExecutionEngine {
     thunk_trampolines: HashMap<usize, *const u8>,
     fast_trampolines: HashMap<FastThunkKind, *const u8>,
     ibc: Box<[IbcEntry; IBC_SIZE]>,
+    call_ibc: Box<[IbcEntry; IBC_SIZE]>,
     pub direct_patches_applied: usize,
     pub pic_patches_applied: usize,
     pub native_thunk_hits: usize,
@@ -223,6 +224,7 @@ pub struct ExecutionEngine {
 impl ExecutionEngine {
     pub fn new(config: EngineConfig) -> Self {
         let ibc = Box::new([IbcEntry::default(); IBC_SIZE]);
+        let call_ibc = Box::new([IbcEntry::default(); IBC_SIZE]);
         Self {
             config,
             arena: None,
@@ -233,6 +235,7 @@ impl ExecutionEngine {
             thunk_trampolines: HashMap::new(),
             fast_trampolines: HashMap::new(),
             ibc,
+            call_ibc,
             direct_patches_applied: 0,
             pic_patches_applied: 0,
             native_thunk_hits: 0,
@@ -260,6 +263,9 @@ impl ExecutionEngine {
 
     pub fn reset_ibc(&mut self) {
         for e in self.ibc.iter_mut() {
+            *e = IbcEntry::default();
+        }
+        for e in self.call_ibc.iter_mut() {
             *e = IbcEntry::default();
         }
         self.regions.clear();
@@ -572,10 +578,12 @@ impl ExecutionEngine {
         for (va, thunk) in entries {
             if let Ok(tramp_ptr) = self.ensure_arm64_thunk_trampoline_for_va(va, thunk) {
                 let slot = ((va >> 2) as usize) & IBC_MASK;
-                self.ibc[slot] = IbcEntry {
+                let entry = IbcEntry {
                     guest_rip: va,
                     host_ptr: tramp_ptr,
                 };
+                self.ibc[slot] = entry;
+                self.call_ibc[slot] = entry;
             }
         }
     }
@@ -824,6 +832,15 @@ impl ExecutionEngine {
                     guest_rip: new_va,
                     host_ptr: body_ptr,
                 };
+                let call_body_ptr = if art.leaf_bl_offset != 0 {
+                    unsafe { host_ptr.add(art.leaf_bl_offset as usize) }
+                } else {
+                    body_ptr
+                };
+                self.call_ibc[slot] = IbcEntry {
+                    guest_rip: new_va,
+                    host_ptr: call_body_ptr,
+                };
             }
             let mut side_table = art.side_table.clone();
             let mut patch_sites = art.patch_sites.clone();
@@ -947,6 +964,10 @@ impl ExecutionEngine {
             self.ibc[slot] = IbcEntry {
                 guest_rip: entry_va,
                 host_ptr: new_body,
+            };
+            self.call_ibc[slot] = IbcEntry {
+                guest_rip: entry_va,
+                host_ptr: new_call_body,
             };
 
             // Back-patch any earlier sites waiting for `entry_va`.
@@ -1103,6 +1124,11 @@ impl ExecutionEngine {
         } else {
             ptr::null_mut()
         };
+        state.call_ibc_ptr = if self.config.enable_ibc {
+            self.call_ibc.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        };
 
         let max_steps = if self.config.enable_ibc {
             2_000_000usize
@@ -1153,8 +1179,10 @@ impl ExecutionEngine {
                     if state.rip == sentinel {
                         return Ok(());
                     }
+                    const PIC_PROMOTE_CALL_IMM: u32 = 0x300;
                     let slot_ptr = state.pic_site_ptr as *const u8;
-                    let is_call = (state.exit_imm & 0x100) != 0;
+                    let exit_imm = state.exit_imm;
+                    let is_call = (exit_imm & 0x100) != 0;
                     state.pic_site_ptr = 0;
                     let thunk_opt = self.native_thunks.get(&state.rip).copied();
                     let target_body = if let Some(thunk) = thunk_opt {
@@ -1173,7 +1201,13 @@ impl ExecutionEngine {
                     };
                     if let Some(arena) = self.arena.as_ref() {
                         if !slot_ptr.is_null() {
-                            if Self::patch_arm64_pic_slot(
+                            if exit_imm == PIC_PROMOTE_CALL_IMM {
+                                if arena.contains(slot_ptr) {
+                                    // Promote polymorphic 2-slot Call-PIC directly to O(1) call_ibc_probe (+15 words = +60B).
+                                    arena.patch_u32(slot_ptr, 0x1400_000Fu32);
+                                    self.pic_patches_applied += 1;
+                                }
+                            } else if Self::patch_arm64_pic_slot(
                                 arena,
                                 slot_ptr,
                                 state.rip,
@@ -1299,6 +1333,23 @@ impl X86_64Runtime {
         let ptr = self.arena.alloc_code(&code)?;
         self.thunk_trampolines.insert(key, ptr);
         Ok(ptr)
+    }
+
+    pub fn seed_arm64_thunk_trampolines_in_ibc(&mut self) {
+        if !self.enable_inline_thunks || !self.config.enable_ibc || self.native_thunks.is_empty() {
+            return;
+        }
+        let entries: Vec<(u64, NativeThunkFn)> =
+            self.native_thunks.iter().map(|(&va, &t)| (va, t)).collect();
+        for (va, thunk) in entries {
+            if let Ok(tramp_ptr) = self.ensure_x64_thunk_trampoline(thunk) {
+                let slot = ((va >> 2) as usize) & IBC_MASK;
+                self.ibc[slot] = IbcEntry {
+                    guest_rip: va,
+                    host_ptr: tramp_ptr,
+                };
+            }
+        }
     }
 
     pub fn patch_x64_branch_if_in_range(
@@ -1654,9 +1705,7 @@ impl X86_64Runtime {
         base_va: u64,
         state: &mut CpuState,
     ) -> Result<(), String> {
-        if arch == GuestArch::X86_64 && self.config.enable_ibc && !self.native_thunks.is_empty() {
-            self.seed_x64_thunk_trampolines_in_ibc();
-        }
+        self.seed_arm64_thunk_trampolines_in_ibc();
         state.ibc_ptr = if self.config.enable_ibc {
             self.ibc.as_mut_ptr()
         } else {
@@ -1698,12 +1747,16 @@ impl X86_64Runtime {
                     }
                     let slot_ptr = state.pic_site_ptr as *const u8;
                     state.pic_site_ptr = 0;
-                    let is_thunk = self.native_thunks.contains_key(&state.rip);
-                    let target_body = if !is_thunk {
+                    let thunk_opt = self.native_thunks.get(&state.rip).copied();
+                    let target_body = if let Some(thunk) = thunk_opt {
+                        if self.enable_inline_thunks {
+                            Some(self.ensure_x64_thunk_trampoline(thunk)?)
+                        } else {
+                            None
+                        }
+                    } else {
                         let _ = self.compile_and_link(code, base_va, state.rip)?;
                         self.regions.get(&state.rip).map(|r| r.body_ptr())
-                    } else {
-                        None
                     };
                     if !slot_ptr.is_null()
                         && self.patch_x64_pic_slot_or_skip(slot_ptr, state.rip, target_body)

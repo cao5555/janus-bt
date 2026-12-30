@@ -690,6 +690,12 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             };
             e.pipe = Pipe::Store;
         }
+        IrInst::StoreHighByte { addr, src_base, .. } => {
+            e.gpr_read |= addr_gpr_reads(addr) | gpr_bit(src_base);
+            e.mem_write = true;
+            e.mem_slot = simple_slot(addr, 1);
+            e.pipe = Pipe::Store;
+        }
         IrInst::LoadPostIdx { dst, base, .. } => {
             e.gpr_read |= gpr_bit(base);
             e.mem_read = true;

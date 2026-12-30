@@ -21,9 +21,9 @@ use crate::ir::{
     SegBase, SideTableEntry, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
 };
 use crate::state::{
-    EXIT_BRANCH, EXIT_INT, EXIT_PIC_MISS, EXIT_RETURN, EXIT_SYSCALL, OFF_EXIT_IMM,
-    OFF_EXIT_REASON, OFF_FS_BASE, OFF_GS_BASE, OFF_IBC_HITS, OFF_IBC_PTR, OFF_PIC_SITE_PTR,
-    OFF_RIP, OFF_XMM, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP,
+    EXIT_BRANCH, EXIT_INT, EXIT_PIC_MISS, EXIT_RETURN, EXIT_SYSCALL, OFF_CALL_IBC_PTR,
+    OFF_EXIT_IMM, OFF_EXIT_REASON, OFF_FS_BASE, OFF_GS_BASE, OFF_IBC_HITS, OFF_IBC_PTR,
+    OFF_PIC_SITE_PTR, OFF_RIP, OFF_XMM, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP,
 };
 
 const SCR0: u32 = 16;
@@ -59,6 +59,7 @@ struct PicColdStub {
     slot_word_idx: usize,
     slot_num: u32,
     is_call: bool,
+    promote_slot0_word_idx: Option<usize>,
 }
 
 /// Emit a minimal-spill, direct-ABI ARM64 trampoline for hot SysV x86_64 standard C/`libm` thunks.
@@ -2607,6 +2608,14 @@ impl Arm64Backend {
                         let val_reg = em.load_operand(SCR1, src, width, order, caps);
                         em.emit_store_mem(val_reg, addr, width, order, caps);
                     }
+                    IrInst::StoreHighByte {
+                        addr,
+                        src_base,
+                        order,
+                    } => {
+                        em.emit(ubfm(false, SCR1, src_base as u32, 8, 15));
+                        em.emit_store_mem(SCR1, addr, Width::B8, order, caps);
+                    }
                     IrInst::LoadPostIdx {
                         dst,
                         base,
@@ -4272,6 +4281,7 @@ impl Arm64Backend {
                                 slot_word_idx: s_wi,
                                 slot_num,
                                 is_call: false,
+                                promote_slot0_word_idx: None,
                             });
                         }
                     }
@@ -4285,7 +4295,7 @@ impl Arm64Backend {
                     });
                     em.emit(ubfx64(SCR2, SCR0, 2, 14));
                     em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4));
-                    em.emit(ldr_uimm(Width::B64, SCR2, SCR1, 0));
+                    em.emit(ldp_off(SCR2, SCR1, SCR1, 0));
                     em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
                     let wi_miss = em.words.len();
                     em.emit(0x5400_0000); // b.ne ibc_miss
@@ -4298,7 +4308,6 @@ impl Arm64Backend {
                         em.emit(add_imm12(true, false, SCR2, SCR2, 1));
                         em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
                     }
-                    em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8));
                     em.emit(br_reg(SCR1));
                 }
                 Terminator::SwitchTable {
@@ -4351,11 +4360,12 @@ impl Arm64Backend {
                         -(ptr_w.bytes() as i16),
                     ));
                     if opts.enable_pic {
+                        let slot0_wi = em.words.len();
                         em.pic_sites.push(PicSite {
-                            host_offset: (em.words.len() * 4) as u32,
+                            host_offset: (slot0_wi * 4) as u32,
                         });
-                        // 4-slot call-PIC (7 words = 28B each: slot + B fallthrough).
-                        for slot_num in 0..4u32 {
+                        // 2-slot call-PIC (7 words = 28B each) + 1-word promote trigger -> O(1) call_ibc.
+                        for slot_num in 0..2u32 {
                             let s_wi = em.words.len();
                             em.emit(0x1400_0000); // B cold_pic_stub
                             for _ in 0..5 {
@@ -4373,11 +4383,21 @@ impl Arm64Backend {
                                 slot_word_idx: s_wi,
                                 slot_num,
                                 is_call: true,
+                                promote_slot0_word_idx: None,
                             });
                         }
+                        let promote_wi = em.words.len();
+                        em.emit(0x1400_0000); // B promote_cold_stub
+                        pic_cold_stubs.push(PicColdStub {
+                            slot_word_idx: promote_wi,
+                            slot_num: 2,
+                            is_call: true,
+                            promote_slot0_word_idx: Some(slot0_wi),
+                        });
+                        debug_assert_eq!(em.words.len(), slot0_wi + 15);
                     }
-                    // Per-site inline 16K IBC probe ending in `BLR X17` to pair with hardware `RET`.
-                    em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_IBC_PTR));
+                    // Per-site inline 16K Call-IBC probe (`leaf_bl_offset` / `call_body_ptr`) ending in `BLR X17`.
+                    em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_CALL_IBC_PTR));
                     let wi_null = em.words.len();
                     em.emit(0xB400_0000);
                     ibc_miss_fixups.push(LabelFixup {
@@ -4386,7 +4406,7 @@ impl Arm64Backend {
                     });
                     em.emit(ubfx64(SCR2, SCR0, 2, 14));
                     em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4));
-                    em.emit(ldr_uimm(Width::B64, SCR2, SCR1, 0));
+                    em.emit(ldp_off(SCR2, SCR1, SCR1, 0));
                     em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
                     let wi_miss = em.words.len();
                     em.emit(0x5400_0000);
@@ -4399,7 +4419,6 @@ impl Arm64Backend {
                         em.emit(add_imm12(true, false, SCR2, SCR2, 1));
                         em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
                     }
-                    em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8));
                     em.emit(0xD63F_0000 | (SCR1 << 5)); // BLR X17
                     if fallthrough != idx + 1 {
                         let wf = em.words.len();
@@ -4429,10 +4448,12 @@ impl Arm64Backend {
                         -(ptr_w.bytes() as i16),
                     ));
                     if opts.enable_pic {
+                        let slot0_wi = em.words.len();
                         em.pic_sites.push(PicSite {
-                            host_offset: (em.words.len() * 4) as u32,
+                            host_offset: (slot0_wi * 4) as u32,
                         });
-                        for slot_num in 0..4u32 {
+                        // 2-slot call-PIC (7 words = 28B each) + 1-word promote trigger -> O(1) call_ibc.
+                        for slot_num in 0..2u32 {
                             let s_wi = em.words.len();
                             em.emit(0x1400_0000);
                             for _ in 0..5 {
@@ -4450,10 +4471,20 @@ impl Arm64Backend {
                                 slot_word_idx: s_wi,
                                 slot_num,
                                 is_call: true,
+                                promote_slot0_word_idx: None,
                             });
                         }
+                        let promote_wi = em.words.len();
+                        em.emit(0x1400_0000); // B promote_cold_stub
+                        pic_cold_stubs.push(PicColdStub {
+                            slot_word_idx: promote_wi,
+                            slot_num: 2,
+                            is_call: true,
+                            promote_slot0_word_idx: Some(slot0_wi),
+                        });
+                        debug_assert_eq!(em.words.len(), slot0_wi + 15);
                     }
-                    em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_IBC_PTR));
+                    em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_CALL_IBC_PTR));
                     let wi_null = em.words.len();
                     em.emit(0xB400_0000);
                     ibc_miss_fixups.push(LabelFixup {
@@ -4462,7 +4493,7 @@ impl Arm64Backend {
                     });
                     em.emit(ubfx64(SCR2, SCR0, 2, 14));
                     em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4));
-                    em.emit(ldr_uimm(Width::B64, SCR2, SCR1, 0));
+                    em.emit(ldp_off(SCR2, SCR1, SCR1, 0));
                     em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
                     let wi_miss = em.words.len();
                     em.emit(0x5400_0000);
@@ -4475,7 +4506,6 @@ impl Arm64Backend {
                         em.emit(add_imm12(true, false, SCR2, SCR2, 1));
                         em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
                     }
-                    em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8));
                     em.emit(0xD63F_0000 | (SCR1 << 5)); // BLR X17
                     if fallthrough != idx + 1 {
                         let wf = em.words.len();
@@ -4509,6 +4539,7 @@ impl Arm64Backend {
                                 slot_word_idx: s_wi,
                                 slot_num,
                                 is_call: false,
+                                promote_slot0_word_idx: None,
                             });
                         }
                         // Per-site inline IBC probe for megamorphic indirect mem-branches.
@@ -4521,7 +4552,7 @@ impl Arm64Backend {
                         });
                         em.emit(ubfx64(SCR2, SCR0, 2, 14));
                         em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4));
-                        em.emit(ldr_uimm(Width::B64, SCR2, SCR1, 0));
+                        em.emit(ldp_off(SCR2, SCR1, SCR1, 0));
                         em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
                         let wi_miss = em.words.len();
                         em.emit(0x5400_0000); // b.ne ibc_miss
@@ -4534,7 +4565,6 @@ impl Arm64Backend {
                             em.emit(add_imm12(true, false, SCR2, SCR2, 1));
                             em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
                         }
-                        em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8));
                         em.emit(br_reg(SCR1));
                     } else {
                         let wi = em.words.len();
@@ -4616,14 +4646,15 @@ impl Arm64Backend {
                 encode_branch(FixupKind::B, slow_stub_off as isize - stub.wi_patch as isize);
         }
 
-        // --- Unpatched 2-Slot PIC Cold Stubs ---
+        // --- Unpatched PIC Cold Stubs & Call-PIC Polymorphic Promote Stubs ---
         for stub in pic_cold_stubs {
             let stub_off = em.words.len();
             em.words[stub.slot_word_idx] = encode_branch(
                 FixupKind::B,
                 stub_off as isize - stub.slot_word_idx as isize,
             );
-            let byte_off = (stub.slot_word_idx as isize - stub_off as isize) * 4;
+            let target_adr_wi = stub.promote_slot0_word_idx.unwrap_or(stub.slot_word_idx);
+            let byte_off = (target_adr_wi as isize - stub_off as isize) * 4;
             debug_assert!((-1_048_576..=1_048_575).contains(&byte_off));
             let imm = byte_off as u32;
             let immlo = imm & 3;
@@ -4631,7 +4662,12 @@ impl Arm64Backend {
             em.emit(0x1000_0000 | (immlo << 29) | (immhi << 5) | SCR2); // ADR X20, slot_start
             em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_PIC_SITE_PTR));
             em.emit_mov_imm32(SCR1, EXIT_PIC_MISS);
-            em.emit_mov_imm32(SCR2, stub.slot_num | ((stub.is_call as u32) << 8));
+            let exit_imm = if stub.promote_slot0_word_idx.is_some() {
+                0x300
+            } else {
+                stub.slot_num | ((stub.is_call as u32) << 8)
+            };
+            em.emit_mov_imm32(SCR2, exit_imm);
             let wi_epi = em.words.len();
             em.emit(0x1400_0000);
             epi_fixups.push(LabelFixup {
@@ -4652,7 +4688,7 @@ impl Arm64Backend {
         em.emit(0xB400_0000); // cbz X17, ibc_miss
         em.emit(ubfx64(SCR2, SCR0, 2, 14)); // slot = (rip >> 2) & 0x3FFF (16K IBC)
         em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4)); // entry = ibc + slot * 16
-        em.emit(ldr_uimm(Width::B64, SCR2, SCR1, 0)); // entry.guest_rip
+        em.emit(ldp_off(SCR2, SCR1, SCR1, 0)); // entry.guest_rip, entry.host_ptr
         em.emit(sub_reg(true, true, XZR, SCR2, SCR0)); // cmp entry.guest_rip, target
         let wi_miss_ibc = em.words.len();
         em.emit(0x5400_0000); // b.ne ibc_miss
@@ -4662,7 +4698,6 @@ impl Arm64Backend {
             em.emit(add_imm12(true, false, SCR2, SCR2, 1));
             em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
         }
-        em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8)); // entry.host_ptr
         em.emit(br_reg(SCR1));
 
         let ibc_miss_off = em.words.len();

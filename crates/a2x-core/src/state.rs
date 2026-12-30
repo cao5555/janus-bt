@@ -80,6 +80,7 @@ impl Default for IbcEntry {
 /// - `848..856` : `x64_host_sp` (host RSP anchor for x86_64 shadow-RAS unwind)
 /// - `856..864` : `pic_site_ptr` (address of cold 2-slot PIC slot to patch on `EXIT_PIC_MISS`)
 /// - `864..872` : `native_thunk_hits` (inline ARM64 trampoline hit counter folded by runtime)
+/// - `872..880` : `call_ibc_ptr` (16K Call-IBC table storing `call_body_ptr` / `leaf_bl_offset`)
 #[repr(C, align(16))]
 #[derive(Debug, Clone)]
 pub struct CpuState {
@@ -102,6 +103,7 @@ pub struct CpuState {
     pub x64_host_sp: u64,
     pub pic_site_ptr: u64,
     pub native_thunk_hits: u64,
+    pub call_ibc_ptr: *mut IbcEntry,
 }
 
 impl Default for CpuState {
@@ -126,6 +128,7 @@ impl Default for CpuState {
             x64_host_sp: 0,
             pic_site_ptr: 0,
             native_thunk_hits: 0,
+            call_ibc_ptr: ptr::null_mut(),
         }
     }
 }
@@ -209,3 +212,4 @@ pub const OFF_TPIDRRO_EL0: u32 = 840;
 pub const OFF_X64_HOST_SP: u32 = 848;
 pub const OFF_PIC_SITE_PTR: u32 = 856;
 pub const OFF_NATIVE_THUNK_HITS: u32 = 864;
+pub const OFF_CALL_IBC_PTR: u32 = 872;

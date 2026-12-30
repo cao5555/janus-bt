@@ -364,6 +364,10 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
                     tally_addr(addr, &mut gpr_uses, &mut gpr_score, w);
                     tally_op(src, &mut gpr_uses, &mut gpr_score, w);
                 }
+                IrInst::StoreHighByte { addr, src_base, .. } => {
+                    tally_addr(addr, &mut gpr_uses, &mut gpr_score, w);
+                    ug(src_base, &mut gpr_uses, &mut gpr_score, w);
+                }
                 IrInst::LoadPostIdx { dst, base, .. } => {
                     ug(dst, &mut gpr_uses, &mut gpr_score, w);
                     ug(base, &mut gpr_uses, &mut gpr_score, w);
@@ -2229,6 +2233,21 @@ impl X64Emitter {
                 // Use RAX (not RCX) because emit_addr(RDX, addr) clobbers RCX for indexed/extended addresses.
                 let s_hr = self.load_operand(RAX, src, width);
                 self.emit_store_addr(width, addr, s_hr);
+                if order == MemOrder::SeqCst {
+                    self.emit_bytes(&[0x0F, 0xAE, 0xF0]);
+                }
+            }
+            IrInst::StoreHighByte {
+                addr,
+                src_base,
+                order,
+            } => {
+                let s_hr = self.load_guest_gpr(RAX, src_base, Width::B32);
+                if s_hr != RAX {
+                    self.mov_rr(false, RAX, s_hr);
+                }
+                self.emit_bytes(&[0xC1, 0xE8, 0x08]); // shr eax, 8
+                self.emit_store_addr(Width::B8, addr, RAX);
                 if order == MemOrder::SeqCst {
                     self.emit_bytes(&[0x0F, 0xAE, 0xF0]);
                 }
