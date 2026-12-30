@@ -4091,12 +4091,55 @@ impl Arm64Backend {
                     }
                     em.emit_addr(SCR0, addr);
                     em.emit(ldr_uimm0(ptr_w, SCR0, SCR0));
-                    let wi = em.words.len();
-                    em.emit(0x1400_0000);
-                    ibc_fixups.push(LabelFixup {
-                        word_idx: wi,
-                        kind: FixupKind::B,
-                    });
+                    if opts.enable_pic {
+                        em.pic_sites.push(PicSite {
+                            host_offset: (em.words.len() * 4) as u32,
+                        });
+                        // 2-slot direct-branch PIC (each slot is 6 words = 24B, patched in-place).
+                        for slot_num in 0..2u32 {
+                            let s_wi = em.words.len();
+                            em.emit(0x1400_0000); // B cold_pic_stub
+                            for _ in 0..5 {
+                                em.emit(0xD503_201F); // NOP
+                            }
+                            pic_cold_stubs.push(PicColdStub {
+                                slot_word_idx: s_wi,
+                                slot_num,
+                            });
+                        }
+                        // Per-site inline IBC probe for megamorphic indirect mem-branches.
+                        em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_IBC_PTR));
+                        let wi_null = em.words.len();
+                        em.emit(0xB400_0000); // cbz X17, ibc_miss
+                        ibc_miss_fixups.push(LabelFixup {
+                            word_idx: wi_null,
+                            kind: FixupKind::Cbz(SCR1),
+                        });
+                        em.emit(ubfx64(SCR2, SCR0, 2, 14));
+                        em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4));
+                        em.emit(ldr_uimm(Width::B64, SCR2, SCR1, 0));
+                        em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
+                        let wi_miss = em.words.len();
+                        em.emit(0x5400_0000); // b.ne ibc_miss
+                        ibc_miss_fixups.push(LabelFixup {
+                            word_idx: wi_miss,
+                            kind: FixupKind::BCond(1 /* NE */),
+                        });
+                        if opts.count_ibc_hits {
+                            em.emit(ldr_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+                            em.emit(add_imm12(true, false, SCR2, SCR2, 1));
+                            em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+                        }
+                        em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8));
+                        em.emit(br_reg(SCR1));
+                    } else {
+                        let wi = em.words.len();
+                        em.emit(0x1400_0000);
+                        ibc_fixups.push(LabelFixup {
+                            word_idx: wi,
+                            kind: FixupKind::B,
+                        });
+                    }
                 }
                 Terminator::Return => {
                     if has_direct_calls {

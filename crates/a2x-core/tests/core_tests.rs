@@ -4272,3 +4272,53 @@ fn test_phase62_relocatable_x64_aot_bundle_and_ffi_v3_runtime() {
     }
     let _ = AotBundle::compute_image_hash;
 }
+
+#[test]
+fn test_phase63_endbr64_and_indirect_mem_branch_2slot_pic() {
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
+
+    // Indirect memory jump (`jmp qword ptr [rdi]`) + 2 CET `endbr64`-prefixed targets.
+    //  0x00: endbr64; jmp qword ptr [rdi]  (F3 0F 1E FA FF 27)
+    //  0x10: endbr64; mov eax, 111; ret    (F3 0F 1E FA B8 6F 00 00 00 C3)
+    //  0x20: endbr64; mov eax, 222; ret    (F3 0F 1E FA B8 DE 00 00 00 C3)
+    let mut code = vec![0x90u8; 0x30];
+    code[0x00..0x06].copy_from_slice(&[0xF3, 0x0F, 0x1E, 0xFA, 0xFF, 0x27]);
+    code[0x10..0x1A].copy_from_slice(&[0xF3, 0x0F, 0x1E, 0xFA, 0xB8, 0x6F, 0x00, 0x00, 0x00, 0xC3]);
+    code[0x20..0x2A].copy_from_slice(&[0xF3, 0x0F, 0x1E, 0xFA, 0xB8, 0xDE, 0x00, 0x00, 0x00, 0xC3]);
+    let base_va = code.as_ptr() as u64;
+
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    let mut eng = ExecutionEngine::new(cfg);
+
+    let mut slot = base_va + 0x10;
+    let mut stack = [0u64; 8];
+    let mut run_one = |target: u64| -> u64 {
+        slot = target;
+        stack[4] = SENTINEL_RETURN_VA;
+        let mut st = CpuState::new(base_va, false);
+        st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(4) } as u64;
+        st.regs[REG_RDI as usize] = (&mut slot as *mut u64) as u64;
+        eng.call_guest_fn(&code, base_va, GuestArch::X86_64, &mut st)
+            .expect("call indirect mem branch");
+        st.regs[REG_RAX as usize]
+    };
+
+    assert_eq!(run_one(base_va + 0x10), 111);
+    assert_eq!(run_one(base_va + 0x20), 222);
+    drop(run_one);
+    assert_eq!(eng.pic_patches_applied, 2, "expected 2 PIC slots patched on IndirectMemBranch");
+    let mut run_again = |target: u64| -> u64 {
+        slot = target;
+        stack[4] = SENTINEL_RETURN_VA;
+        let mut st = CpuState::new(base_va, false);
+        st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(4) } as u64;
+        st.regs[REG_RDI as usize] = (&mut slot as *mut u64) as u64;
+        eng.call_guest_fn(&code, base_va, GuestArch::X86_64, &mut st)
+            .expect("call indirect mem branch");
+        st.regs[REG_RAX as usize]
+    };
+    assert_eq!(run_again(base_va + 0x10), 111);
+    assert_eq!(run_again(base_va + 0x20), 222);
+}

@@ -879,9 +879,47 @@ impl X86_64Backend {
                     em.emit_addr(RDX, addr);
                     em.mov_load_rm(Width::B64, RAX, RDX, 0);
                     em.emit_remap_exit();
-                    ibc_fixups.push(LabelFixup {
-                        disp_off: em.jmp_rel32_placeholder(),
-                    });
+                    if opts.enable_pic {
+                        em.pic_sites.push(PicSite {
+                            host_offset: em.code.len() as u32,
+                        });
+                        for slot_num in 0..2u32 {
+                            let slot_off = em.code.len();
+                            let jmp_disp_off = em.jmp_rel32_placeholder(); // 5B
+                            for _ in 0..14 {
+                                em.emit_u8(0x90); // pad to 19B
+                            }
+                            pic_cold_stubs.push(X64PicColdStub {
+                                slot_off,
+                                jmp_disp_off,
+                                slot_num,
+                            });
+                        }
+                        em.mov_load_rm(Width::B64, RCX, RBP, OFF_IBC_PTR as i32);
+                        em.test_rr(true, RCX, RCX);
+                        ibc_miss_fixups.push(LabelFixup {
+                            disp_off: em.jcc_rel32_placeholder(4 /* E */),
+                        });
+                        em.mov_rr(true, RDX, RAX);
+                        em.shift_ri(true, AluBinOp::Shr, RDX, 2);
+                        em.and_r32_imm32(RDX, IBC_MASK as u32);
+                        em.shift_ri(true, AluBinOp::Shl, RDX, 4);
+                        em.alu_rr(true, AluBinOp::Add, RCX, RDX);
+                        em.cmp_rm64_r64(RCX, 0, RAX);
+                        ibc_miss_fixups.push(LabelFixup {
+                            disp_off: em.jcc_rel32_placeholder(5 /* NE */),
+                        });
+                        if opts.count_ibc_hits {
+                            em.mov_load_rm(Width::B64, RDX, RBP, OFF_IBC_HITS as i32);
+                            em.lea_disp(RDX, RDX, 1);
+                            em.mov_store_mr(Width::B64, RBP, OFF_IBC_HITS as i32, RDX);
+                        }
+                        em.jmp_mem64(RCX, 8);
+                    } else {
+                        ibc_fixups.push(LabelFixup {
+                            disp_off: em.jmp_rel32_placeholder(),
+                        });
+                    }
                 }
                 Terminator::Return => {
                     em.emit_remap_exit();

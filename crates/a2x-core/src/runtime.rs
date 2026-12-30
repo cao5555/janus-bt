@@ -897,7 +897,7 @@ impl ExecutionEngine {
         };
 
         let max_steps = if self.config.enable_ibc {
-            100_000usize
+            2_000_000usize
         } else {
             20_000_000usize
         };
@@ -1379,7 +1379,7 @@ impl X86_64Runtime {
             ptr::null_mut()
         };
         let max_steps = if self.config.enable_ibc {
-            100_000usize
+            2_000_000usize
         } else {
             20_000_000usize
         };

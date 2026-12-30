@@ -197,7 +197,8 @@ impl X86Frontend {
                     | Mnemonic::Syscall
                     | Mnemonic::Int
                     | Mnemonic::Hlt
-                    | Mnemonic::Ud2 => {
+                    | Mnemonic::Ud2
+                    | Mnemonic::Int3 => {
                         break;
                     }
                     Mnemonic::Cmp => {
@@ -229,7 +230,7 @@ impl X86Frontend {
                             break;
                         }
                     }
-                    Mnemonic::Nop => {
+                    Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Fnop => {
                         va = next_va;
                         if leaders.contains(&va) {
                             *incoming_edges.entry(va).or_insert(0) += 1;
@@ -354,7 +355,9 @@ impl X86Frontend {
                 }
 
                 match m {
-                    Mnemonic::Nop => insts.push(IrInst::Nop),
+                    Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Fnop => {
+                        insts.push(IrInst::Nop)
+                    }
                     Mnemonic::Mov => lift_mov(inst, &mut insts)?,
                     Mnemonic::Movzx => {
                         let dst = reg_index(inst.op_register(0))?;
@@ -747,7 +750,7 @@ impl X86Frontend {
                         };
                         break;
                     }
-                    Mnemonic::Hlt | Mnemonic::Ud2 => {
+                    Mnemonic::Hlt | Mnemonic::Ud2 | Mnemonic::Int3 => {
                         term = Terminator::Exit {
                             next_rip: va,
                             reason: EXIT_HALT,
@@ -1241,7 +1244,7 @@ fn try_lift_leaf_callee(
         let before_len = out.len();
         out.push(IrInst::GuestPc(va));
         let ok = match m {
-            Mnemonic::Nop => true,
+            Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Fnop => true,
             Mnemonic::Mov => lift_mov(&inst, &mut out).is_ok(),
             Mnemonic::Add => lift_alu(&inst, AluBinOp::Add, &mut out, true).is_ok(),
             Mnemonic::Sub => lift_alu(&inst, AluBinOp::Sub, &mut out, true).is_ok(),
@@ -1561,7 +1564,12 @@ fn try_match_pic_switch_table(
     let non_nops: Vec<(u64, Instruction)> = bb_insts
         .iter()
         .copied()
-        .filter(|(_, i)| i.mnemonic() != Mnemonic::Nop)
+        .filter(|(_, i)| {
+            !matches!(
+                i.mnemonic(),
+                Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Fnop
+            )
+        })
         .collect();
     if non_nops.len() < 4 {
         return None;
