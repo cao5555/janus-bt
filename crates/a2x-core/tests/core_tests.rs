@@ -4760,3 +4760,90 @@ fn test_phase67_cbz_fusion_preserves_live_flags_for_three_way_branch() {
         assert_eq!(st.regs[REG_RAX as usize] as u32 as i32, expected, "input={input}");
     }
 }
+
+#[test]
+fn test_phase68_multiblock_memory_pure_rsp_leaf_and_zero_push_call() {
+    use a2x_core::backend::arm64::Arm64Backend;
+    use a2x_core::backend::CompileOpts;
+    use a2x_core::caps::TargetCaps;
+    use a2x_core::ir::GuestArch;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSI, REG_RSP, SENTINEL_RETURN_VA};
+
+    // Multi-block memory leaf: if (*rdi < 10) *rdi += 1; return *rdi;
+    let leaf = [
+        0x48, 0x8B, 0x07,             // 0: mov (%rdi), %rax
+        0x48, 0x83, 0xF8, 0x0A,       // 3: cmp $10, %rax
+        0x73, 0x06,                   // 7: jae +6 (15)
+        0x48, 0xFF, 0xC0,             // 9: inc %rax
+        0x48, 0x89, 0x07,             // 12: mov %rax, (%rdi)
+        0xC3,                         // 15: ret
+    ];
+    let eng_meta = ExecutionEngine::new(EngineConfig::default());
+    let ir = eng_meta
+        .lift(&leaf, 0x20000, 0x20000, GuestArch::X86_64)
+        .expect("lift multi-block memory leaf");
+    assert!(ir.blocks.len() >= 2, "expected multi-block leaf");
+    let compiled = Arm64Backend
+        .compile_with_opts(
+            &ir,
+            CompileOpts {
+                caps: TargetCaps::detect_host(),
+                count_ibc_hits: false,
+                enable_sched: true,
+                enable_pic: true,
+                reloc_range: None,
+            },
+        )
+        .expect("compile multi-block leaf");
+    assert!(
+        compiled.leaf_bl_offset.is_some(),
+        "multi-block Load/Store leaf must emit zero-stack-push leaf_bl_offset"
+    );
+
+    // Caller image: direct call at +0, indirect call *%rsi at +16, leaf at +32.
+    let mut code = vec![0x90u8; 64];
+    code[0..6].copy_from_slice(&[0xE8, 0x1B, 0x00, 0x00, 0x00, 0xC3]); // call +32; ret
+    code[16..19].copy_from_slice(&[0xFF, 0xD6, 0xC3]); // call *%rsi; ret
+    code[32..32 + leaf.len()].copy_from_slice(&leaf);
+
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    cfg.enable_inline = false;
+    let mut eng = ExecutionEngine::new(cfg);
+
+    for (entry, init_val, expected) in [
+        (0x10000u64, 5u64, 6u64),
+        (0x10000u64, 12u64, 12u64),
+        (0x10010u64, 9u64, 10u64),
+        (0x10010u64, 10u64, 10u64),
+    ] {
+        let mut val = init_val;
+        let mut stack = [0u64; 16];
+        stack[12] = SENTINEL_RETURN_VA;
+        let init_rsp = unsafe { stack.as_ptr().add(12) } as u64;
+        let mut st = CpuState::new(entry, false);
+        st.regs[REG_RSP as usize] = init_rsp;
+        st.regs[REG_RDI as usize] = &mut val as *mut u64 as u64;
+        st.regs[REG_RSI as usize] = 0x10020;
+        eng.call_guest_fn(&code, 0x10000, GuestArch::X86_64, &mut st)
+            .expect("zero-push call to multi-block memory leaf");
+        assert_eq!(st.regs[REG_RAX as usize], expected);
+        assert_eq!(val, expected);
+        assert_eq!(st.regs[REG_RSP as usize], init_rsp.wrapping_add(8));
+    }
+}
+
+#[test]
+fn test_phase68_noreturn_call_zero_padding_fallthrough() {
+    use a2x_core::ir::GuestArch;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+
+    // call +0x40 followed by `00 00 00 ff` (zero-padding running into .plt push/jmp).
+    let code = [0xE8u8, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF];
+    let eng = ExecutionEngine::new(EngineConfig::default());
+    let ir = eng
+        .lift(&code, 0x3448, 0x3448, GuestArch::X86_64)
+        .expect("noreturn call zero padding must not decode `00 ff` (add bh, bh)");
+    assert_eq!(ir.blocks.len(), 1);
+}

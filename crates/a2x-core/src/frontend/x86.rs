@@ -187,9 +187,27 @@ impl X86Frontend {
                             && next_va >= base_va
                             && next_va < end_va
                         {
-                            *incoming_edges.entry(next_va).or_insert(0) += 1;
-                            if leaders.insert(next_va) {
-                                work.push_back(next_va);
+                            // Skip dead zero-padding (e.g. `00 00 00` between `_start` and `.plt`
+                            // after noreturn `call exit@plt`) or invalid bytes so Pass 2 cleanly
+                            // falls back to `Push(ret_va) + DirectBranchExt/IndirectBranch`.
+                            let next_off = (next_va - base_va) as usize;
+                            let looks_like_zero_pad = next_off + 2 <= code.len()
+                                && code[next_off] == 0x00
+                                && code[next_off + 1] == 0x00;
+                            let next_decodable = !looks_like_zero_pad && {
+                                let mut d = Decoder::with_ip(
+                                    bitness,
+                                    &code[next_off..],
+                                    next_va,
+                                    DecoderOptions::NONE,
+                                );
+                                !d.decode().is_invalid()
+                            };
+                            if next_decodable {
+                                *incoming_edges.entry(next_va).or_insert(0) += 1;
+                                if leaders.insert(next_va) {
+                                    work.push_back(next_va);
+                                }
                             }
                         }
                         break;

@@ -148,12 +148,13 @@ impl CompiledRegion {
         unsafe { self.backing.as_ptr().add(self.body_entry_offset) }
     }
 
-    /// Pure register-leaf `BL` fast entry (skips `RSP==0` check and guest stack load).
-    /// Must only be used by `is_call == true` patch sites that just pushed `ret_va`.
+    /// Zero-stack-push `BL` entry for `is_call == true` patch sites and `call_ibc`.
+    /// Pure-RSP leaves skip guest-stack traffic completely; non-leaves enter at `body_entry_offset - 4`,
+    /// which pushes `X22` (`ret_va`) to `[RSP]` before falling into `body_ptr()`.
     pub fn call_body_ptr(&self) -> *const u8 {
         match self.leaf_bl_offset {
             Some(off) => unsafe { self.backing.as_ptr().add(off) },
-            None => self.body_ptr(),
+            None => unsafe { self.backing.as_ptr().add(self.body_entry_offset - 4) },
         }
     }
 
@@ -211,8 +212,8 @@ pub struct ExecutionEngine {
     pending_patches: HashMap<u64, Vec<(*const u8, bool)>>,
     native_thunks: HashMap<u64, NativeThunkFn>,
     fast_thunks: HashMap<u64, FastThunkKind>,
-    thunk_trampolines: HashMap<usize, *const u8>,
-    fast_trampolines: HashMap<FastThunkKind, *const u8>,
+    thunk_trampolines: HashMap<usize, (*const u8, *const u8)>,
+    fast_trampolines: HashMap<FastThunkKind, (*const u8, *const u8)>,
     ibc: Box<[IbcEntry; IBC_SIZE]>,
     call_ibc: Box<[IbcEntry; IBC_SIZE]>,
     pub direct_patches_applied: usize,
@@ -532,39 +533,46 @@ impl ExecutionEngine {
         true
     }
 
-    fn ensure_arm64_thunk_trampoline(&mut self, thunk: NativeThunkFn) -> Result<*const u8, String> {
+    fn ensure_arm64_thunk_trampoline(
+        &mut self,
+        thunk: NativeThunkFn,
+    ) -> Result<(*const u8, *const u8), String> {
         let key = thunk as usize;
-        if let Some(&ptr) = self.thunk_trampolines.get(&key) {
-            return Ok(ptr);
+        if let Some(&pair) = self.thunk_trampolines.get(&key) {
+            return Ok(pair);
         }
         if self.arena.is_none() {
             self.arena = Some(JitArena::new(JitArena::DEFAULT_CAPACITY)?);
         }
-        let code = crate::backend::arm64::emit_arm64_thunk_trampoline(
+        let (code, tail_off) = crate::backend::arm64::emit_arm64_thunk_trampoline(
             key,
             invoke_native_thunk_fast as *const () as usize,
         );
-        let ptr = self.arena.as_mut().unwrap().alloc_code(&code)?;
-        self.thunk_trampolines.insert(key, ptr);
-        Ok(ptr)
+        let call_ptr = self.arena.as_mut().unwrap().alloc_code(&code)?;
+        let tail_ptr = unsafe { call_ptr.add(tail_off) };
+        let pair = (call_ptr, tail_ptr);
+        self.thunk_trampolines.insert(key, pair);
+        Ok(pair)
     }
 
     fn ensure_arm64_thunk_trampoline_for_va(
         &mut self,
         va: u64,
         fallback: NativeThunkFn,
-    ) -> Result<*const u8, String> {
+    ) -> Result<(*const u8, *const u8), String> {
         if let Some(&fast) = self.fast_thunks.get(&va) {
-            if let Some(&ptr) = self.fast_trampolines.get(&fast) {
-                return Ok(ptr);
+            if let Some(&pair) = self.fast_trampolines.get(&fast) {
+                return Ok(pair);
             }
             if self.arena.is_none() {
                 self.arena = Some(JitArena::new(JitArena::DEFAULT_CAPACITY)?);
             }
-            let code = crate::backend::arm64::emit_arm64_fast_thunk_trampoline(fast);
-            let ptr = self.arena.as_mut().unwrap().alloc_code(&code)?;
-            self.fast_trampolines.insert(fast, ptr);
-            return Ok(ptr);
+            let (code, tail_off) = crate::backend::arm64::emit_arm64_fast_thunk_trampoline(fast);
+            let call_ptr = self.arena.as_mut().unwrap().alloc_code(&code)?;
+            let tail_ptr = unsafe { call_ptr.add(tail_off) };
+            let pair = (call_ptr, tail_ptr);
+            self.fast_trampolines.insert(fast, pair);
+            return Ok(pair);
         }
         self.ensure_arm64_thunk_trampoline(fallback)
     }
@@ -576,14 +584,16 @@ impl ExecutionEngine {
         let entries: Vec<(u64, NativeThunkFn)> =
             self.native_thunks.iter().map(|(&va, &t)| (va, t)).collect();
         for (va, thunk) in entries {
-            if let Ok(tramp_ptr) = self.ensure_arm64_thunk_trampoline_for_va(va, thunk) {
+            if let Ok((call_ptr, tail_ptr)) = self.ensure_arm64_thunk_trampoline_for_va(va, thunk) {
                 let slot = ((va >> 2) as usize) & IBC_MASK;
-                let entry = IbcEntry {
+                self.ibc[slot] = IbcEntry {
                     guest_rip: va,
-                    host_ptr: tramp_ptr,
+                    host_ptr: tail_ptr,
                 };
-                self.ibc[slot] = entry;
-                self.call_ibc[slot] = entry;
+                self.call_ibc[slot] = IbcEntry {
+                    guest_rip: va,
+                    host_ptr: call_ptr,
+                };
             }
         }
     }
@@ -835,7 +845,7 @@ impl ExecutionEngine {
                 let call_body_ptr = if art.leaf_bl_offset != 0 {
                     unsafe { host_ptr.add(art.leaf_bl_offset as usize) }
                 } else {
-                    body_ptr
+                    unsafe { host_ptr.add(art.body_entry_offset as usize - 4) }
                 };
                 self.call_ibc[slot] = IbcEntry {
                     guest_rip: new_va,
@@ -909,20 +919,21 @@ impl ExecutionEngine {
                     .or_default()
                     .push((site_ptr, is_call));
             }
-            let mut resolved_thunks: HashMap<u64, *const u8> = HashMap::new();
+            let mut resolved_thunks: HashMap<u64, (*const u8, *const u8)> = HashMap::new();
             for (tva, thunk) in thunk_targets {
                 if !resolved_thunks.contains_key(&tva) {
-                    if let Ok(tp) = self.ensure_arm64_thunk_trampoline_for_va(tva, thunk) {
-                        resolved_thunks.insert(tva, tp);
+                    if let Ok(pair) = self.ensure_arm64_thunk_trampoline_for_va(tva, thunk) {
+                        resolved_thunks.insert(tva, pair);
                     }
                 }
             }
             if !resolved_thunks.is_empty() {
                 for reg in self.regions.values() {
                     for ps in &reg.patch_sites {
-                        if let Some(&tp) = resolved_thunks.get(&ps.target_va) {
+                        if let Some(&(call_ptr, tail_ptr)) = resolved_thunks.get(&ps.target_va) {
                             let site_ptr = unsafe { reg.host_ptr().add(ps.host_offset as usize) };
-                            patches.push((site_ptr, tp, ps.is_call));
+                            let dst = if ps.is_call { call_ptr } else { tail_ptr };
+                            patches.push((site_ptr, dst, ps.is_call));
                         }
                     }
                 }
@@ -954,7 +965,7 @@ impl ExecutionEngine {
         let new_body = unsafe { host_ptr.add(cb.body_entry_offset) };
         let new_call_body = match cb.leaf_bl_offset {
             Some(off) => unsafe { host_ptr.add(off) },
-            None => new_body,
+            None => unsafe { host_ptr.add(cb.body_entry_offset - 4) },
         };
         let end_va = base_va + code.len() as u64;
         let mut unresolved_calls = Vec::new();
@@ -1016,9 +1027,10 @@ impl ExecutionEngine {
                 }
             }
             for (site_ptr, tva, thunk, is_call) in thunk_patches {
-                if let Ok(tp) = self.ensure_arm64_thunk_trampoline_for_va(tva, thunk) {
+                if let Ok((call_ptr, tail_ptr)) = self.ensure_arm64_thunk_trampoline_for_va(tva, thunk) {
+                    let dst = if is_call { call_ptr } else { tail_ptr };
                     if let Some(ar) = self.arena.as_ref() {
-                        if Self::patch_branch_if_in_range(ar, site_ptr, tp, is_call) {
+                        if Self::patch_branch_if_in_range(ar, site_ptr, dst, is_call) {
                             self.direct_patches_applied += 1;
                         }
                     }
@@ -1187,7 +1199,9 @@ impl ExecutionEngine {
                     let thunk_opt = self.native_thunks.get(&state.rip).copied();
                     let target_body = if let Some(thunk) = thunk_opt {
                         if arch == GuestArch::X86_64 {
-                            Some(self.ensure_arm64_thunk_trampoline_for_va(state.rip, thunk)?)
+                            let (call_ptr, tail_ptr) =
+                                self.ensure_arm64_thunk_trampoline_for_va(state.rip, thunk)?;
+                            Some(if is_call { call_ptr } else { tail_ptr })
                         } else {
                             None
                         }

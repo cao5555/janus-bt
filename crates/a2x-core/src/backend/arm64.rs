@@ -62,16 +62,16 @@ struct PicColdStub {
     promote_slot0_word_idx: Option<usize>,
 }
 
-/// Emit a minimal-spill, direct-ABI ARM64 trampoline for hot SysV x86_64 standard C/`libm` thunks.
+/// Emit a dual-entry, minimal-spill, direct-ABI ARM64 trampoline for hot SysV x86_64 C/`libm` thunks.
 ///
-/// - Inline ARM64 leaf (`sqrt`, `sqrtf`, `floor`, `ceil`): 1 FP instruction, 0 stack frame, 0 `BLR`.
-/// - Direct AAPCS64 call (`sin`/`cos`/`atan2`/`pow`/`fmod`/`memcpy`/`malloc`/`strlen`/...):
-///   saves only `(X22, X30)` + the 7 SysV callee-saved GPRs (`X3, X4, X5, X12..X15`) in an 80-byte
-///   frame (5 stores instead of 32), calls the host function directly without touching `CpuState`,
-///   and returns via hardware `RET` when `ret_va == X22`.
-pub fn emit_arm64_fast_thunk_trampoline(kind: crate::runtime::FastThunkKind) -> Vec<u8> {
+/// Returns `(code_bytes, tail_entry_byte_offset)`:
+/// - Offset `0` (`call_ptr`, `is_call == true` / `call_ibc`): zero guest-stack load, zero `CMP X22`,
+///   returns straight to caller via hardware `RET`.
+/// - Offset `tail_entry_off` (`tail_ptr`, `is_call == false` / `ibc`): pops `ret_va` from `[X4], #8`,
+///   verifies `X22`, and unwinds to `slow_exit` on shadow-RAS mismatch.
+pub fn emit_arm64_fast_thunk_trampoline(kind: crate::runtime::FastThunkKind) -> (Vec<u8>, usize) {
     use crate::runtime::FastThunkKind;
-    let mut words = Vec::with_capacity(64);
+    let mut words = Vec::with_capacity(96);
     let emit_compact_mov64 = |words: &mut Vec<u32>, rd: u32, val: u64| {
         let hws = [
             (val & 0xFFFF) as u16,
@@ -91,7 +91,7 @@ pub fn emit_arm64_fast_thunk_trampoline(kind: crate::runtime::FastThunkKind) -> 
         }
     };
 
-    match kind {
+    let emit_fast_body = |words: &mut Vec<u32>| match kind {
         FastThunkKind::InlineSqrtF64
         | FastThunkKind::InlineSqrtF32
         | FastThunkKind::InlineFloorF64
@@ -107,10 +107,6 @@ pub fn emit_arm64_fast_thunk_trampoline(kind: crate::runtime::FastThunkKind) -> 
             words.push(ldr_uimm(Width::B64, SCR0, STATE_PTR, crate::state::OFF_NATIVE_THUNK_HITS));
             words.push(add_imm12(true, false, SCR0, SCR0, 1));
             words.push(str_uimm(Width::B64, SCR0, STATE_PTR, crate::state::OFF_NATIVE_THUNK_HITS));
-            words.push(ldr_post_idx(Width::B64, SCR0, REG_RSP as u32, 8));
-            words.push(sub_reg(true, true, XZR, SCR0, 22));
-            words.push(0x5400_0041); // b.ne +8 -> slow_exit
-            words.push(0xD65F_03C0); // ret
         }
         FastThunkKind::DirectFp1F64(p)
         | FastThunkKind::DirectFp2F64(p)
@@ -126,7 +122,7 @@ pub fn emit_arm64_fast_thunk_trampoline(kind: crate::runtime::FastThunkKind) -> 
                 words.push(mov_reg(true, 0, 7)); // X0 = RDI
                 words.push(mov_reg(true, 1, 6)); // X1 = RSI (X2 = RDX already)
             }
-            emit_compact_mov64(&mut words, SCR0, p as u64);
+            emit_compact_mov64(words, SCR0, p as u64);
             words.push(0xD63F_0000 | (SCR0 << 5)); // BLR X16
             words.push(ldr_uimm(Width::B64, SCR0, STATE_PTR, crate::state::OFF_NATIVE_THUNK_HITS));
             words.push(add_imm12(true, false, SCR0, SCR0, 1));
@@ -136,12 +132,20 @@ pub fn emit_arm64_fast_thunk_trampoline(kind: crate::runtime::FastThunkKind) -> 
             words.push(ldp_off(5, 12, SP, 32));
             words.push(ldp_off(3, 4, SP, 16));
             words.push(ldp_post(22, 30, SP, 80));
-            words.push(ldr_post_idx(Width::B64, SCR0, REG_RSP as u32, 8));
-            words.push(sub_reg(true, true, XZR, SCR0, 22));
-            words.push(0x5400_0041); // b.ne +8 -> slow_exit
-            words.push(0xD65F_03C0); // ret
         }
-    }
+    };
+
+    // Call entry (offset 0): zero guest-stack load, zero X22 compare, direct hardware RET.
+    emit_fast_body(&mut words);
+    words.push(0xD65F_03C0); // ret
+
+    // Tail entry (`tail_entry_off`): pops guest `ret_va`, checks X22, falls through to `slow_exit`.
+    let tail_entry_off = words.len() * 4;
+    emit_fast_body(&mut words);
+    words.push(ldr_post_idx(Width::B64, SCR0, REG_RSP as u32, 8));
+    words.push(sub_reg(true, true, XZR, SCR0, 22));
+    words.push(0x5400_0041); // b.ne +8 -> slow_exit
+    words.push(0xD65F_03C0); // ret
 
     // slow_exit: sync full guest state (X0..X15 + Q0..Q15) and unwind cleanly to Rust runtime.
     for pair in 0..8 {
@@ -171,18 +175,18 @@ pub fn emit_arm64_fast_thunk_trampoline(kind: crate::runtime::FastThunkKind) -> 
     for w in words {
         out.extend_from_slice(&w.to_le_bytes());
     }
-    out
+    (out, tail_entry_off)
 }
 
-/// Emit a self-contained ARM64 trampoline that invokes an x86_64 SysV `NativeThunkFn`
+/// Emit a dual-entry ARM64 trampoline that invokes an x86_64 SysV `NativeThunkFn`
 /// directly from `MAP_JIT` without tearing down the caller's prologue/epilogue.
 ///
-/// Called via `BL` (direct patch / 7-word call-PIC / `BLR` IBC) or tail-call `B`:
-/// saves guest `X0..X15` + `Q0..Q15`, calls `helper(state, thunk_fn_ptr)`, reloads guest
-/// state, pops guest `ret_va`, and uses hardware `RET` when `ret_va == X22`.
-/// On `exit()`/`abort()`/`__libc_start_main` or shadow-RAS mismatch, unwinds to `X29`
-/// and returns `EXIT_BRANCH` with `state.rip = popped_ret_va` and updated `RSP`.
-pub fn emit_arm64_thunk_trampoline(thunk_fn_ptr: usize, helper_ptr: usize) -> Vec<u8> {
+/// Returns `(code_bytes, tail_entry_byte_offset = 4)`:
+/// - Offset `0` (`call_ptr`): pushes guest `X22` (`ret_va`) to `[RSP-8]` for SysV stack arg ABI,
+///   then falls into offset `4`.
+/// - Offset `4` (`tail_ptr`): saves guest `X0..X15` + `Q0..Q15`, calls `helper(state, thunk_fn_ptr)`,
+///   reloads guest state, pops guest `ret_va`, and uses hardware `RET` when `ret_va == X22`.
+pub fn emit_arm64_thunk_trampoline(thunk_fn_ptr: usize, helper_ptr: usize) -> (Vec<u8>, usize) {
     let mut words = Vec::with_capacity(80);
     let emit_mov64 = |words: &mut Vec<u32>, rd: u32, val: u64| {
         words.push(movz(true, rd, (val & 0xFFFF) as u16, 0));
@@ -190,6 +194,10 @@ pub fn emit_arm64_thunk_trampoline(thunk_fn_ptr: usize, helper_ptr: usize) -> Ve
         words.push(movk(true, rd, ((val >> 32) & 0xFFFF) as u16, 2));
         words.push(movk(true, rd, ((val >> 48) & 0xFFFF) as u16, 3));
     };
+    // Call entry (offset 0): materialize guest ret_va on stack for generic thunks (stack args / exit).
+    words.push(str_pre_idx(Width::B64, 22, REG_RSP as u32, -8));
+    // Tail entry (offset 4): caller / IBC already pushed guest ret_va.
+    let tail_entry_off = words.len() * 4;
     words.push(stp_pre(22, 30, SP, -16));
     for pair in 0..8 {
         let r = (pair * 2) as u32;
@@ -235,7 +243,7 @@ pub fn emit_arm64_thunk_trampoline(thunk_fn_ptr: usize, helper_ptr: usize) -> Ve
     for w in words {
         out.extend_from_slice(&w.to_le_bytes());
     }
-    out
+    (out, tail_entry_off)
 }
 
 struct SwitchTableEmit {
@@ -1035,42 +1043,94 @@ fn compute_multiblock_licm(
 }
 
 fn is_pure_rsp_leaf(region: &IrRegion) -> bool {
-    if region.arch != GuestArch::X86_64 || region.blocks.len() != 1 {
+    if region.arch != GuestArch::X86_64
+        || region.blocks.is_empty()
+        || region.blocks.len() > 8
+    {
         return false;
     }
-    let bb = &region.blocks[0];
-    if !matches!(bb.term, Terminator::Return) || bb.insts.len() > 24 {
+    let total_insts: usize = region.blocks.iter().map(|b| b.insts.len()).sum();
+    if total_insts > 48 {
         return false;
     }
-    let op_ok = |op: &Operand| !matches!(op, Operand::Reg(r) if *r == REG_RSP);
+    let mut has_ret = false;
     let addr_ok = |a: &MemAddr| {
         a.base != Some(REG_RSP) && a.index != Some(REG_RSP) && a.abs_base.is_none()
     };
-    bb.insts.iter().all(|inst| match inst {
-        IrInst::Nop | IrInst::GuestPc(_) => true,
-        IrInst::Mov { dst, src, .. } => *dst != REG_RSP && op_ok(src),
-        IrInst::MovZx { dst, src, .. } | IrInst::MovSx { dst, src, .. } => {
-            *dst != REG_RSP && op_ok(src)
+    let op_ok = |op: &Operand| match op {
+        Operand::Reg(r) => *r != REG_RSP,
+        Operand::Mem(a) => addr_ok(a),
+        Operand::Imm(_) => true,
+    };
+    for bb in &region.blocks {
+        match bb.term {
+            Terminator::Return => has_ret = true,
+            Terminator::Branch { .. }
+            | Terminator::CondBranch { .. }
+            | Terminator::CbzBranch { .. } => {}
+            _ => return false,
         }
-        IrInst::Lea { dst, addr, .. } => *dst != REG_RSP && addr_ok(addr),
-        IrInst::Alu { dst, src, .. } => *dst != REG_RSP && op_ok(src),
-        IrInst::Alu3 { dst, lhs, rhs, .. } => *dst != REG_RSP && *lhs != REG_RSP && op_ok(rhs),
-        IrInst::Alu3Ext { dst, lhs, rhs, .. } | IrInst::Alu3Shifted { dst, lhs, rhs, .. } => {
-            *dst != REG_RSP && *lhs != REG_RSP && *rhs != REG_RSP
+        let ok = bb.insts.iter().all(|inst| match inst {
+            IrInst::Nop | IrInst::GuestPc(_) => true,
+            IrInst::Mov { dst, src, .. }
+            | IrInst::MovZx { dst, src, .. }
+            | IrInst::MovSx { dst, src, .. } => *dst != REG_RSP && op_ok(src),
+            IrInst::Lea { dst, addr, .. } | IrInst::Load { dst, addr, .. } => {
+                *dst != REG_RSP && addr_ok(addr)
+            }
+            IrInst::Store { addr, src, .. }
+            | IrInst::AluMem {
+                dst_mem: addr, src, ..
+            } => addr_ok(addr) && op_ok(src),
+            IrInst::StoreHighByte { addr, src_base, .. } => {
+                addr_ok(addr) && *src_base != REG_RSP
+            }
+            IrInst::CmpMem { lhs_mem, rhs, .. } | IrInst::TestMem { lhs_mem, rhs, .. } => {
+                addr_ok(lhs_mem) && op_ok(rhs)
+            }
+            IrInst::Alu { dst, src, .. } => *dst != REG_RSP && op_ok(src),
+            IrInst::Alu3 { dst, lhs, rhs, .. } => {
+                *dst != REG_RSP && *lhs != REG_RSP && op_ok(rhs)
+            }
+            IrInst::Alu3Ext { dst, lhs, rhs, .. }
+            | IrInst::Alu3Shifted { dst, lhs, rhs, .. } => {
+                *dst != REG_RSP && *lhs != REG_RSP && *rhs != REG_RSP
+            }
+            IrInst::Madd {
+                dst,
+                mul_lhs,
+                mul_rhs,
+                addend,
+                ..
+            } => *dst != REG_RSP && *mul_lhs != REG_RSP && *mul_rhs != REG_RSP && *addend != REG_RSP,
+            IrInst::Msub {
+                dst,
+                mul_lhs,
+                mul_rhs,
+                minuend,
+                ..
+            } => *dst != REG_RSP && *mul_lhs != REG_RSP && *mul_rhs != REG_RSP && *minuend != REG_RSP,
+            IrInst::CondSelect {
+                dst, t_reg, f_reg, ..
+            } => *dst != REG_RSP && *t_reg != REG_RSP && *f_reg != REG_RSP,
+            IrInst::Neg { dst, .. } | IrInst::Not { dst, .. } | IrInst::Bswap { dst, .. } => {
+                *dst != REG_RSP
+            }
+            IrInst::CMov { dst, src, .. } => *dst != REG_RSP && op_ok(src),
+            IrInst::SetCc { dst, .. } => *dst != REG_RSP,
+            IrInst::Cmp { lhs, rhs, .. } | IrInst::Test { lhs, rhs, .. } => {
+                *lhs != REG_RSP && op_ok(rhs)
+            }
+            IrInst::BitScan { dst, src, .. } => *dst != REG_RSP && op_ok(src),
+            IrInst::Rotate { dst, count, .. } => *dst != REG_RSP && op_ok(count),
+            IrInst::Rotate3 { dst, src, .. } => *dst != REG_RSP && *src != REG_RSP,
+            _ => false,
+        });
+        if !ok {
+            return false;
         }
-        IrInst::Neg { dst, .. } | IrInst::Not { dst, .. } | IrInst::Bswap { dst, .. } => {
-            *dst != REG_RSP
-        }
-        IrInst::CMov { dst, src, .. } => *dst != REG_RSP && op_ok(src),
-        IrInst::SetCc { dst, .. } => *dst != REG_RSP,
-        IrInst::Cmp { lhs, rhs, .. } | IrInst::Test { lhs, rhs, .. } => {
-            *lhs != REG_RSP && op_ok(rhs)
-        }
-        IrInst::BitScan { dst, src, .. } => *dst != REG_RSP && op_ok(src),
-        IrInst::Rotate { dst, count, .. } => *dst != REG_RSP && op_ok(count),
-        IrInst::Rotate3 { dst, src, .. } => *dst != REG_RSP && *src != REG_RSP,
-        _ => false,
-    })
+    }
+    has_ret
 }
 
 pub struct Arm64Backend;
@@ -1136,9 +1196,22 @@ impl Arm64Backend {
         for qp in 0..8u32 {
             em.emit(ldp_q_off(qp * 2, qp * 2 + 1, STATE_PTR, (OFF_XMM + qp * 32) as i32));
         }
+        let ptr_w = if region.arch == GuestArch::I386 {
+            Width::B32
+        } else {
+            Width::B64
+        };
+        // Dual-entry prologue tail:
+        // - `BODY_ENTRY_OFFSET - 4` (`call_body_ptr` when non-leaf): pushes `X22` (`ret_va`) to `[RSP]`.
+        // - `BODY_ENTRY_OFFSET` (`body_ptr`): skips push (caller / IBC already pushed `ret_va`).
         em.emit(0xD503_201F); // NOP (16B alignment pad)
-        em.emit(0xD503_201F); // NOP (16B alignment pad)
-        em.emit(0xD503_201F); // NOP (16B alignment pad)
+        em.emit(0x1400_0002); // B +8 -> BODY_ENTRY_OFFSET (skip word 31)
+        em.emit(str_pre_idx(
+            ptr_w,
+            22,
+            REG_RSP as u32,
+            -(ptr_w.bytes() as i16),
+        ));
         debug_assert_eq!(em.words.len() * 4, BODY_ENTRY_OFFSET);
 
         // Hoist shadow-RAS (x22, x30) save/restore to ONCE per region entry/exit
@@ -1204,12 +1277,6 @@ impl Arm64Backend {
             }
         }
 
-        let ptr_w = if region.arch == GuestArch::I386 {
-            Width::B32
-        } else {
-            Width::B64
-        };
-
         let flags_live_out = compute_flags_live_out(region);
         let allow_tbz = region.blocks.iter().map(|b| b.insts.len()).sum::<usize>() < 1500;
         let (preheader_hoists, block_loop_hoists) = compute_multiblock_licm(region, caps);
@@ -1219,13 +1286,14 @@ impl Arm64Backend {
         let mut epi_fixups: Vec<LabelFixup> = Vec::new();
         let mut ibc_fixups: Vec<LabelFixup> = Vec::new();
         let mut ibc_miss_fixups: Vec<LabelFixup> = Vec::new();
+        let mut call_ibc_miss_fixups: Vec<LabelFixup> = Vec::new();
         let mut ras_miss_fixups: Vec<LabelFixup> = Vec::new();
         let mut call_slow_stubs: Vec<CallSlowStub> = Vec::new();
         let mut pic_cold_stubs: Vec<PicColdStub> = Vec::new();
         let mut switch_tables: Vec<SwitchTableEmit> = Vec::new();
         let mut ret_compat_fixups: Vec<LabelFixup> = Vec::new();
         let body_start_w = em.words.len();
-        let mut leaf_ret_start_w: Option<usize> = None;
+        let mut leaf_ret_sites: Vec<usize> = Vec::new();
 
         for (idx, bb) in region.blocks.iter().enumerate() {
             bb_offsets[idx] = em.words.len();
@@ -4228,16 +4296,11 @@ impl Arm64Backend {
                     fallthrough,
                 } => {
                     // Hot path: arm x22 only when not already hoisted at region entry.
+                    // Zero guest-stack push here: callee `call_body_ptr` pushes on demand (or skips if pure leaf!).
                     if hoisted_ret_va != Some(ret_va) {
                         em.emit_mov_imm64(22, ret_va);
                     }
-                    em.emit(str_pre_idx(
-                        ptr_w,
-                        22,
-                        REG_RSP as u32,
-                        -(ptr_w.bytes() as i16),
-                    ));
-                    // Patchable call slot: initially `B slow_stub`; JitArena overwrites with `BL callee_body`.
+                    // Patchable call slot: initially `B slow_stub`; JitArena overwrites with `BL callee_call_body`.
                     let patch_off = (em.words.len() * 4) as u32;
                     let wi_patch = em.words.len();
                     em.emit(0x1400_0000);
@@ -4353,12 +4416,6 @@ impl Arm64Backend {
                     if hoisted_ret_va != Some(ret_va) {
                         em.emit_mov_imm64(22, ret_va);
                     }
-                    em.emit(str_pre_idx(
-                        ptr_w,
-                        22,
-                        REG_RSP as u32,
-                        -(ptr_w.bytes() as i16),
-                    ));
                     if opts.enable_pic {
                         let slot0_wi = em.words.len();
                         em.pic_sites.push(PicSite {
@@ -4400,7 +4457,7 @@ impl Arm64Backend {
                     em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_CALL_IBC_PTR));
                     let wi_null = em.words.len();
                     em.emit(0xB400_0000);
-                    ibc_miss_fixups.push(LabelFixup {
+                    call_ibc_miss_fixups.push(LabelFixup {
                         word_idx: wi_null,
                         kind: FixupKind::Cbz(SCR1),
                     });
@@ -4410,7 +4467,7 @@ impl Arm64Backend {
                     em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
                     let wi_miss = em.words.len();
                     em.emit(0x5400_0000);
-                    ibc_miss_fixups.push(LabelFixup {
+                    call_ibc_miss_fixups.push(LabelFixup {
                         word_idx: wi_miss,
                         kind: FixupKind::BCond(1 /* NE */),
                     });
@@ -4441,12 +4498,6 @@ impl Arm64Backend {
                     if hoisted_ret_va != Some(ret_va) {
                         em.emit_mov_imm64(22, ret_va);
                     }
-                    em.emit(str_pre_idx(
-                        ptr_w,
-                        22,
-                        REG_RSP as u32,
-                        -(ptr_w.bytes() as i16),
-                    ));
                     if opts.enable_pic {
                         let slot0_wi = em.words.len();
                         em.pic_sites.push(PicSite {
@@ -4487,7 +4538,7 @@ impl Arm64Backend {
                     em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_CALL_IBC_PTR));
                     let wi_null = em.words.len();
                     em.emit(0xB400_0000);
-                    ibc_miss_fixups.push(LabelFixup {
+                    call_ibc_miss_fixups.push(LabelFixup {
                         word_idx: wi_null,
                         kind: FixupKind::Cbz(SCR1),
                     });
@@ -4497,7 +4548,7 @@ impl Arm64Backend {
                     em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
                     let wi_miss = em.words.len();
                     em.emit(0x5400_0000);
-                    ibc_miss_fixups.push(LabelFixup {
+                    call_ibc_miss_fixups.push(LabelFixup {
                         word_idx: wi_miss,
                         kind: FixupKind::BCond(1 /* NE */),
                     });
@@ -4576,8 +4627,8 @@ impl Arm64Backend {
                     }
                 }
                 Terminator::Return => {
-                    if idx == 0 {
-                        leaf_ret_start_w = Some(em.words.len());
+                    if !has_direct_calls {
+                        leaf_ret_sites.push(em.words.len());
                     }
                     if has_direct_calls {
                         em.emit(ldp_post(22, 30, SP, 16));
@@ -4631,9 +4682,17 @@ impl Arm64Backend {
             }
         }
 
+        let body_end_w = em.words.len();
+
         // --- Unpatched DirectCallExt Slow Stubs ---
         for stub in call_slow_stubs {
             let slow_stub_off = em.words.len();
+            em.emit(str_pre_idx(
+                ptr_w,
+                22,
+                REG_RSP as u32,
+                -(ptr_w.bytes() as i16),
+            ));
             em.emit(ldp_post(22, 30, SP, 16));
             em.emit_mov_imm64(SCR0, stub.target_va);
             let wi_to_ibc = em.words.len();
@@ -4653,8 +4712,17 @@ impl Arm64Backend {
                 FixupKind::B,
                 stub_off as isize - stub.slot_word_idx as isize,
             );
+            if stub.is_call {
+                em.emit(str_pre_idx(
+                    ptr_w,
+                    22,
+                    REG_RSP as u32,
+                    -(ptr_w.bytes() as i16),
+                ));
+            }
             let target_adr_wi = stub.promote_slot0_word_idx.unwrap_or(stub.slot_word_idx);
-            let byte_off = (target_adr_wi as isize - stub_off as isize) * 4;
+            let adr_wi = em.words.len();
+            let byte_off = (target_adr_wi as isize - adr_wi as isize) * 4;
             debug_assert!((-1_048_576..=1_048_575).contains(&byte_off));
             let imm = byte_off as u32;
             let immlo = imm & 3;
@@ -4700,6 +4768,13 @@ impl Arm64Backend {
         }
         em.emit(br_reg(SCR1));
 
+        let call_ibc_miss_off = em.words.len();
+        em.emit(str_pre_idx(
+            ptr_w,
+            22,
+            REG_RSP as u32,
+            -(ptr_w.bytes() as i16),
+        ));
         let ibc_miss_off = em.words.len();
         em.emit_mov_imm32(SCR1, EXIT_BRANCH);
         em.emit_mov_imm32(SCR2, 0);
@@ -4736,21 +4811,8 @@ impl Arm64Backend {
         em.emit(ldp_post(29, 30, SP, 224));
         em.emit(0xD65F_03C0); // RET
 
-        // --- Pure-leaf `BL` zero-load fast entry (strictly for `is_call == true` patch sites) ---
-        let mut leaf_bl_offset: Option<u32> = None;
-        if is_pure_rsp_leaf(region) && em.relocs.is_empty() && !has_direct_calls {
-            if let Some(ret_w) = leaf_ret_start_w {
-                leaf_bl_offset = Some((em.words.len() * 4) as u32);
-                for wi in body_start_w..ret_w {
-                    em.emit(em.words[wi]);
-                }
-                em.emit(add_imm12(true, false, REG_RSP as u32, REG_RSP as u32, ptr_w.bytes()));
-                em.emit(0xD65F_03C0); // RET (hardware ARM64 RAS, zero guest-stack load!)
-            }
-        }
-
         // --- Emit Switch Jump Tables (4-byte relative offsets from table start) ---
-        for st in switch_tables {
+        for st in &switch_tables {
             let tbl_word_off = em.words.len();
             let byte_off = (tbl_word_off as isize - st.adr_word_idx as isize) * 4;
             let imm = byte_off as u32;
@@ -4785,6 +4847,10 @@ impl Arm64Backend {
             let rel = ibc_miss_off as isize - fx.word_idx as isize;
             em.words[fx.word_idx] = encode_branch(fx.kind, rel);
         }
+        for fx in call_ibc_miss_fixups {
+            let rel = call_ibc_miss_off as isize - fx.word_idx as isize;
+            em.words[fx.word_idx] = encode_branch(fx.kind, rel);
+        }
         for fx in ras_miss_fixups {
             let rel = ras_miss_off as isize - fx.word_idx as isize;
             em.words[fx.word_idx] = encode_branch(fx.kind, rel);
@@ -4796,6 +4862,31 @@ impl Arm64Backend {
         em.words[wi_null_ibc] = encode_branch(FixupKind::Cbz(SCR1), ibc_miss_off as isize - wi_null_ibc as isize);
         em.words[wi_miss_ibc] = encode_branch(FixupKind::BCond(1 /* NE */), ibc_miss_off as isize - wi_miss_ibc as isize);
         em.words[wi_miss_to_epi] = encode_branch(FixupKind::B, epi_off as isize - wi_miss_to_epi as isize);
+
+        // --- Multi-block / Memory Pure-RSP Leaf `BL` Fast Entry (zero guest-stack traffic!) ---
+        // Emitted AFTER fixups so all internal PC-relative branches are already resolved.
+        let mut leaf_bl_offset: Option<u32> = None;
+        if is_pure_rsp_leaf(region)
+            && em.relocs.is_empty()
+            && !has_direct_calls
+            && switch_tables.is_empty()
+            && !leaf_ret_sites.is_empty()
+        {
+            let copy_start = em.words.len();
+            leaf_bl_offset = Some((copy_start * 4) as u32);
+            for wi in body_start_w..body_end_w {
+                em.emit(em.words[wi]);
+            }
+            for &ret_wi in &leaf_ret_sites {
+                let dst_w = copy_start + (ret_wi - body_start_w);
+                em.words[dst_w] = 0xD65F_03C0; // RET (zero RSP load/add, zero X22 compare!)
+                for k in 1..5 {
+                    if dst_w + k < em.words.len() {
+                        em.words[dst_w + k] = 0xD503_201F; // NOP pad preserves internal offsets
+                    }
+                }
+            }
+        }
 
         let mut code = Vec::with_capacity(em.words.len() * 4);
         for w in em.words {
