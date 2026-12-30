@@ -103,9 +103,8 @@ fn compute_flags_live_out(region: &IrRegion) -> Vec<bool> {
                 | Terminator::DirectCallExt { .. }
                 | Terminator::IndirectBranch { .. }
                 | Terminator::IndirectMemBranch { .. }
-                | Terminator::Return
-                | Terminator::Arm64Return { .. }
                 | Terminator::Exit { .. } => true,
+                Terminator::Return | Terminator::Arm64Return { .. } => false,
             };
             for inst in b.insts.iter().rev() {
                 match inst {
@@ -170,6 +169,7 @@ fn compute_flags_live_out(region: &IrRegion) -> Vec<bool> {
                 fallthrough,
                 ..
             } => live_in[target] || live_in[fallthrough],
+            Terminator::Return | Terminator::Arm64Return { .. } => false,
             _ => true,
         };
     }
@@ -236,6 +236,8 @@ fn flag_use_after(
 }
 
 fn update_zext_masks(inst: &IrInst, z8: &mut u16, z16: &mut u16) {
+    let old_z8 = *z8;
+    let old_z16 = *z16;
     let written = inst_written_gpr_mask(inst);
     *z8 &= !written;
     *z16 &= !written;
@@ -286,6 +288,32 @@ fn update_zext_masks(inst: &IrInst, z8: &mut u16, z16: &mut u16) {
                 *z16 |= b;
             }
         }
+        IrInst::Alu {
+            dst,
+            width: Width::B8,
+            ..
+        }
+        | IrInst::Mov {
+            dst,
+            width: Width::B8,
+            ..
+        } if dst < 16 => {
+            let b = 1u16 << dst;
+            *z8 |= old_z8 & b;
+            *z16 |= old_z16 & b;
+        }
+        IrInst::Alu {
+            dst,
+            width: Width::B16,
+            ..
+        }
+        | IrInst::Mov {
+            dst,
+            width: Width::B16,
+            ..
+        } if dst < 16 => {
+            *z16 |= old_z16 & (1u16 << dst);
+        }
         _ => {}
     }
 }
@@ -328,7 +356,8 @@ pub(crate) fn encode_arm64_bitmask_imm(is64: bool, val: u64) -> Option<(u32, u32
         } else {
             let inv = (!elem) & mask;
             let tz = inv.trailing_zeros();
-            tz + (inv >> tz).trailing_ones()
+            let r_raw = tz + (inv >> tz).trailing_ones();
+            if r_raw == size { 0 } else { r_raw }
         };
         if r >= size {
             return None;
@@ -357,6 +386,455 @@ pub(crate) fn encode_arm64_bitmask_imm(is64: bool, val: u64) -> Option<(u32, u32
 
 fn logical_imm(is64: bool, opc: u32, rd: u32, rn: u32, n: u32, immr: u32, imms: u32) -> u32 {
     sf(is64) | (opc << 29) | 0x1200_0000 | (n << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd
+}
+
+fn movn(is64: bool, rd: u32, imm16: u16, hw: u32) -> u32 {
+    sf(is64) | 0x1280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd
+}
+
+fn is_single_insn_mov_imm(is64: bool, val: u64) -> bool {
+    if !is64 {
+        let v = val as u32;
+        let lo = (v & 0xFFFF) as u16;
+        let hi = (v >> 16) as u16;
+        hi == 0 || lo == 0 || hi == 0xFFFF || lo == 0xFFFF
+    } else {
+        let mut non_zero = 0u32;
+        let mut non_ones = 0u32;
+        for hw in 0..4u32 {
+            let c = ((val >> (hw * 16)) & 0xFFFF) as u16;
+            if c != 0 {
+                non_zero += 1;
+            }
+            if c != 0xFFFF {
+                non_ones += 1;
+            }
+        }
+        non_zero <= 1 || non_ones <= 1
+    }
+}
+
+fn block_clobbers_hoist(bb: &crate::ir::BasicBlock) -> bool {
+    matches!(bb.term, Terminator::DirectCallExt { .. })
+        || bb.insts.iter().any(|i| {
+            matches!(
+                i,
+                IrInst::Syscall { .. }
+                    | IrInst::Int { .. }
+                    | IrInst::RepMovs { .. }
+                    | IrInst::RepStos { .. }
+                    | IrInst::VecSumU64Loop { .. }
+                    | IrInst::StridedStoreLoop { .. }
+                    | IrInst::XmmFillLoop { .. }
+            )
+        })
+}
+
+fn collect_hoist_const_cand(inst: &IrInst) -> Option<u64> {
+    match *inst {
+        IrInst::Store {
+            src: Operand::Imm(v),
+            width: Width::B32 | Width::B64,
+            ..
+        }
+        | IrInst::Mov {
+            src: Operand::Imm(v),
+            width: Width::B32 | Width::B64,
+            ..
+        } => {
+            let is64 = matches!(
+                *inst,
+                IrInst::Store {
+                    width: Width::B64,
+                    ..
+                } | IrInst::Mov {
+                    width: Width::B64,
+                    ..
+                }
+            );
+            if !is_single_insn_mov_imm(is64, v) {
+                Some(v)
+            } else {
+                None
+            }
+        }
+        IrInst::Cmp {
+            rhs: Operand::Imm(v),
+            width: Width::B32 | Width::B64,
+            ..
+        }
+        | IrInst::CmpMem {
+            rhs: Operand::Imm(v),
+            width: Width::B32 | Width::B64,
+            ..
+        } => {
+            let is64 = matches!(
+                *inst,
+                IrInst::Cmp {
+                    width: Width::B64,
+                    ..
+                } | IrInst::CmpMem {
+                    width: Width::B64,
+                    ..
+                }
+            );
+            if !(v <= 0xFFF || (v <= 0xFFF_000 && (v & 0xFFF) == 0))
+                && !is_single_insn_mov_imm(is64, v)
+            {
+                Some(v)
+            } else {
+                None
+            }
+        }
+        IrInst::Alu {
+            op,
+            src: Operand::Imm(v),
+            width: Width::B32 | Width::B64,
+            ..
+        }
+        | IrInst::Alu3 {
+            op,
+            rhs: Operand::Imm(v),
+            width: Width::B32 | Width::B64,
+            ..
+        } => {
+            let is64 = matches!(
+                *inst,
+                IrInst::Alu {
+                    width: Width::B64,
+                    ..
+                } | IrInst::Alu3 {
+                    width: Width::B64,
+                    ..
+                }
+            );
+            if matches!(op, AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar) {
+                return None;
+            }
+            if matches!(op, AluBinOp::Add | AluBinOp::Sub)
+                && (v <= 0xFFF || (v <= 0xFFF_000 && (v & 0xFFF) == 0))
+            {
+                return None;
+            }
+            if matches!(op, AluBinOp::And | AluBinOp::Or | AluBinOp::Xor)
+                && encode_arm64_bitmask_imm(is64, v).is_some()
+            {
+                return None;
+            }
+            if !is_single_insn_mov_imm(is64, v) {
+                Some(v)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn self_loop_would_hoist(bb: &crate::ir::BasicBlock, caps: TargetCaps) -> bool {
+    if bb.insts.iter().any(block_inst_is_barrier) {
+        return false;
+    }
+    if bb.insts.iter().any(|i| collect_hoist_const_cand(i).is_some()) {
+        return true;
+    }
+    if !caps.has_tso {
+        return false;
+    }
+    let written_mask: u16 = bb
+        .insts
+        .iter()
+        .fold(0u16, |m, inst| m | inst_written_gpr_mask(inst));
+    bb.insts.iter().any(|inst| {
+        let addr_w = match *inst {
+            IrInst::Load {
+                addr,
+                width,
+                order: MemOrder::Tso | MemOrder::Relaxed,
+                ..
+            }
+            | IrInst::Store {
+                addr,
+                width,
+                order: MemOrder::Tso | MemOrder::Relaxed,
+                ..
+            }
+            | IrInst::Alu {
+                src: Operand::Mem(addr),
+                width,
+                ..
+            }
+            | IrInst::Alu3 {
+                rhs: Operand::Mem(addr),
+                width,
+                ..
+            }
+            | IrInst::Mov {
+                src: Operand::Mem(addr),
+                width,
+                ..
+            }
+            | IrInst::MovZx {
+                src: Operand::Mem(addr),
+                src_width: width,
+                ..
+            }
+            | IrInst::Cmp {
+                rhs: Operand::Mem(addr),
+                width,
+                ..
+            } => Some((addr, width)),
+            _ => None,
+        };
+        if let Some((addr, width)) = addr_w {
+            if addr.seg == SegBase::None
+                && addr.abs_base.is_none()
+                && addr.disp != 0
+                && (-4095..=4095).contains(&addr.disp)
+            {
+                if let (Some(base), Some(idx)) = (addr.base, addr.index) {
+                    let b_inv = (addr.scale == 1 || addr.scale as u32 == width.bytes())
+                        && (base as usize) < 16
+                        && (idx as usize) < 16
+                        && (written_mask & (1u16 << base)) == 0
+                        && (written_mask & (1u16 << idx)) != 0;
+                    let i_inv = addr.scale == 1
+                        && (base as usize) < 16
+                        && (idx as usize) < 16
+                        && (written_mask & (1u16 << idx)) == 0
+                        && (written_mask & (1u16 << base)) != 0;
+                    return b_inv || i_inv;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn block_inst_is_barrier(i: &IrInst) -> bool {
+    matches!(
+        i,
+        IrInst::Syscall { .. }
+            | IrInst::Int { .. }
+            | IrInst::RepMovs { .. }
+            | IrInst::RepStos { .. }
+            | IrInst::VecSumU64Loop { .. }
+            | IrInst::StridedStoreLoop { .. }
+            | IrInst::XmmFillLoop { .. }
+    )
+}
+
+/// Computes multi-block natural-loop LICM constant hoisting into `X23..X26`.
+/// Returns `(preheader_hoists, block_loop_hoists)` indexed by block ID.
+fn compute_multiblock_licm(
+    region: &IrRegion,
+    caps: TargetCaps,
+) -> (Vec<Vec<(u64, u32)>>, Vec<Vec<(u64, u32)>>) {
+    let n = region.blocks.len();
+    let mut preheader_hoists: Vec<Vec<(u64, u32)>> = vec![Vec::new(); n];
+    let mut block_loop_hoists: Vec<Vec<(u64, u32)>> = vec![Vec::new(); n];
+    if n < 2 || n > 128 {
+        return (preheader_hoists, block_loop_hoists);
+    }
+
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut add_edge = |u: usize, v: usize| {
+        if v < n && !succs[u].contains(&v) {
+            succs[u].push(v);
+            preds[v].push(u);
+        }
+    };
+    for (i, bb) in region.blocks.iter().enumerate() {
+        match bb.term {
+            Terminator::Branch { target } => add_edge(i, target),
+            Terminator::CondBranch {
+                target,
+                fallthrough,
+                ..
+            }
+            | Terminator::CbzBranch {
+                target,
+                fallthrough,
+                ..
+            } => {
+                add_edge(i, target);
+                add_edge(i, fallthrough);
+            }
+            Terminator::SwitchTable { ref targets, .. } => {
+                for &t in targets {
+                    add_edge(i, t);
+                }
+            }
+            Terminator::DirectCallExt { fallthrough, .. } => add_edge(i, fallthrough),
+            _ => {}
+        }
+    }
+
+    // Reachability from entry block 0.
+    let mut reachable = vec![false; n];
+    let mut stack = vec![0usize];
+    reachable[0] = true;
+    while let Some(u) = stack.pop() {
+        for &v in &succs[u] {
+            if !reachable[v] {
+                reachable[v] = true;
+                stack.push(v);
+            }
+        }
+    }
+
+    // Dominators via iterative bitset dataflow.
+    let all_mask: u128 = if n == 128 { u128::MAX } else { (1u128 << n) - 1 };
+    let mut dom = vec![0u128; n];
+    dom[0] = 1u128;
+    for i in 1..n {
+        if reachable[i] {
+            dom[i] = all_mask;
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 1..n {
+            if !reachable[i] {
+                continue;
+            }
+            let mut inter = all_mask;
+            let mut any = false;
+            for &p in &preds[i] {
+                if reachable[p] {
+                    inter &= dom[p];
+                    any = true;
+                }
+            }
+            if any {
+                let new_d = inter | (1u128 << i);
+                if new_d != dom[i] {
+                    dom[i] = new_d;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let clobbers: Vec<bool> = region.blocks.iter().map(block_clobbers_hoist).collect();
+    let self_hoists: Vec<bool> = region
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, bb)| {
+            matches!(
+                bb.term,
+                Terminator::CondBranch { target, .. } | Terminator::CbzBranch { target, .. }
+                    if target == i
+            ) && self_loop_would_hoist(bb, caps)
+        })
+        .collect();
+
+    // Collect natural loops keyed by header.
+    let mut header_masks = vec![0u128; n];
+    for b in 0..n {
+        if !reachable[b] {
+            continue;
+        }
+        for &h in &succs[b] {
+            if h != b && (dom[b] & (1u128 << h)) != 0 {
+                let mut lmask = 1u128 << h;
+                if (lmask & (1u128 << b)) == 0 {
+                    lmask |= 1u128 << b;
+                    let mut rstack = vec![b];
+                    while let Some(u) = rstack.pop() {
+                        for &p in &preds[u] {
+                            if reachable[p] && (lmask & (1u128 << p)) == 0 {
+                                lmask |= 1u128 << p;
+                                rstack.push(p);
+                            }
+                        }
+                    }
+                }
+                header_masks[h] |= lmask;
+            }
+        }
+    }
+
+    let mut loops: Vec<(usize, u128)> = header_masks
+        .iter()
+        .enumerate()
+        .filter(|&(_, &m)| m != 0)
+        .map(|(h, &m)| (h, m))
+        .collect();
+    // Outermost first (largest block count), tie-break by smaller header ID.
+    loops.sort_by(|a, b| b.1.count_ones().cmp(&a.1.count_ones()).then_with(|| a.0.cmp(&b.0)));
+
+    const HOIST_REGS: [u32; 4] = [23, 24, 25, 26];
+    let mut claimed = 0u128;
+    for (h, lmask) in loops {
+        if h == 0 || (claimed & lmask) != 0 {
+            continue;
+        }
+        let mut bad = false;
+        let mut m = lmask;
+        while m != 0 {
+            let u = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if clobbers[u] || self_hoists[u] {
+                bad = true;
+                break;
+            }
+        }
+        if bad {
+            continue;
+        }
+        let out_preds: Vec<usize> = preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| reachable[p] && (lmask & (1u128 << p)) == 0)
+            .collect();
+        if out_preds.len() != 1 {
+            continue;
+        }
+        let pre = out_preds[0];
+        if (claimed & (1u128 << pre)) != 0
+            || self_hoists[pre]
+            || matches!(region.blocks[pre].term, Terminator::DirectCallExt { .. })
+        {
+            continue;
+        }
+        let mut seen: Vec<u64> = Vec::with_capacity(4);
+        let mut m2 = lmask;
+        while m2 != 0 && seen.len() < HOIST_REGS.len() {
+            let u = m2.trailing_zeros() as usize;
+            m2 &= m2 - 1;
+            for inst in &region.blocks[u].insts {
+                if seen.len() >= HOIST_REGS.len() {
+                    break;
+                }
+                if let Some(v) = collect_hoist_const_cand(inst) {
+                    if !seen.contains(&v) {
+                        seen.push(v);
+                    }
+                }
+            }
+        }
+        if seen.is_empty() {
+            continue;
+        }
+        let entries: Vec<(u64, u32)> = seen
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (v, HOIST_REGS[i]))
+            .collect();
+        claimed |= lmask | (1u128 << pre);
+        preheader_hoists[pre] = entries.clone();
+        let mut m3 = lmask;
+        while m3 != 0 {
+            let u = m3.trailing_zeros() as usize;
+            m3 &= m3 - 1;
+            block_loop_hoists[u] = entries.clone();
+        }
+    }
+    (preheader_hoists, block_loop_hoists)
 }
 
 pub struct Arm64Backend;
@@ -478,6 +956,7 @@ impl Arm64Backend {
 
         let flags_live_out = compute_flags_live_out(region);
         let allow_tbz = region.blocks.iter().map(|b| b.insts.len()).sum::<usize>() < 1500;
+        let (preheader_hoists, block_loop_hoists) = compute_multiblock_licm(region, caps);
         let mut bb_offsets = vec![0usize; region.blocks.len()];
         let mut bb_loop_body = vec![0usize; region.blocks.len()];
         let mut fixups: Vec<Fixup> = Vec::new();
@@ -687,6 +1166,8 @@ impl Arm64Backend {
                         }
                     }
                 }
+            } else if !block_loop_hoists[idx].is_empty() {
+                em.hoisted_consts = block_loop_hoists[idx].clone();
             }
             bb_loop_body[idx] = em.words.len();
 
@@ -739,6 +1220,14 @@ impl Arm64Backend {
                                 }
                             }
                             Operand::Imm(imm) => {
+                                if matches!(width, Width::B32 | Width::B64) {
+                                    if let Some(&(_, hr)) =
+                                        em.hoisted_consts.iter().find(|&&(v, _)| v == imm)
+                                    {
+                                        em.emit(mov_reg(is64, d, hr));
+                                        continue;
+                                    }
+                                }
                                 if is64 {
                                     em.emit_mov_imm64(d, imm);
                                 } else if width == Width::B32 {
@@ -761,6 +1250,14 @@ impl Arm64Backend {
                                 em.emit_load_mem(d, addr, src_width, MemOrder::Tso, caps);
                             }
                             Operand::Reg(s) => {
+                                if dst == s && dst < 16 {
+                                    if (src_width == Width::B8 && (zext8_mask & (1u16 << dst)) != 0)
+                                        || (src_width == Width::B16
+                                            && (zext16_mask & (1u16 << dst)) != 0)
+                                    {
+                                        continue;
+                                    }
+                                }
                                 let s = s as u32;
                                 match src_width {
                                     Width::B8 => em.emit(ubfm(false, d, s, 0, 7)),
@@ -784,6 +1281,12 @@ impl Arm64Backend {
                         let is64 = dst_width.is_64();
                         let s = match src {
                             Operand::Mem(addr) => {
+                                if src_width == Width::B32
+                                    && is64
+                                    && em.emit_load_mem_sw(d, addr, MemOrder::Tso, caps)
+                                {
+                                    continue;
+                                }
                                 em.emit_load_mem(d, addr, src_width, MemOrder::Tso, caps);
                                 d
                             }
@@ -852,6 +1355,54 @@ impl Arm64Backend {
                         let is64 = width.is_64();
                         if matches!(width, Width::B8 | Width::B16) {
                             let bits = width.bytes() * 8;
+                            if !set_flags
+                                && matches!(
+                                    op,
+                                    AluBinOp::Add
+                                        | AluBinOp::Sub
+                                        | AluBinOp::And
+                                        | AluBinOp::Or
+                                        | AluBinOp::Xor
+                                )
+                            {
+                                let mask = (1u64 << bits) - 1;
+                                if let Operand::Imm(v) = src {
+                                    let imm = (v & mask) as u32;
+                                    if matches!(op, AluBinOp::Add | AluBinOp::Sub) && imm <= 0xFFF {
+                                        let ins = if op == AluBinOp::Add {
+                                            add_imm12(false, false, SCR1, d, imm)
+                                        } else {
+                                            sub_imm12(false, false, SCR1, d, imm)
+                                        };
+                                        em.emit(ins);
+                                        em.emit(bfi(true, d, SCR1, bits));
+                                        continue;
+                                    }
+                                    if matches!(op, AluBinOp::And | AluBinOp::Or | AluBinOp::Xor) {
+                                        if let Some((n, immr, imms)) =
+                                            encode_arm64_bitmask_imm(false, imm as u64)
+                                        {
+                                            let opc = match op {
+                                                AluBinOp::And => 0,
+                                                AluBinOp::Or => 1,
+                                                AluBinOp::Xor => 2,
+                                                _ => unreachable!(),
+                                            };
+                                            em.emit(logical_imm(false, opc, SCR1, d, n, immr, imms));
+                                            em.emit(bfi(true, d, SCR1, bits));
+                                            continue;
+                                        }
+                                    }
+                                    em.emit_mov_imm32(SCR0, imm);
+                                    em.emit_alu(op, false, false, SCR1, d, SCR0);
+                                    em.emit(bfi(true, d, SCR1, bits));
+                                    continue;
+                                }
+                                let rhs = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
+                                em.emit_alu(op, false, false, SCR1, d, rhs);
+                                em.emit(bfi(true, d, SCR1, bits));
+                                continue;
+                            }
                             let rhs = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
                             em.emit(ubfm(false, SCR2, d, 0, bits - 1));
                             em.emit(ubfm(false, SCR0, rhs, 0, bits - 1));
@@ -1440,6 +1991,13 @@ impl Arm64Backend {
                                     em.emit(sub_imm12(is64, true, XZR, l, imm as u32));
                                     cf_inverted = true;
                                     continue;
+                                } else if imm <= 0xFFF_000 && (imm & 0xFFF) == 0 {
+                                    em.emit(
+                                        sub_imm12(is64, true, XZR, l, (imm >> 12) as u32)
+                                            | (1 << 22),
+                                    );
+                                    cf_inverted = true;
+                                    continue;
                                 }
                             }
                         } else {
@@ -1493,7 +2051,23 @@ impl Arm64Backend {
                         order,
                     } => {
                         em.emit_load_mem(SCR3, lhs_mem, width, order, caps);
-                        if matches!(width, Width::B8 | Width::B16) {
+                        if matches!(width, Width::B32 | Width::B64) {
+                            let is64 = width.is_64();
+                            if let Operand::Imm(imm) = rhs {
+                                if imm <= 0xFFF {
+                                    em.emit(sub_imm12(is64, true, XZR, SCR3, imm as u32));
+                                    cf_inverted = true;
+                                    continue;
+                                } else if imm <= 0xFFF_000 && (imm & 0xFFF) == 0 {
+                                    em.emit(
+                                        sub_imm12(is64, true, XZR, SCR3, (imm >> 12) as u32)
+                                            | (1 << 22),
+                                    );
+                                    cf_inverted = true;
+                                    continue;
+                                }
+                            }
+                        } else if matches!(width, Width::B8 | Width::B16) {
                             let use_k = flag_use_after(bb, cur_bi, flags_live_out[idx]);
                             if matches!(use_k, FlagUse::Dead | FlagUse::EqOnly | FlagUse::UnsignedEq) {
                                 let bits = width.bytes() * 8;
@@ -1534,6 +2108,24 @@ impl Arm64Backend {
                     IrInst::Test { lhs, rhs, width } => {
                         let l = lhs as u32;
                         if matches!(width, Width::B32 | Width::B64) {
+                            if rhs == Operand::Reg(lhs)
+                                && allow_tbz
+                                && !flags_live_out[idx]
+                                && bb.insts[(cur_bi + 1)..]
+                                    .iter()
+                                    .all(|i| matches!(i, IrInst::GuestPc(_)))
+                                && matches!(
+                                    bb.term,
+                                    Terminator::CondBranch {
+                                        cc: CondCode::S | CondCode::Ns,
+                                        ..
+                                    }
+                                )
+                            {
+                                let bit = if width.is_64() { 63u8 } else { 31u8 };
+                                pending_tbz = Some((l, bit));
+                                continue;
+                            }
                             if let Operand::Imm(imm) = rhs {
                                 if let Some((n, immr, imms)) =
                                     encode_arm64_bitmask_imm(width.is_64(), imm)
@@ -3197,6 +3789,18 @@ impl Arm64Backend {
                 );
             }
 
+            // Emit multi-block natural-loop LICM constants in preheader (MOVZ/MOVN/MOVK preserve NZCV).
+            if !preheader_hoists[idx].is_empty() {
+                for &(val, r) in &preheader_hoists[idx] {
+                    if val <= u32::MAX as u64 {
+                        em.emit_mov_imm32(r, val as u32);
+                    } else {
+                        em.emit_mov_imm64(r, val);
+                    }
+                    em.licm_consts_hoisted += 1;
+                }
+            }
+
             match bb.term {
                 Terminator::Branch { target } => {
                     if target != idx + 1 {
@@ -3216,7 +3820,7 @@ impl Arm64Backend {
                     fallthrough,
                 } => {
                     if let Some((rt, bit)) = pending_tbz {
-                        let is_nz = cc == CondCode::B;
+                        let is_nz = matches!(cc, CondCode::B | CondCode::S);
                         if target == idx + 1 && fallthrough != idx + 1 {
                             let wi = em.words.len();
                             em.emit(0x3600_0000);
@@ -3725,22 +4329,108 @@ impl Emitter {
     }
 
     fn emit_mov_imm32(&mut self, rd: u32, val: u32) {
-        self.emit(movz(false, rd, (val & 0xFFFF) as u16, 0));
+        let lo = (val & 0xFFFF) as u16;
         let hi = (val >> 16) as u16;
-        if hi != 0 {
-            self.emit(movk(false, rd, hi, 1));
+        if lo == 0 && hi != 0 {
+            self.emit(movz(false, rd, hi, 1));
+        } else if hi == 0xFFFF {
+            self.emit(movn(false, rd, !lo, 0));
+        } else if lo == 0xFFFF {
+            self.emit(movn(false, rd, !hi, 1));
+        } else {
+            self.emit(movz(false, rd, lo, 0));
+            if hi != 0 {
+                self.emit(movk(false, rd, hi, 1));
+            }
         }
     }
 
     fn emit_mov_imm64(&mut self, rd: u32, val: u64) {
-        let lo = (val & 0xFFFF) as u16;
-        self.emit(movz(true, rd, lo, 0));
-        for hw in 1..4u32 {
-            let chunk = ((val >> (hw * 16)) & 0xFFFF) as u16;
-            if chunk != 0 {
-                self.emit(movk(true, rd, chunk, hw));
+        let hws = [
+            (val & 0xFFFF) as u16,
+            ((val >> 16) & 0xFFFF) as u16,
+            ((val >> 32) & 0xFFFF) as u16,
+            ((val >> 48) & 0xFFFF) as u16,
+        ];
+        let zero_hws = hws.iter().filter(|&&c| c == 0).count();
+        let ones_hws = hws.iter().filter(|&&c| c == 0xFFFF).count();
+        if ones_hws > zero_hws {
+            if let Some(first_hw) = hws.iter().position(|&c| c != 0xFFFF) {
+                self.emit(movn(true, rd, !hws[first_hw], first_hw as u32));
+                for (hw, &chunk) in hws.iter().enumerate() {
+                    if hw != first_hw && chunk != 0xFFFF {
+                        self.emit(movk(true, rd, chunk, hw as u32));
+                    }
+                }
+            } else {
+                self.emit(movn(true, rd, 0, 0));
+            }
+        } else if let Some(first_hw) = hws.iter().position(|&c| c != 0) {
+            self.emit(movz(true, rd, hws[first_hw], first_hw as u32));
+            for (hw, &chunk) in hws.iter().enumerate() {
+                if hw != first_hw && chunk != 0 {
+                    self.emit(movk(true, rd, chunk, hw as u32));
+                }
+            }
+        } else {
+            self.emit(movz(true, rd, 0, 0));
+        }
+    }
+
+    fn emit_load_mem_sw(
+        &mut self,
+        dst: u32,
+        addr: MemAddr,
+        order: MemOrder,
+        caps: TargetCaps,
+    ) -> bool {
+        let use_acquire = match order {
+            MemOrder::Acquire | MemOrder::SeqCst => true,
+            MemOrder::Tso => !caps.has_tso,
+            MemOrder::Relaxed | MemOrder::Release => false,
+        };
+        if !use_acquire && addr.seg == SegBase::None && addr.abs_base.is_none() {
+            if let (Some(base), None) = (addr.base, addr.index) {
+                if addr.disp >= 0 && addr.disp % 4 == 0 && (addr.disp / 4) <= 4095 {
+                    self.tso_plain_loads += 1;
+                    self.addr_modes_fused += 1;
+                    self.emit(
+                        0xB980_0000
+                            | ((((addr.disp / 4) as u32) & 0xFFF) << 10)
+                            | ((base as u32) << 5)
+                            | dst,
+                    );
+                    return true;
+                }
+                if (-256..=255).contains(&addr.disp) {
+                    self.tso_plain_loads += 1;
+                    self.addr_modes_fused += 1;
+                    self.emit(
+                        0xB880_0000
+                            | (((addr.disp as u32) & 0x1FF) << 12)
+                            | ((base as u32) << 5)
+                            | dst,
+                    );
+                    return true;
+                }
+            }
+            if let (Some(base), Some(idx), 0) = (addr.base, addr.index, addr.disp) {
+                if addr.scale == 1 || addr.scale == 4 {
+                    self.tso_plain_loads += 1;
+                    self.addr_modes_fused += 1;
+                    let s_bit = (addr.scale == 4) as u32;
+                    self.emit(
+                        0xB8A0_6800
+                            | (s_bit << 12)
+                            | ((idx as u32) << 16)
+                            | ((base as u32) << 5)
+                            | dst,
+                    );
+                    return true;
+                }
             }
         }
+        false
     }
 
     fn emit_load_xmm_const16(&mut self, vd: u32, tbl: [u8; 16]) {

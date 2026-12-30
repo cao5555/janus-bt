@@ -1385,14 +1385,25 @@ fn lift_imul(inst: &Instruction, insts: &mut Vec<IrInst>) -> Result<(), String> 
             let width = reg_width(inst.op_register(0));
             let src = extract_operand_or_mem(inst, 1, width)?;
             let imm = extract_operand(inst, 2, width)?;
-            insts.push(IrInst::Mov { dst, src, width });
-            insts.push(IrInst::Alu {
-                op: AluBinOp::Mul,
-                dst,
-                src: imm,
-                width,
-                set_flags: true,
-            });
+            if let Operand::Reg(lhs) = src {
+                insts.push(IrInst::Alu3 {
+                    op: AluBinOp::Mul,
+                    dst,
+                    lhs,
+                    rhs: imm,
+                    width,
+                    set_flags: true,
+                });
+            } else {
+                insts.push(IrInst::Mov { dst, src, width });
+                insts.push(IrInst::Alu {
+                    op: AluBinOp::Mul,
+                    dst,
+                    src: imm,
+                    width,
+                    set_flags: true,
+                });
+            }
             Ok(())
         }
         c => Err(format!("unsupported IMUL operand count {c}")),

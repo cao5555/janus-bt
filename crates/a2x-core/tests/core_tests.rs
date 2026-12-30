@@ -3635,3 +3635,163 @@ fn test_phase58_scaled_xmm_fill_loop() {
         assert_eq!(st.regs[8], 1);
     }
 }
+
+#[test]
+fn test_phase59_bitmask_imm_encoding_and_movn_shifted_cmp() {
+    use a2x_core::backend::arm64::Arm64Backend;
+    use a2x_core::backend::HostBackend;
+    use a2x_core::caps::TargetCaps;
+    use a2x_core::ir::{
+        AluBinOp, BasicBlock, CondCode, GuestArch, IrInst, IrRegion, Operand, Terminator, Width,
+    };
+    use a2x_core::opt::optimize_region_full;
+    use a2x_core::state::CpuState;
+
+    let mut r = IrRegion {
+        arch: GuestArch::X86_64,
+        entry_va: 0xE0000,
+        blocks: vec![BasicBlock {
+            id: 0,
+            start_va: 0xE0000,
+            insts: vec![
+                // Low-aligned bitmask immediates (previously rejected by r_raw == size bug!)
+                IrInst::Alu3 { op: AluBinOp::And, dst: 1, lhs: 0, rhs: Operand::Imm(0x1), width: Width::B32, set_flags: false },
+                IrInst::Alu3 { op: AluBinOp::And, dst: 2, lhs: 0, rhs: Operand::Imm(0xF), width: Width::B32, set_flags: false },
+                IrInst::Alu3 { op: AluBinOp::Or, dst: 3, lhs: 0, rhs: Operand::Imm(0xFF), width: Width::B64, set_flags: false },
+                IrInst::Alu3 { op: AluBinOp::Xor, dst: 5, lhs: 0, rhs: Operand::Imm(0xFFFF), width: Width::B32, set_flags: false },
+                // MOVN / single-halfword MOVZ
+                IrInst::Mov { dst: 6, src: Operand::Imm(0xFFFF_FFFF), width: Width::B32 },
+                IrInst::Mov { dst: 7, src: Operand::Imm(0xFFFF_0000), width: Width::B32 },
+                IrInst::Mov { dst: 8, src: Operand::Imm(0x40000), width: Width::B32 },
+                IrInst::Mov { dst: 9, src: Operand::Imm(0xFFFF_FFFF_FFFF_FF00), width: Width::B64 },
+                // Shifted imm12 Cmp
+                IrInst::Cmp { lhs: 0, rhs: Operand::Imm(0x40000), width: Width::B32 },
+                IrInst::SetCc { dst: 10, cc: CondCode::Ae },
+            ],
+            term: Terminator::Return,
+        }],
+    };
+    optimize_region_full(&mut r, true, true, false);
+    let code = Arm64Backend.compile(&r, TargetCaps::detect_host()).unwrap();
+    let body_words = &code.code[code.body_entry_offset..];
+    // 4 logical_imm + 4 single-insn MOVN/MOVZ + 1 shifted SUBS + 2 CSET/BFI + 1 CBZ ret_compat (plus epilogue)
+    // Verify low-aligned AND w1, w0, #0x1 (0x1200_0001) and AND w2, w0, #0xf (0x1200_0C02) and shifted SUBS wzr, w0, #0x40, lsl #12 (0x7141_001F).
+    let words: Vec<u32> = body_words
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert!(words.contains(&0x1200_0001), "expected AND w1, w0, #1, got {words:#x?}");
+    assert!(words.contains(&0x1200_0C02), "expected AND w2, w0, #0xf, got {words:#x?}");
+    assert!(words.contains(&0x7141_001F), "expected CMP w0, #0x40, lsl #12, got {words:#x?}");
+    assert!(words.contains(&0x1280_0006), "expected MOVN w6, #0, got {words:#x?}");
+
+    let mem = a2x_core::jit_mem::JitMemory::from_code(&code.code).unwrap();
+    let f = mem.as_fn();
+    for &x in &[0u64, 0x3FFFF, 0x40000, 0x1234_567F] {
+        let mut st = CpuState::new(0xE0000, false);
+        st.regs[0] = x;
+        f(&mut st);
+        assert_eq!(st.regs[1], x & 0x1);
+        assert_eq!(st.regs[2], x & 0xF);
+        assert_eq!(st.regs[3], x | 0xFF);
+        assert_eq!(st.regs[5], ((x as u32) ^ 0xFFFF) as u64);
+        assert_eq!(st.regs[6], 0xFFFF_FFFF);
+        assert_eq!(st.regs[7], 0xFFFF_0000);
+        assert_eq!(st.regs[8], 0x40000);
+        assert_eq!(st.regs[9], 0xFFFF_FFFF_FFFF_FF00);
+        assert_eq!(st.regs[10], ((x as u32) >= 0x40000) as u64);
+    }
+}
+
+#[test]
+fn test_phase59_fast_b8_alu_zext_ldrsw_test_tbz_and_multiblock_licm() {
+    use a2x_core::ir::GuestArch;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RCX, REG_RDI, REG_RSI};
+
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    let mut eng = ExecutionEngine::new(cfg);
+
+    // 1. Fast B8 ALU + zext preservation + self-MovZx elision (JSON digit loop shape).
+    //    movzbl (%rdi), %esi; addb $-0x30, %sil; cmpb $9, %sil; ja out; movzbl %sil, %esi; movl %esi, %eax; ret; out: movl $-1, %eax; ret
+    let b8_code: Vec<u8> = vec![
+        0x0F, 0xB6, 0x37,       // movzbl (%rdi), %esi
+        0x40, 0x80, 0xC6, 0xD0, // addb $-0x30, %sil
+        0x40, 0x80, 0xFE, 0x09, // cmpb $9, %sil
+        0x77, 0x07,             // ja out (+7)
+        0x40, 0x0F, 0xB6, 0xF6, // movzbl %sil, %esi
+        0x89, 0xF0,             // movl %esi, %eax
+        0xC3,                   // ret
+        0xB8, 0xFF, 0xFF, 0xFF, 0xFF, // movl $-1, %eax
+        0xC3,                   // ret
+    ];
+    let reg_b8 = eng.compile_region(&b8_code, 0xE1000, 0xE1000, GuestArch::X86_64).unwrap();
+    for ch in [0u8, b'/', b'0', b'5', b'9', b':', 0xFF] {
+        let m = [ch];
+        let mut st = CpuState::new(0xE1000, false);
+        st.regs[REG_RDI as usize] = m.as_ptr() as u64;
+        st.regs[REG_RSI as usize] = 0xDEAD_BEEF_1234_5678;
+        reg_b8.execute_once(&mut st);
+        let exp = if (b'0'..=b'9').contains(&ch) {
+            (ch - b'0') as u64
+        } else {
+            0xFFFF_FFFFu64
+        };
+        assert_eq!(st.regs[REG_RAX as usize], exp, "ch=0x{ch:02x}");
+    }
+
+    // 2. LDRSW + Test+js -> TBNZ + 3-op IMUL Alu3.
+    //    imull $0x9e3779b1, %esi, %r8d; movslq (%rdi,%rcx,4), %rax; testq %rax, %rax; js neg; ret; neg: movl $77, %eax; ret
+    let ldrsw_code: Vec<u8> = vec![
+        0x44, 0x69, 0xC6, 0xB1, 0x79, 0x37, 0x9E, // imull $0x9e3779b1, %esi, %r8d
+        0x48, 0x63, 0x04, 0x8F,                   // movslq (%rdi,%rcx,4), %rax
+        0x48, 0x85, 0xC0,                         // testq %rax, %rax
+        0x78, 0x01,                               // js neg (+1)
+        0xC3,                                     // ret
+        0xB8, 77, 0, 0, 0,                        // movl $77, %eax
+        0xC3,                                     // ret
+    ];
+    let reg_sw = eng.compile_region(&ldrsw_code, 0xE2000, 0xE2000, GuestArch::X86_64).unwrap();
+    let arr = [42i32, -1i32, 0i32, i32::MIN];
+    for (i, &v) in arr.iter().enumerate() {
+        let mut st = CpuState::new(0xE2000, false);
+        st.regs[REG_RDI as usize] = arr.as_ptr() as u64;
+        st.regs[REG_RCX as usize] = i as u64;
+        st.regs[REG_RSI as usize] = 0x12345;
+        reg_sw.execute_once(&mut st);
+        assert_eq!(st.regs[8], (0x12345u32.wrapping_mul(0x9E37_79B1)) as u64);
+        assert_eq!(st.regs[REG_RAX as usize], if v < 0 { 77 } else { v as u64 });
+    }
+
+    // 3. Multi-block natural-loop LICM hoisting FNV prime 0x01000193 into X23..X26.
+    //    movl $0x811c9dc5, %eax; jmp hdr
+    //    hdr: testl %edi, %edi; jz done
+    //    body: xorl %edi, %eax; imull $0x01000193, %eax, %eax; decl %edi; jmp hdr
+    //    done: ret
+    let mb_code: Vec<u8> = vec![
+        0xB8, 0xC5, 0x9D, 0x1C, 0x81,       // movl $0x811c9dc5, %eax
+        0xEB, 0x00,                         // jmp hdr (fallthrough)
+        0x85, 0xFF,                         // hdr: testl %edi, %edi
+        0x74, 0x0C,                         // jz done (+12)
+        0x31, 0xF8,                         // body: xorl %edi, %eax
+        0x69, 0xC0, 0x93, 0x01, 0x00, 0x01, // imull $0x01000193, %eax, %eax
+        0xFF, 0xCF,                         // decl %edi
+        0xEB, 0xF0,                         // jmp hdr (-16 -> offset 7)
+        0xC3,                               // done: ret
+    ];
+    let reg_mb = eng.compile_region(&mb_code, 0xE3000, 0xE3000, GuestArch::X86_64).unwrap();
+    assert!(
+        reg_mb.opt_stats.licm_consts_hoisted >= 1,
+        "expected multi-block LICM to hoist 0x01000193, got {:?}",
+        reg_mb.opt_stats
+    );
+    let mut st = CpuState::new(0xE3000, false);
+    st.regs[REG_RDI as usize] = 10;
+    reg_mb.execute_once(&mut st);
+    let mut exp = 0x811c_9dc5u32;
+    for k in (1..=10u32).rev() {
+        exp = (exp ^ k).wrapping_mul(0x0100_0193);
+    }
+    assert_eq!(st.regs[REG_RAX as usize], exp as u64);
+}

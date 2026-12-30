@@ -2216,6 +2216,28 @@ fn run_block_peepholes(insts: &mut Vec<IrInst>, has_tso: bool, stats: &mut OptSt
             } else {
                 cur
             }
+        } else if let IrInst::Alu3 {
+            op: AluBinOp::Mul,
+            dst,
+            lhs,
+            rhs: Operand::Imm(k),
+            width,
+            set_flags: false,
+        } = cur
+        {
+            if k > 1 && k.is_power_of_two() {
+                stats.strength_reduced += 1;
+                IrInst::Alu3 {
+                    op: AluBinOp::Shl,
+                    dst,
+                    lhs,
+                    rhs: Operand::Imm(k.trailing_zeros() as u64),
+                    width,
+                    set_flags: false,
+                }
+            } else {
+                cur
+            }
         } else {
             cur
         };
