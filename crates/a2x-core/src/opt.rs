@@ -1395,7 +1395,12 @@ fn unroll_counted_ne_loops(region: &mut IrRegion, stats: &mut OptStats) -> usize
     let mut unrolled = 0;
     let can_use_v24_v30 = region.arch != GuestArch::Arm64
         && !region.blocks.iter().any(|bb| {
-            matches!(bb.term, Terminator::DirectCallExt { .. })
+            matches!(
+                bb.term,
+                Terminator::DirectCallExt { .. }
+                    | Terminator::IndirectCallExt { .. }
+                    | Terminator::IndirectMemCallExt { .. }
+            )
                 || bb.insts.iter().any(|i| {
                     matches!(
                         i,
@@ -2671,6 +2676,8 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 Terminator::CondBranch { .. }
                 | Terminator::DirectBranchExt { .. }
                 | Terminator::DirectCallExt { .. }
+                | Terminator::IndirectCallExt { .. }
+                | Terminator::IndirectMemCallExt { .. }
                 | Terminator::IndirectBranch { .. }
                 | Terminator::IndirectMemBranch { .. }
                 | Terminator::Return
@@ -2730,6 +2737,8 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             Terminator::CondBranch { .. }
             | Terminator::DirectBranchExt { .. }
             | Terminator::DirectCallExt { .. }
+            | Terminator::IndirectCallExt { .. }
+            | Terminator::IndirectMemCallExt { .. }
             | Terminator::IndirectBranch { .. }
             | Terminator::IndirectMemBranch { .. }
             | Terminator::Return

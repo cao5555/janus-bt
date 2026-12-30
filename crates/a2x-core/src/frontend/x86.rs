@@ -182,7 +182,8 @@ impl X86Frontend {
                                 continue;
                             }
                         }
-                        if is_near_branch(inst.op_kind(0))
+                        if (is_near_branch(inst.op_kind(0))
+                            || matches!(inst.op_kind(0), OpKind::Register | OpKind::Memory))
                             && next_va >= base_va
                             && next_va < end_va
                         {
@@ -698,6 +699,26 @@ impl X86Frontend {
                             if let Some(&fall_bb) = va_to_id.get(&next_va) {
                                 term = Terminator::DirectCallExt {
                                     target_va: inst.near_branch_target(),
+                                    ret_va: next_va,
+                                    fallthrough: fall_bb,
+                                };
+                                break;
+                            }
+                        } else if inst.op_kind(0) == OpKind::Register {
+                            if let Some(&fall_bb) = va_to_id.get(&next_va) {
+                                let reg = reg_index(inst.op_register(0))?;
+                                term = Terminator::IndirectCallExt {
+                                    reg,
+                                    ret_va: next_va,
+                                    fallthrough: fall_bb,
+                                };
+                                break;
+                            }
+                        } else if inst.op_kind(0) == OpKind::Memory {
+                            if let Some(&fall_bb) = va_to_id.get(&next_va) {
+                                let addr = extract_mem_addr(inst)?;
+                                term = Terminator::IndirectMemCallExt {
+                                    addr,
                                     ret_va: next_va,
                                     fallthrough: fall_bb,
                                 };

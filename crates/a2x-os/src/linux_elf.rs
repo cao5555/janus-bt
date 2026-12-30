@@ -1519,7 +1519,7 @@ mod tests {
         .expect("run direct plt elision");
         assert_eq!(handler.exit_code, Some(5));
         assert_eq!(eng.native_thunk_hits, 2);
-        // Entry (0x00) + 2 post-thunk return continuations (0x0C, 0x15); neither PLT stub (0x20/0x30) is compiled.
-        assert_eq!(eng.region_count(), 3);
+        // Inline BL thunk trampolines keep entry + both post-PLT continuations in 1 single region!
+        assert_eq!(eng.region_count(), 1);
     }
 }

@@ -58,6 +58,71 @@ struct CallSlowStub {
 struct PicColdStub {
     slot_word_idx: usize,
     slot_num: u32,
+    is_call: bool,
+}
+
+/// Emit a self-contained ARM64 trampoline that invokes an x86_64 SysV `NativeThunkFn`
+/// directly from `MAP_JIT` without tearing down the caller's prologue/epilogue.
+///
+/// Called via `BL` (direct patch / 7-word call-PIC / `BLR` IBC) or tail-call `B`:
+/// saves guest `X0..X15` + `Q0..Q15`, calls `helper(state, thunk_fn_ptr)`, reloads guest
+/// state, pops guest `ret_va`, and uses hardware `RET` when `ret_va == X22`.
+/// On `exit()`/`abort()`/`__libc_start_main` or shadow-RAS mismatch, unwinds to `X29`
+/// and returns `EXIT_BRANCH` with `state.rip = popped_ret_va` and updated `RSP`.
+pub fn emit_arm64_thunk_trampoline(thunk_fn_ptr: usize, helper_ptr: usize) -> Vec<u8> {
+    let mut words = Vec::with_capacity(80);
+    let emit_mov64 = |words: &mut Vec<u32>, rd: u32, val: u64| {
+        words.push(movz(true, rd, (val & 0xFFFF) as u16, 0));
+        words.push(movk(true, rd, ((val >> 16) & 0xFFFF) as u16, 1));
+        words.push(movk(true, rd, ((val >> 32) & 0xFFFF) as u16, 2));
+        words.push(movk(true, rd, ((val >> 48) & 0xFFFF) as u16, 3));
+    };
+    words.push(stp_pre(22, 30, SP, -16));
+    for pair in 0..8 {
+        let r = (pair * 2) as u32;
+        words.push(stp_off(r, r + 1, STATE_PTR, (pair * 16) as i32));
+    }
+    for qp in 0..8u32 {
+        words.push(stp_q_off(qp * 2, qp * 2 + 1, STATE_PTR, (OFF_XMM + qp * 32) as i32));
+    }
+    words.push(mov_reg(true, 0, STATE_PTR));
+    emit_mov64(&mut words, 1, thunk_fn_ptr as u64);
+    emit_mov64(&mut words, SCR0, helper_ptr as u64);
+    words.push(0xD63F_0000 | (SCR0 << 5)); // BLR X16 -> invoke_native_thunk_fast(state, thunk_ptr)
+    for qp in 0..8u32 {
+        words.push(ldp_q_off(qp * 2, qp * 2 + 1, STATE_PTR, (OFF_XMM + qp * 32) as i32));
+    }
+    for pair in 0..8 {
+        let r = (pair * 2) as u32;
+        words.push(ldp_off(r, r + 1, STATE_PTR, (pair * 16) as i32));
+    }
+    words.push(ldp_post(22, 30, SP, 16));
+    words.push(ldr_post_idx(Width::B64, SCR0, REG_RSP as u32, 8));
+    words.push(sub_reg(true, true, XZR, SCR0, 22)); // cmp x16, x22
+    words.push(0x5400_0041); // b.ne +8 (skip RET -> slow_exit)
+    words.push(0xD65F_03C0); // RET (hardware ARM64 RAS!)
+    // slow_exit: persist updated RSP + popped rip and unwind cleanly to Rust runtime.
+    words.push(str_uimm(Width::B64, REG_RSP as u32, STATE_PTR, (REG_RSP as u32) * 8));
+    words.push(str_uimm(Width::B64, SCR0, STATE_PTR, OFF_RIP));
+    words.push(movz(false, SCR1, EXIT_BRANCH as u16, 0));
+    words.push(str_uimm(Width::B32, SCR1, STATE_PTR, OFF_EXIT_REASON));
+    words.push(str_uimm(Width::B32, XZR, STATE_PTR, OFF_EXIT_IMM));
+    words.push(add_imm12(true, false, SP, 29, 0));
+    for qp in 0..4u32 {
+        words.push(ldp_q_off(8 + qp * 2, 9 + qp * 2, SP, (96 + qp * 32) as i32));
+    }
+    words.push(ldp_off(27, 28, SP, 80));
+    words.push(ldp_off(25, 26, SP, 64));
+    words.push(ldp_off(23, 24, SP, 48));
+    words.push(ldp_off(21, 22, SP, 32));
+    words.push(ldp_off(19, 20, SP, 16));
+    words.push(ldp_post(29, 30, SP, 224));
+    words.push(0xD65F_03C0); // RET
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
 }
 
 struct SwitchTableEmit {
@@ -106,6 +171,8 @@ fn compute_flags_live_out(region: &IrRegion) -> Vec<bool> {
                 Terminator::CondBranch { .. }
                 | Terminator::DirectBranchExt { .. }
                 | Terminator::DirectCallExt { .. }
+                | Terminator::IndirectCallExt { .. }
+                | Terminator::IndirectMemCallExt { .. }
                 | Terminator::IndirectBranch { .. }
                 | Terminator::IndirectMemBranch { .. }
                 | Terminator::Exit { .. } => true,
@@ -420,7 +487,12 @@ fn is_single_insn_mov_imm(is64: bool, val: u64) -> bool {
 }
 
 fn block_clobbers_hoist(bb: &crate::ir::BasicBlock) -> bool {
-    matches!(bb.term, Terminator::DirectCallExt { .. })
+    matches!(
+        bb.term,
+        Terminator::DirectCallExt { .. }
+            | Terminator::IndirectCallExt { .. }
+            | Terminator::IndirectMemCallExt { .. }
+    )
         || bb.insts.iter().any(|i| {
             matches!(
                 i,
@@ -671,7 +743,9 @@ fn compute_multiblock_licm(
                     add_edge(i, t);
                 }
             }
-            Terminator::DirectCallExt { fallthrough, .. } => add_edge(i, fallthrough),
+            Terminator::DirectCallExt { fallthrough, .. }
+            | Terminator::IndirectCallExt { fallthrough, .. }
+            | Terminator::IndirectMemCallExt { fallthrough, .. } => add_edge(i, fallthrough),
             _ => {}
         }
     }
@@ -802,7 +876,12 @@ fn compute_multiblock_licm(
         let pre = out_preds[0];
         if (claimed & (1u128 << pre)) != 0
             || self_hoists[pre]
-            || matches!(region.blocks[pre].term, Terminator::DirectCallExt { .. })
+            || matches!(
+                region.blocks[pre].term,
+                Terminator::DirectCallExt { .. }
+                    | Terminator::IndirectCallExt { .. }
+                    | Terminator::IndirectMemCallExt { .. }
+            )
         {
             continue;
         }
@@ -912,10 +991,14 @@ impl Arm64Backend {
 
         // Hoist shadow-RAS (x22, x30) save/restore to ONCE per region entry/exit
         // (only for regions containing a DirectCallExt; leaf regions pay 0 overhead).
-        let has_direct_calls = region
-            .blocks
-            .iter()
-            .any(|bb| matches!(bb.term, Terminator::DirectCallExt { .. }));
+        let has_direct_calls = region.blocks.iter().any(|bb| {
+            matches!(
+                bb.term,
+                Terminator::DirectCallExt { .. }
+                    | Terminator::IndirectCallExt { .. }
+                    | Terminator::IndirectMemCallExt { .. }
+            )
+        });
         if has_direct_calls {
             // Guard host shadow stack depth (< 64 KiB = 4096 nested calls) once per entry.
             em.emit(add_imm12(true, false, SCR1, SP, 0));    // mov x17, sp
@@ -4022,6 +4105,7 @@ impl Arm64Backend {
                             pic_cold_stubs.push(PicColdStub {
                                 slot_word_idx: s_wi,
                                 slot_num,
+                                is_call: false,
                             });
                         }
                     }
@@ -4085,6 +4169,155 @@ impl Arm64Backend {
                         targets: targets.clone(),
                     });
                 }
+                Terminator::IndirectCallExt {
+                    reg,
+                    ret_va,
+                    fallthrough,
+                } => {
+                    em.emit(mov_reg(true, SCR0, reg as u32));
+                    em.emit_mov_imm64(22, ret_va);
+                    em.emit(str_pre_idx(
+                        ptr_w,
+                        22,
+                        REG_RSP as u32,
+                        -(ptr_w.bytes() as i16),
+                    ));
+                    if opts.enable_pic {
+                        em.pic_sites.push(PicSite {
+                            host_offset: (em.words.len() * 4) as u32,
+                        });
+                        // 2-slot call-PIC (7 words = 28B each: slot + B fallthrough).
+                        for slot_num in 0..2u32 {
+                            let s_wi = em.words.len();
+                            em.emit(0x1400_0000); // B cold_pic_stub
+                            for _ in 0..5 {
+                                em.emit(0xD503_201F); // NOP
+                            }
+                            let wf = em.words.len();
+                            em.emit(0x1400_0000); // B fallthrough
+                            fixups.push(Fixup {
+                                word_idx: wf,
+                                src_bb: idx,
+                                target_bb: fallthrough,
+                                kind: FixupKind::B,
+                            });
+                            pic_cold_stubs.push(PicColdStub {
+                                slot_word_idx: s_wi,
+                                slot_num,
+                                is_call: true,
+                            });
+                        }
+                    }
+                    // Per-site inline 16K IBC probe ending in `BLR X17` to pair with hardware `RET`.
+                    em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_IBC_PTR));
+                    let wi_null = em.words.len();
+                    em.emit(0xB400_0000);
+                    ibc_miss_fixups.push(LabelFixup {
+                        word_idx: wi_null,
+                        kind: FixupKind::Cbz(SCR1),
+                    });
+                    em.emit(ubfx64(SCR2, SCR0, 2, 14));
+                    em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4));
+                    em.emit(ldr_uimm(Width::B64, SCR2, SCR1, 0));
+                    em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
+                    let wi_miss = em.words.len();
+                    em.emit(0x5400_0000);
+                    ibc_miss_fixups.push(LabelFixup {
+                        word_idx: wi_miss,
+                        kind: FixupKind::BCond(1 /* NE */),
+                    });
+                    if opts.count_ibc_hits {
+                        em.emit(ldr_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+                        em.emit(add_imm12(true, false, SCR2, SCR2, 1));
+                        em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+                    }
+                    em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8));
+                    em.emit(0xD63F_0000 | (SCR1 << 5)); // BLR X17
+                    if fallthrough != idx + 1 {
+                        let wf = em.words.len();
+                        em.emit(0x1400_0000);
+                        fixups.push(Fixup {
+                            word_idx: wf,
+                            src_bb: idx,
+                            target_bb: fallthrough,
+                            kind: FixupKind::B,
+                        });
+                    }
+                }
+                Terminator::IndirectMemCallExt {
+                    addr,
+                    ret_va,
+                    fallthrough,
+                } => {
+                    em.emit_addr(SCR0, addr);
+                    em.emit(ldr_uimm0(ptr_w, SCR0, SCR0));
+                    em.emit_mov_imm64(22, ret_va);
+                    em.emit(str_pre_idx(
+                        ptr_w,
+                        22,
+                        REG_RSP as u32,
+                        -(ptr_w.bytes() as i16),
+                    ));
+                    if opts.enable_pic {
+                        em.pic_sites.push(PicSite {
+                            host_offset: (em.words.len() * 4) as u32,
+                        });
+                        for slot_num in 0..2u32 {
+                            let s_wi = em.words.len();
+                            em.emit(0x1400_0000);
+                            for _ in 0..5 {
+                                em.emit(0xD503_201F);
+                            }
+                            let wf = em.words.len();
+                            em.emit(0x1400_0000);
+                            fixups.push(Fixup {
+                                word_idx: wf,
+                                src_bb: idx,
+                                target_bb: fallthrough,
+                                kind: FixupKind::B,
+                            });
+                            pic_cold_stubs.push(PicColdStub {
+                                slot_word_idx: s_wi,
+                                slot_num,
+                                is_call: true,
+                            });
+                        }
+                    }
+                    em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_IBC_PTR));
+                    let wi_null = em.words.len();
+                    em.emit(0xB400_0000);
+                    ibc_miss_fixups.push(LabelFixup {
+                        word_idx: wi_null,
+                        kind: FixupKind::Cbz(SCR1),
+                    });
+                    em.emit(ubfx64(SCR2, SCR0, 2, 14));
+                    em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4));
+                    em.emit(ldr_uimm(Width::B64, SCR2, SCR1, 0));
+                    em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
+                    let wi_miss = em.words.len();
+                    em.emit(0x5400_0000);
+                    ibc_miss_fixups.push(LabelFixup {
+                        word_idx: wi_miss,
+                        kind: FixupKind::BCond(1 /* NE */),
+                    });
+                    if opts.count_ibc_hits {
+                        em.emit(ldr_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+                        em.emit(add_imm12(true, false, SCR2, SCR2, 1));
+                        em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_IBC_HITS));
+                    }
+                    em.emit(ldr_uimm(Width::B64, SCR1, SCR1, 8));
+                    em.emit(0xD63F_0000 | (SCR1 << 5)); // BLR X17
+                    if fallthrough != idx + 1 {
+                        let wf = em.words.len();
+                        em.emit(0x1400_0000);
+                        fixups.push(Fixup {
+                            word_idx: wf,
+                            src_bb: idx,
+                            target_bb: fallthrough,
+                            kind: FixupKind::B,
+                        });
+                    }
+                }
                 Terminator::IndirectMemBranch { addr } => {
                     if has_direct_calls {
                         em.emit(ldp_post(22, 30, SP, 16));
@@ -4105,6 +4338,7 @@ impl Arm64Backend {
                             pic_cold_stubs.push(PicColdStub {
                                 slot_word_idx: s_wi,
                                 slot_num,
+                                is_call: false,
                             });
                         }
                         // Per-site inline IBC probe for megamorphic indirect mem-branches.
@@ -4224,7 +4458,7 @@ impl Arm64Backend {
             em.emit(0x1000_0000 | (immlo << 29) | (immhi << 5) | SCR2); // ADR X20, slot_start
             em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_PIC_SITE_PTR));
             em.emit_mov_imm32(SCR1, EXIT_PIC_MISS);
-            em.emit_mov_imm32(SCR2, stub.slot_num);
+            em.emit_mov_imm32(SCR2, stub.slot_num | ((stub.is_call as u32) << 8));
             let wi_epi = em.words.len();
             em.emit(0x1400_0000);
             epi_fixups.push(LabelFixup {

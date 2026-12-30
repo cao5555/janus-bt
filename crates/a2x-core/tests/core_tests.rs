@@ -136,8 +136,8 @@ fn test_indirect_call_loop_ibc_hits() {
     }
     assert_eq!(st.regs[REG_RAX as usize], expected);
     assert!(
-        st.ibc_hits >= 100,
-        "expected inline IBC hits on indirect call loop, got {}",
+        st.ibc_hits >= 99,
+        "expected inline IBC hits on indirect call loop (returns now bypass IBC via shadow RAS), got {}",
         st.ibc_hits
     );
 }
@@ -4321,4 +4321,89 @@ fn test_phase63_endbr64_and_indirect_mem_branch_2slot_pic() {
     };
     assert_eq!(run_again(base_va + 0x10), 111);
     assert_eq!(run_again(base_va + 0x20), 222);
+}
+
+#[test]
+fn test_phase64_inline_arm64_thunk_trampoline_zero_exits() {
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
+
+    fn thunk_add3(st: &mut CpuState) {
+        st.regs[REG_RAX as usize] = st.regs[REG_RDI as usize].wrapping_add(3);
+    }
+
+    let mut code = vec![0x90u8; 0x50];
+    let body: Vec<u8> = vec![
+        0x45, 0x31, 0xE4,                   // 0x00: xor r12d, r12d
+        0xBB, 0x10, 0x27, 0x00, 0x00,       // 0x03: mov ebx, 10000
+        0x4C, 0x89, 0xE7,                   // 0x08: mov rdi, r12
+        0xE8, 0x30, 0x00, 0x00, 0x00,       // 0x0B: call 0x40 (thunk_add3)
+        0x49, 0x89, 0xC4,                   // 0x10: mov r12, rax
+        0xFF, 0xCB,                         // 0x13: dec ebx
+        0x75, 0xF1,                         // 0x15: jnz 0x08
+        0x4C, 0x89, 0xE0,                   // 0x17: mov rax, r12
+        0xC3,                               // 0x1A: ret
+    ];
+    code[..body.len()].copy_from_slice(&body);
+    let base_va = code.as_ptr() as u64;
+
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    let mut eng = ExecutionEngine::new(cfg);
+    eng.register_native_thunk(base_va + 0x40, thunk_add3);
+
+    let mut stack = [0u64; 16];
+    stack[12] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(base_va, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(12) } as u64;
+    eng.call_guest_fn(&code, base_va, GuestArch::X86_64, &mut st)
+        .expect("inline thunk loop");
+    assert_eq!(st.regs[REG_RAX as usize], 30_000);
+    assert_eq!(eng.native_thunk_hits, 10_000);
+    assert!(eng.direct_patches_applied >= 1);
+    assert_eq!(eng.region_count(), 1, "caller loop stays in a single region with BL trampoline");
+}
+
+#[test]
+fn test_phase64_indirect_call_shadow_ras_and_7word_call_pic() {
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSI, REG_RSP, SENTINEL_RETURN_VA};
+
+    let mut code = vec![0x90u8; 0x60];
+    let body: Vec<u8> = vec![
+        0x49, 0x89, 0xFC,                   // 0x00: mov r12, rdi
+        0x49, 0x89, 0xF5,                   // 0x03: mov r13, rsi
+        0x45, 0x31, 0xF6,                   // 0x06: xor r14d, r14d
+        0xBB, 0x88, 0x13, 0x00, 0x00,       // 0x09: mov ebx, 5000
+        0xF7, 0xC3, 0x01, 0x00, 0x00, 0x00, // 0x0E: test ebx, 1
+        0x4C, 0x89, 0xE1,                   // 0x14: mov rcx, r12
+        0x49, 0x0F, 0x45, 0xCD,             // 0x17: cmovnz rcx, r13
+        0x4C, 0x89, 0xF7,                   // 0x1B: mov rdi, r14
+        0xFF, 0xD1,                         // 0x1E: call rcx
+        0x49, 0x89, 0xC6,                   // 0x20: mov r14, rax
+        0xFF, 0xCB,                         // 0x23: dec ebx
+        0x75, 0xE7,                         // 0x25: jnz 0x0E
+        0x4C, 0x89, 0xF0,                   // 0x27: mov rax, r14
+        0xC3,                               // 0x2A: ret
+    ];
+    code[..body.len()].copy_from_slice(&body);
+    code[0x40..0x45].copy_from_slice(&[0x48, 0x8D, 0x47, 0x02, 0xC3]); // lea rax, [rdi+2]; ret
+    code[0x50..0x55].copy_from_slice(&[0x48, 0x8D, 0x47, 0x05, 0xC3]); // lea rax, [rdi+5]; ret
+    let base_va = code.as_ptr() as u64;
+
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    let mut eng = ExecutionEngine::new(cfg);
+
+    let mut stack = [0u64; 16];
+    stack[12] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(base_va, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(12) } as u64;
+    st.regs[REG_RDI as usize] = base_va + 0x40;
+    st.regs[REG_RSI as usize] = base_va + 0x50;
+    eng.call_guest_fn(&code, base_va, GuestArch::X86_64, &mut st)
+        .expect("indirect call shadow RAS loop");
+    assert_eq!(st.regs[REG_RAX as usize], 17_500);
+    assert!(eng.pic_patches_applied >= 2);
+    assert!(eng.region_count() <= 4, "caller + optional cold return + 2 callees, got {}", eng.region_count());
 }

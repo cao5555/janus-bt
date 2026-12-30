@@ -514,7 +514,14 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
     let num_calls = region
         .blocks
         .iter()
-        .filter(|b| matches!(b.term, Terminator::DirectCallExt { .. }))
+        .filter(|b| {
+            matches!(
+                b.term,
+                Terminator::DirectCallExt { .. }
+                    | Terminator::IndirectCallExt { .. }
+                    | Terminator::IndirectMemCallExt { .. }
+            )
+        })
         .count() as u32;
     let call_penalty = num_calls.saturating_mul(4);
 
@@ -873,6 +880,31 @@ impl X86_64Backend {
                     switch_tables.push(X64SwitchTableEmit {
                         lea_disp_off,
                         targets: targets.clone(),
+                    });
+                }
+                Terminator::IndirectCallExt { reg, ret_va, .. } => {
+                    em.load_guest_gpr_into(RAX, reg, Width::B64);
+                    em.load_guest_gpr_into(RCX, crate::state::REG_RSP, Width::B64);
+                    em.lea_disp(RCX, RCX, -8);
+                    em.mov_r_imm64(RDX, ret_va);
+                    em.mov_store_mr(Width::B64, RCX, 0, RDX);
+                    em.store_guest_gpr(crate::state::REG_RSP, RCX, Width::B64);
+                    em.emit_remap_exit();
+                    ibc_fixups.push(LabelFixup {
+                        disp_off: em.jmp_rel32_placeholder(),
+                    });
+                }
+                Terminator::IndirectMemCallExt { addr, ret_va, .. } => {
+                    em.emit_addr(RDX, addr);
+                    em.mov_load_rm(Width::B64, RAX, RDX, 0);
+                    em.load_guest_gpr_into(RCX, crate::state::REG_RSP, Width::B64);
+                    em.lea_disp(RCX, RCX, -8);
+                    em.mov_r_imm64(RDX, ret_va);
+                    em.mov_store_mr(Width::B64, RCX, 0, RDX);
+                    em.store_guest_gpr(crate::state::REG_RSP, RCX, Width::B64);
+                    em.emit_remap_exit();
+                    ibc_fixups.push(LabelFixup {
+                        disp_off: em.jmp_rel32_placeholder(),
                     });
                 }
                 Terminator::IndirectMemBranch { addr } => {

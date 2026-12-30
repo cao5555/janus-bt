@@ -908,6 +908,18 @@ pub enum Terminator {
         ret_va: u64,
         fallthrough: usize,
     },
+    /// Indirect register CALL with in-region continuation for 2-slot `BL` PIC + hardware `RET` shadow RAS.
+    IndirectCallExt {
+        reg: u8,
+        ret_va: u64,
+        fallthrough: usize,
+    },
+    /// Indirect memory CALL (`call [mem]`) with in-region continuation for 2-slot `BL` PIC + shadow RAS.
+    IndirectMemCallExt {
+        addr: MemAddr,
+        ret_va: u64,
+        fallthrough: usize,
+    },
     IndirectBranch {
         reg: u8,
     },
