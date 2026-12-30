@@ -1,13 +1,49 @@
-//! Persistent `.a2xcache` AOT region cache (v4) and whole-binary `.a2xbin` bundle.
+//! Persistent `.a2xcache` AOT region cache (v5) and ASLR-relocatable `.a2xbin` v2 bundle.
 
-use crate::backend::{DirectPatchSite, PicSite};
+use crate::backend::{AotReloc, AotRelocKind, DirectPatchSite, PicSite};
 use crate::caps::TargetCaps;
 use crate::ir::{GuestArch, SideTableEntry};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"A2XCH004";
-const BUNDLE_MAGIC: &[u8; 8] = b"A2XBIN01";
+const MAGIC: &[u8; 8] = b"A2XCH005";
+const BUNDLE_MAGIC: &[u8; 8] = b"A2XBIN02";
+
+/// Rewrite a recorded guest-VA immediate inside translated machine code for `new_base_va`.
+pub fn apply_aot_reloc(code: &mut [u8], reloc: AotReloc, new_base_va: u64) -> bool {
+    let off = reloc.host_offset as usize;
+    let new_va = new_base_va.wrapping_add(reloc.addend as u64);
+    match reloc.kind {
+        AotRelocKind::Arm64MovzMovk4 => {
+            if off.checked_add(16).is_none_or(|e| e > code.len()) {
+                return false;
+            }
+            let w0_orig = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
+            let rd = w0_orig & 0x1F;
+            let hw0 = (new_va & 0xFFFF) as u32;
+            let hw1 = ((new_va >> 16) & 0xFFFF) as u32;
+            let hw2 = ((new_va >> 32) & 0xFFFF) as u32;
+            let hw3 = ((new_va >> 48) & 0xFFFF) as u32;
+            let words = [
+                0xD280_0000 | (hw0 << 5) | rd, // MOVZ Xd, #hw0
+                0xF2A0_0000 | (hw1 << 5) | rd, // MOVK Xd, #hw1, lsl #16
+                0xF2C0_0000 | (hw2 << 5) | rd, // MOVK Xd, #hw2, lsl #32
+                0xF2E0_0000 | (hw3 << 5) | rd, // MOVK Xd, #hw3, lsl #48
+            ];
+            for (i, w) in words.into_iter().enumerate() {
+                code[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            true
+        }
+        AotRelocKind::X64Imm64 => {
+            if off.checked_add(8).is_none_or(|e| e > code.len()) {
+                return false;
+            }
+            code[off..off + 8].copy_from_slice(&new_va.to_le_bytes());
+            true
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -35,6 +71,7 @@ pub struct CachedArtifact {
     pub side_table: Vec<SideTableEntry>,
     pub patch_sites: Vec<DirectPatchSite>,
     pub pic_sites: Vec<PicSite>,
+    pub relocs: Vec<AotReloc>,
     pub flags_before: u32,
     pub flags_eliminated: u32,
 }
@@ -48,6 +85,7 @@ pub struct AotBundle {
     pub enable_sched: bool,
     pub base_va: u64,
     pub entry_va: u64,
+    pub image_len: u64,
     pub image_hash: u128,
     pub regions: Vec<(u64, CachedArtifact)>,
 }
@@ -82,6 +120,7 @@ impl AotBundle {
         out.extend_from_slice(&self.caps_bits.to_le_bytes());
         out.extend_from_slice(&self.base_va.to_le_bytes());
         out.extend_from_slice(&self.entry_va.to_le_bytes());
+        out.extend_from_slice(&self.image_len.to_le_bytes());
         out.extend_from_slice(&self.image_hash.to_le_bytes());
         out.extend_from_slice(&(self.regions.len() as u32).to_le_bytes());
         for (va, art) in &self.regions {
@@ -94,7 +133,7 @@ impl AotBundle {
     }
 
     pub fn decode(data: &[u8]) -> Option<Self> {
-        if data.len() < 52 || &data[0..8] != BUNDLE_MAGIC {
+        if data.len() < 60 || &data[0..8] != BUNDLE_MAGIC {
             return None;
         }
         let guest_arch = match data[8] {
@@ -109,9 +148,10 @@ impl AotBundle {
         let caps_bits = u32::from_le_bytes(data[12..16].try_into().ok()?);
         let base_va = u64::from_le_bytes(data[16..24].try_into().ok()?);
         let entry_va = u64::from_le_bytes(data[24..32].try_into().ok()?);
-        let image_hash = u128::from_le_bytes(data[32..48].try_into().ok()?);
-        let count = u32::from_le_bytes(data[48..52].try_into().ok()?) as usize;
-        let mut off = 52usize;
+        let image_len = u64::from_le_bytes(data[32..40].try_into().ok()?);
+        let image_hash = u128::from_le_bytes(data[40..56].try_into().ok()?);
+        let count = u32::from_le_bytes(data[56..60].try_into().ok()?) as usize;
+        let mut off = 60usize;
         let mut regions = Vec::with_capacity(count.min(4096));
         for _ in 0..count {
             if off + 12 > data.len() {
@@ -139,6 +179,7 @@ impl AotBundle {
             enable_sched,
             base_va,
             entry_va,
+            image_len,
             image_hash,
             regions,
         })
@@ -235,10 +276,11 @@ impl AotCache {
 
 fn encode_artifact(a: &CachedArtifact) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        36 + a.code.len()
+        40 + a.code.len()
             + a.side_table.len() * 12
             + a.patch_sites.len() * 13
-            + a.pic_sites.len() * 4,
+            + a.pic_sites.len() * 4
+            + a.relocs.len() * 13,
     );
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&(a.code.len() as u32).to_le_bytes());
@@ -246,6 +288,7 @@ fn encode_artifact(a: &CachedArtifact) -> Vec<u8> {
     out.extend_from_slice(&(a.side_table.len() as u32).to_le_bytes());
     out.extend_from_slice(&(a.patch_sites.len() as u32).to_le_bytes());
     out.extend_from_slice(&(a.pic_sites.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(a.relocs.len() as u32).to_le_bytes());
     out.extend_from_slice(&a.flags_before.to_le_bytes());
     out.extend_from_slice(&a.flags_eliminated.to_le_bytes());
     out.extend_from_slice(&a.code);
@@ -261,11 +304,16 @@ fn encode_artifact(a: &CachedArtifact) -> Vec<u8> {
     for pic in &a.pic_sites {
         out.extend_from_slice(&pic.host_offset.to_le_bytes());
     }
+    for r in &a.relocs {
+        out.extend_from_slice(&r.host_offset.to_le_bytes());
+        out.extend_from_slice(&r.addend.to_le_bytes());
+        out.push(r.kind as u8);
+    }
     out
 }
 
 fn decode_artifact(data: &[u8]) -> Option<CachedArtifact> {
-    if data.len() < 36 || &data[0..8] != MAGIC {
+    if data.len() < 40 || &data[0..8] != MAGIC {
         return None;
     }
     let code_len = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
@@ -273,19 +321,21 @@ fn decode_artifact(data: &[u8]) -> Option<CachedArtifact> {
     let st_len = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
     let ps_len = u32::from_le_bytes(data[20..24].try_into().ok()?) as usize;
     let pic_len = u32::from_le_bytes(data[24..28].try_into().ok()?) as usize;
-    let flags_before = u32::from_le_bytes(data[28..32].try_into().ok()?);
-    let flags_eliminated = u32::from_le_bytes(data[32..36].try_into().ok()?);
-    let need = 36usize
+    let reloc_len = u32::from_le_bytes(data[28..32].try_into().ok()?) as usize;
+    let flags_before = u32::from_le_bytes(data[32..36].try_into().ok()?);
+    let flags_eliminated = u32::from_le_bytes(data[36..40].try_into().ok()?);
+    let need = 40usize
         .checked_add(code_len)?
         .checked_add(st_len.checked_mul(12)?)?
         .checked_add(ps_len.checked_mul(13)?)?
-        .checked_add(pic_len.checked_mul(4)?)?;
+        .checked_add(pic_len.checked_mul(4)?)?
+        .checked_add(reloc_len.checked_mul(13)?)?;
     if data.len() != need {
         return None;
     }
-    let code = data[36..36 + code_len].to_vec();
+    let code = data[40..40 + code_len].to_vec();
     let mut side_table = Vec::with_capacity(st_len);
-    let mut off = 36 + code_len;
+    let mut off = 40 + code_len;
     for _ in 0..st_len {
         let host_offset = u32::from_le_bytes(data[off..off + 4].try_into().ok()?);
         let guest_pc = u64::from_le_bytes(data[off + 4..off + 12].try_into().ok()?);
@@ -310,12 +360,25 @@ fn decode_artifact(data: &[u8]) -> Option<CachedArtifact> {
         pic_sites.push(PicSite { host_offset });
         off += 4;
     }
+    let mut relocs = Vec::with_capacity(reloc_len);
+    for _ in 0..reloc_len {
+        let host_offset = u32::from_le_bytes(data[off..off + 4].try_into().ok()?);
+        let addend = i64::from_le_bytes(data[off + 4..off + 12].try_into().ok()?);
+        let kind = AotRelocKind::from_u8(data[off + 12])?;
+        relocs.push(AotReloc {
+            host_offset,
+            addend,
+            kind,
+        });
+        off += 13;
+    }
     Some(CachedArtifact {
         code,
         body_entry_offset,
         side_table,
         patch_sites,
         pic_sites,
+        relocs,
         flags_before,
         flags_eliminated,
     })

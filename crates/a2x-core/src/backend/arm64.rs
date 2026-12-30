@@ -14,7 +14,7 @@
 //! - `X21`     : Scratch 3 (for memory-ALU / div / cmov)
 //! - `X29/X30` : Frame pointer / Link register
 
-use crate::backend::{CompileOpts, CompiledCode, DirectPatchSite, HostBackend, PicSite};
+use crate::backend::{AotReloc, AotRelocKind, CompileOpts, CompiledCode, DirectPatchSite, HostBackend, PicSite};
 use crate::caps::TargetCaps;
 use crate::ir::{
     AluBinOp, CondCode, FpBinOp, GuestArch, IndexExt, IrInst, IrRegion, MemAddr, MemOrder, Operand,
@@ -853,6 +853,7 @@ impl HostBackend for Arm64Backend {
                 count_ibc_hits: true,
                 enable_sched: true,
                 enable_pic: false,
+                reloc_range: None,
             },
         )
     }
@@ -866,6 +867,8 @@ impl Arm64Backend {
             side_table: Vec::new(),
             patch_sites: Vec::new(),
             pic_sites: Vec::new(),
+            reloc_range: opts.reloc_range,
+            relocs: Vec::new(),
             hoisted_consts: Vec::new(),
             hoisted_base_disps: Vec::new(),
             hoisted_perm_tbls: Vec::new(),
@@ -1178,6 +1181,7 @@ impl Arm64Backend {
                 em.hoisted_consts = block_loop_hoists[idx].clone();
             }
             bb_loop_body[idx] = em.words.len();
+            let relocs_before_bb = em.relocs.len();
 
             let mut cf_inverted = true;
             let mut pending_inval_mask: u16 = 0;
@@ -3778,6 +3782,7 @@ impl Arm64Backend {
             }
 
             if opts.enable_sched
+                && em.relocs.len() == relocs_before_bb
                 && !bb.insts.iter().any(|i| {
                     matches!(
                         i,
@@ -3800,7 +3805,9 @@ impl Arm64Backend {
             // Emit multi-block natural-loop LICM constants in preheader (MOVZ/MOVN/MOVK preserve NZCV).
             if !preheader_hoists[idx].is_empty() {
                 for &(val, r) in &preheader_hoists[idx] {
-                    if val <= u32::MAX as u64 {
+                    if val <= u32::MAX as u64
+                        && !em.reloc_range.is_some_and(|(lo, hi)| val >= lo && val < hi)
+                    {
                         em.emit_mov_imm32(r, val as u32);
                     } else {
                         em.emit_mov_imm64(r, val);
@@ -4303,6 +4310,7 @@ impl Arm64Backend {
             side_table: em.side_table,
             patch_sites: em.patch_sites,
             pic_sites: em.pic_sites,
+            relocs: em.relocs,
             tso_plain_loads: em.tso_plain_loads,
             ordered_loads: em.ordered_loads,
             addr_modes_fused: em.addr_modes_fused,
@@ -4352,6 +4360,8 @@ struct Emitter {
     side_table: Vec<SideTableEntry>,
     patch_sites: Vec<DirectPatchSite>,
     pic_sites: Vec<PicSite>,
+    reloc_range: Option<(u64, u64)>,
+    relocs: Vec<AotReloc>,
     hoisted_consts: Vec<(u64, u32)>,
     hoisted_base_disps: Vec<(u8, i32, u32)>,
     hoisted_perm_tbls: Vec<([u8; 16], u32)>,
@@ -4397,6 +4407,21 @@ impl Emitter {
     }
 
     fn emit_mov_imm64(&mut self, rd: u32, val: u64) {
+        if let Some((lo, hi)) = self.reloc_range {
+            if val >= lo && val < hi {
+                let host_offset = (self.words.len() * 4) as u32;
+                self.emit(movz(true, rd, (val & 0xFFFF) as u16, 0));
+                self.emit(movk(true, rd, ((val >> 16) & 0xFFFF) as u16, 1));
+                self.emit(movk(true, rd, ((val >> 32) & 0xFFFF) as u16, 2));
+                self.emit(movk(true, rd, ((val >> 48) & 0xFFFF) as u16, 3));
+                self.relocs.push(AotReloc {
+                    host_offset,
+                    addend: (val - lo) as i64,
+                    kind: AotRelocKind::Arm64MovzMovk4,
+                });
+                return;
+            }
+        }
         let hws = [
             (val & 0xFFFF) as u16,
             ((val >> 16) & 0xFFFF) as u16,

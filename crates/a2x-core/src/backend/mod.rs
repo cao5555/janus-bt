@@ -19,6 +19,30 @@ pub struct PicSite {
     pub host_offset: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AotRelocKind {
+    Arm64MovzMovk4 = 0,
+    X64Imm64 = 1,
+}
+
+impl AotRelocKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Arm64MovzMovk4),
+            1 => Some(Self::X64Imm64),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AotReloc {
+    pub host_offset: u32,
+    pub addend: i64,
+    pub kind: AotRelocKind,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledCode {
     pub code: Vec<u8>,
@@ -26,6 +50,7 @@ pub struct CompiledCode {
     pub side_table: Vec<SideTableEntry>,
     pub patch_sites: Vec<DirectPatchSite>,
     pub pic_sites: Vec<PicSite>,
+    pub relocs: Vec<AotReloc>,
     pub tso_plain_loads: usize,
     pub ordered_loads: usize,
     pub addr_modes_fused: usize,
@@ -59,6 +84,7 @@ pub struct CompileOpts {
     pub count_ibc_hits: bool,
     pub enable_sched: bool,
     pub enable_pic: bool,
+    pub reloc_range: Option<(u64, u64)>,
 }
 
 pub trait HostBackend {

@@ -16,7 +16,7 @@ struct ExportPtr(*const ());
 unsafe impl Sync for ExportPtr {}
 
 #[used]
-static A2X_CORE_FFI_EXPORTS: [ExportPtr; 15] = [
+static A2X_CORE_FFI_EXPORTS: [ExportPtr; 23] = [
     ExportPtr(a2x_abi_version as *const ()),
     ExportPtr(a2x_host_caps_mask as *const ()),
     ExportPtr(a2x_engine_new as *const ()),
@@ -32,11 +32,24 @@ static A2X_CORE_FFI_EXPORTS: [ExportPtr; 15] = [
     ExportPtr(a2x_state_get_exit_reason as *const ()),
     ExportPtr(a2x_state_get_pic_site_ptr as *const ()),
     ExportPtr(a2x_patch_x64_pic_slot as *const ()),
+    ExportPtr(a2x_patch_x64_pic_skip_slot as *const ()),
+    ExportPtr(a2x_x64_runtime_new as *const ()),
+    ExportPtr(a2x_x64_runtime_free as *const ()),
+    ExportPtr(a2x_x64_runtime_compile_and_link as *const ()),
+    ExportPtr(a2x_x64_runtime_preload_bundle as *const ()),
+    ExportPtr(a2x_x64_runtime_handle_pic_miss as *const ()),
+    ExportPtr(a2x_x64_runtime_ibc_ptr as *const ()),
+    ExportPtr(a2x_x64_runtime_stats as *const ()),
 ];
 
 #[no_mangle]
 pub extern "C" fn a2x_darwin_thunk_count() -> usize {
     darwin_arm64_thunk_count()
+}
+
+#[no_mangle]
+pub extern "C" fn a2x_sysv_thunk_count() -> usize {
+    a2x_thunk::sysv_x86_64::sysv_x86_64_thunk_count()
 }
 
 /// Parse, map, auto-bind Darwin `libSystem` thunks, and execute an ARM64 Mach-O image in memory.

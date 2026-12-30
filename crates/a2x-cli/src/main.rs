@@ -69,7 +69,11 @@ fn cmd_info() {
     println!("TargetCaps: {caps}");
     println!("Backends  : arm64 (active + 16MiB JitArena + BL/RET RAS + NEON + IBC), x86_64 (SysV+Win64 + AVX2/FMA3 + hot-reg remap + inline IBC/RAS + C FFI)");
     println!("Frontends : x86_64 + i386 (GPR + LSE + TLS + REP + SSE/SSE2) via iced-x86, arm64 (AArch64 + arm64e hints + 3-op SIMD/FMA + TPIDRRO_EL0)");
-    println!("Thunks    : {} Darwin libSystem ARM64 symbols registered", darwin_arm64_thunk_count());
+    println!(
+        "Thunks    : {} Darwin libSystem ARM64 + {} SysV x86_64 symbols registered",
+        darwin_arm64_thunk_count(),
+        a2x_thunk::sysv_x86_64::sysv_x86_64_thunk_count()
+    );
 }
 
 // --- Guest x86_64 benchmarks ---
@@ -744,8 +748,8 @@ fn cmd_aot_compile(args: &[String]) {
     let is_elf = data.len() >= 4 && &data[0..4] == b"\x7fELF";
     let bundle = if is_elf {
         let mapped = MappedElf::from_bytes(&data).expect("failed to map ELF");
-        let syms = mapped.function_symbols();
-        let extra_entries: Vec<u64> = syms.iter().map(|(_, va)| *va).collect();
+        let syms = mapped.all_thunk_symbols();
+        let extra_entries: Vec<u64> = mapped.function_symbols().into_iter().map(|(_, va)| va).collect();
         let mut eng = ExecutionEngine::new(EngineConfig {
             caps,
             enable_dfe: true,
@@ -862,7 +866,7 @@ fn cmd_run(args: &[String]) {
     });
 
     if enable_thunks && mapped.elf.arch == GuestArch::X86_64 {
-        a2x_thunk::sysv_x86_64::bind_sysv_x86_64_thunks(&mut eng, &mapped.function_symbols());
+        a2x_thunk::sysv_x86_64::bind_sysv_x86_64_thunks(&mut eng, &mapped.all_thunk_symbols());
     }
 
     let mut preloaded = 0usize;
@@ -914,5 +918,8 @@ fn cmd_run(args: &[String]) {
             eng.native_thunk_hits
         );
     }
-    std::process::exit(handler.exit_code.unwrap_or(0));
+    let rc = handler
+        .exit_code
+        .unwrap_or_else(|| (state.regs[REG_RAX as usize] & 0xFF) as i32);
+    std::process::exit(rc);
 }

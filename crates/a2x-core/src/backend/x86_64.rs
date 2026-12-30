@@ -15,7 +15,7 @@
 //! - Other guest GPRs: spilled cleanly to `[RBP + arm64_reg_offset(r)]`
 //! - Guest `V0..=V13`: pinned to `XMM0..=XMM13` (`XMM14/XMM15` scratch; `V14..=V31` in `[RBP + ...]`)
 
-use crate::backend::{CompileOpts, CompiledCode, DirectPatchSite, HostBackend, PicSite, X86HostAbi};
+use crate::backend::{AotReloc, AotRelocKind, CompileOpts, CompiledCode, DirectPatchSite, HostBackend, PicSite, X86HostAbi};
 use crate::caps::TargetCaps;
 use crate::ir::{
     AluBinOp, CondCode, CondSelOp, FpBinOp, GuestArch, IndexExt, IrInst, IrRegion, MemAddr,
@@ -570,6 +570,7 @@ impl X86_64Backend {
                 count_ibc_hits: true,
                 enable_sched: true,
                 enable_pic: false,
+                reloc_range: None,
             },
             abi,
         )
@@ -611,6 +612,8 @@ impl X86_64Backend {
             side_table: Vec::new(),
             patch_sites: Vec::new(),
             pic_sites: Vec::new(),
+            reloc_range: opts.reloc_range,
+            relocs: Vec::new(),
             is_arm64,
             has_avx2: opts.caps.has_avx2,
             has_fma: opts.caps.has_fma,
@@ -1070,6 +1073,7 @@ impl X86_64Backend {
             side_table: em.side_table,
             patch_sites: em.patch_sites,
             pic_sites: em.pic_sites,
+            relocs: em.relocs,
             tso_plain_loads: em.tso_plain_loads,
             ordered_loads: 0,
             addr_modes_fused: em.addr_modes_fused,
@@ -1103,6 +1107,8 @@ struct X64Emitter {
     side_table: Vec<SideTableEntry>,
     patch_sites: Vec<DirectPatchSite>,
     pic_sites: Vec<PicSite>,
+    reloc_range: Option<(u64, u64)>,
+    relocs: Vec<AotReloc>,
     is_arm64: bool,
     has_avx2: bool,
     has_fma: bool,
@@ -4436,6 +4442,20 @@ impl X64Emitter {
     }
 
     fn mov_r_imm64(&mut self, dst: u8, imm: u64) {
+        if let Some((lo, hi)) = self.reloc_range {
+            if imm >= lo && imm < hi {
+                self.rex(true, 0, dst, true);
+                self.emit_u8(0xB8 + (dst & 7));
+                let host_offset = self.code.len() as u32;
+                self.emit_bytes(&imm.to_le_bytes());
+                self.relocs.push(AotReloc {
+                    host_offset,
+                    addend: (imm - lo) as i64,
+                    kind: AotRelocKind::X64Imm64,
+                });
+                return;
+            }
+        }
         if imm <= u32::MAX as u64 {
             self.mov_r_imm32(dst, imm as u32);
         } else {

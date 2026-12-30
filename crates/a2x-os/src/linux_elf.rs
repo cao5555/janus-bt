@@ -28,6 +28,20 @@ pub struct ElfSymbol {
     pub size: u64,
 }
 
+const R_X86_64_64: u32 = 1;
+const R_X86_64_GLOB_DAT: u32 = 6;
+const R_X86_64_JUMP_SLOT: u32 = 7;
+const R_X86_64_RELATIVE: u32 = 8;
+
+#[derive(Debug, Clone)]
+pub struct ElfReloc {
+    pub offset: u64,
+    pub r_type: u32,
+    pub addend: i64,
+    pub sym_name: String,
+    pub sym_vaddr: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedElf {
     pub arch: GuestArch,
@@ -36,6 +50,7 @@ pub struct LoadedElf {
     pub flat_code: Vec<u8>,
     pub segments: Vec<ElfSegment>,
     pub symbols: Vec<ElfSymbol>,
+    pub relocs: Vec<ElfReloc>,
 }
 
 /// Contiguous guest memory image buffer preferring a deterministic base VA (`0x3_0000_0000`)
@@ -146,6 +161,8 @@ pub struct MappedElf {
     pub stack: Vec<u8>,
     pub initial_rsp: u64,
     pub initial_rip: u64,
+    pub import_stubs: Vec<(String, u64)>,
+    pub relocs_applied: usize,
 }
 
 impl MappedElf {
@@ -166,6 +183,54 @@ impl MappedElf {
             image[off..off + len].copy_from_slice(&seg.data);
         }
         let guest_base = image.as_ptr() as u64;
+        let mut import_stubs: Vec<(String, u64)> = Vec::new();
+        let mut stub_map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut relocs_applied = 0usize;
+        for r in &elf.relocs {
+            if r.offset < min_va || r.offset.checked_add(8).is_none_or(|e| e > max_va) {
+                continue;
+            }
+            let slot = (r.offset - min_va) as usize;
+            match r.r_type {
+                R_X86_64_RELATIVE => {
+                    let val = guest_base.wrapping_add((r.addend as u64).wrapping_sub(min_va));
+                    image[slot..slot + 8].copy_from_slice(&val.to_le_bytes());
+                    relocs_applied += 1;
+                }
+                R_X86_64_64 if r.sym_vaddr != 0 => {
+                    let val = guest_base
+                        .wrapping_add(r.sym_vaddr.wrapping_sub(min_va))
+                        .wrapping_add(r.addend as u64);
+                    image[slot..slot + 8].copy_from_slice(&val.to_le_bytes());
+                    relocs_applied += 1;
+                }
+                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => {
+                    let val = if r.sym_vaddr != 0 {
+                        guest_base.wrapping_add(r.sym_vaddr.wrapping_sub(min_va))
+                    } else if matches!(r.sym_name.as_str(), "stdout" | "_IO_2_1_stdout_") {
+                        0x7FFF_B200_0000_0001u64
+                    } else if matches!(r.sym_name.as_str(), "stderr" | "_IO_2_1_stderr_") {
+                        0x7FFF_B200_0000_0002u64
+                    } else if r.sym_name == "__stack_chk_guard" {
+                        0x595A_A200_DEAD_BEEFu64
+                    } else if !r.sym_name.is_empty() {
+                        if let Some(&sv) = stub_map.get(&r.sym_name) {
+                            sv
+                        } else {
+                            let sv = 0x7FFF_B300_0000_0000u64 + ((import_stubs.len() as u64) * 16);
+                            stub_map.insert(r.sym_name.clone(), sv);
+                            import_stubs.push((r.sym_name.clone(), sv));
+                            sv
+                        }
+                    } else {
+                        continue;
+                    };
+                    image[slot..slot + 8].copy_from_slice(&val.to_le_bytes());
+                    relocs_applied += 1;
+                }
+                _ => {}
+            }
+        }
         let stack_len = 1024 * 1024;
         let mut stack = vec![0u8; stack_len];
         let is_32 = elf.arch == GuestArch::I386;
@@ -189,6 +254,8 @@ impl MappedElf {
             stack,
             initial_rsp,
             initial_rip,
+            import_stubs,
+            relocs_applied,
         })
     }
 
@@ -206,6 +273,13 @@ impl MappedElf {
             .filter(|s| s.vaddr >= min_va && s.vaddr < max_va)
             .map(|s| (s.name.clone(), self.guest_base + (s.vaddr - min_va)))
             .collect()
+    }
+
+    /// Return all thunk-bindable symbols (in-image `STT_FUNC` symbols + dynamic `.rela.plt`/`.rela.dyn` stubs).
+    pub fn all_thunk_symbols(&self) -> Vec<(String, u64)> {
+        let mut out = self.function_symbols();
+        out.extend(self.import_stubs.iter().cloned());
+        out
     }
 }
 
@@ -259,7 +333,96 @@ fn parse_elf64(data: &[u8]) -> Result<LoadedElf, String> {
         });
     }
     let symbols = parse_elf64_symbols(data);
-    build_loaded(GuestArch::X86_64, entry_va, segments, symbols)
+    let relocs = parse_elf64_relocs(data);
+    build_loaded(GuestArch::X86_64, entry_va, segments, symbols, relocs)
+}
+
+fn parse_elf64_relocs(data: &[u8]) -> Vec<ElfReloc> {
+    if data.len() < 64 {
+        return Vec::new();
+    }
+    let shoff = u64::from_le_bytes(data[40..48].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(data[58..60].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(data[60..62].try_into().unwrap()) as usize;
+    if shoff == 0 || shnum == 0 || shentsize < 64 {
+        return Vec::new();
+    }
+    let mut secs = Vec::with_capacity(shnum);
+    for i in 0..shnum {
+        let Some(off) = shoff.checked_add(i.saturating_mul(shentsize)) else {
+            return Vec::new();
+        };
+        if off + 64 > data.len() {
+            break;
+        }
+        let sh_type = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+        let sh_offset = u64::from_le_bytes(data[off + 24..off + 32].try_into().unwrap()) as usize;
+        let sh_size = u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap()) as usize;
+        let sh_link = u32::from_le_bytes(data[off + 40..off + 44].try_into().unwrap()) as usize;
+        let sh_entsize = u64::from_le_bytes(data[off + 56..off + 64].try_into().unwrap()) as usize;
+        secs.push((sh_type, sh_offset, sh_size, sh_link, sh_entsize));
+    }
+    let mut out = Vec::new();
+    for &(sh_type, sh_offset, sh_size, sh_link, sh_entsize) in &secs {
+        if sh_type != 4 {
+            // SHT_RELA
+            continue;
+        }
+        if sh_entsize < 24 {
+            continue;
+        }
+        let Some(rel_end) = sh_offset.checked_add(sh_size) else {
+            continue;
+        };
+        if rel_end > data.len() {
+            continue;
+        }
+        let (sym_off, sym_size, str_idx, sym_entsz) = if sh_link < secs.len() {
+            let s = secs[sh_link];
+            (s.1, s.2, s.3, s.4.max(24))
+        } else {
+            (0, 0, usize::MAX, 24)
+        };
+        let strtab: &[u8] = if str_idx < secs.len() {
+            let (_, soff, ssz, _, _) = secs[str_idx];
+            match soff.checked_add(ssz) {
+                Some(send) if send <= data.len() => &data[soff..send],
+                _ => &[],
+            }
+        } else {
+            &[]
+        };
+        let mut pos = sh_offset;
+        while pos + 24 <= rel_end {
+            let r_offset = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+            let r_info = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap());
+            let r_addend = i64::from_le_bytes(data[pos + 16..pos + 24].try_into().unwrap());
+            let r_sym = (r_info >> 32) as usize;
+            let r_type = (r_info & 0xFFFF_FFFF) as u32;
+            let mut sym_name = String::new();
+            let mut sym_vaddr = 0u64;
+            if r_sym != 0 && sym_size >= 24 {
+                if let Some(spos) = sym_off.checked_add(r_sym.saturating_mul(sym_entsz)) {
+                    if spos + 24 <= sym_off.saturating_add(sym_size) && spos + 24 <= data.len() {
+                        let st_name =
+                            u32::from_le_bytes(data[spos..spos + 4].try_into().unwrap()) as usize;
+                        sym_vaddr =
+                            u64::from_le_bytes(data[spos + 8..spos + 16].try_into().unwrap());
+                        sym_name = read_cstr(strtab, st_name);
+                    }
+                }
+            }
+            out.push(ElfReloc {
+                offset: r_offset,
+                r_type,
+                addend: r_addend,
+                sym_name,
+                sym_vaddr,
+            });
+            pos += sh_entsize;
+        }
+    }
+    out
 }
 
 fn read_cstr(buf: &[u8], off: usize) -> String {
@@ -445,7 +608,7 @@ fn parse_elf32(data: &[u8]) -> Result<LoadedElf, String> {
         });
     }
     let symbols = parse_elf32_symbols(data);
-    build_loaded(GuestArch::I386, entry_va, segments, symbols)
+    build_loaded(GuestArch::I386, entry_va, segments, symbols, Vec::new())
 }
 
 fn build_loaded(
@@ -453,6 +616,7 @@ fn build_loaded(
     entry_va: u64,
     segments: Vec<ElfSegment>,
     symbols: Vec<ElfSymbol>,
+    relocs: Vec<ElfReloc>,
 ) -> Result<LoadedElf, String> {
     if segments.is_empty() {
         return Err("ELF has no PT_LOAD segments".to_string());
@@ -468,6 +632,7 @@ fn build_loaded(
         flat_code: entry_seg.data.clone(),
         segments,
         symbols,
+        relocs,
     })
 }
 
@@ -981,5 +1146,141 @@ mod tests {
         assert_eq!(syms.len(), 1);
         assert_eq!(syms[0].0, "helper");
         assert_eq!(syms[0].1, mapped.guest_base + 4);
+    }
+
+    #[test]
+    fn runs_dynamic_pie_elf64_with_rela_plt_and_sysv_thunks() {
+        // Code layout @ 0x0 (mapped at guest_base):
+        //   0x00: mov edi, 16                  (BF 10 00 00 00) -> 5B
+        //   0x05: call qword ptr [rip + 0x55]  (FF 15 55 00 00 00) -> GOT[0] malloc @ 0x60
+        //   0x0B: mov r12, rax                 (49 89 C4) -> 3B
+        //   0x0E: mov rdi, r12                 (4C 89 E7) -> 3B
+        //   0x11: lea rsi, [rip + 0x68]        (48 8D 35 68 00 00 00) -> data @ 0x80
+        //   0x18: mov edx, 4                   (BA 04 00 00 00) -> 5B
+        //   0x1D: call qword ptr [rip + 0x45]  (FF 15 45 00 00 00) -> GOT[1] memcpy @ 0x68
+        //   0x23: mov rbx, [r12]               (4D 8B 2C 24 -> r13) -> use 41 8B 1C 24 (mov ebx, [r12]) -> 4B
+        //   0x27: mov rdi, r12                 (4C 89 E7) -> 3B
+        //   0x2A: call qword ptr [rip + 0x40]  (FF 15 40 00 00 00) -> GOT[2] free @ 0x70
+        //   0x30: mov eax, 60                  (B8 3C 00 00 00) -> 5B
+        //   0x35: mov edi, ebx                 (89 DF) -> 2B
+        //   0x37: syscall                      (0F 05) -> 2B
+        // GOT @ 0x60: [malloc, memcpy, free, rel_ptr] (32B)
+        // Data @ 0x80: 42u32
+        let mut payload = vec![0u8; 0x90];
+        let code: Vec<u8> = vec![
+            0xBF, 0x10, 0x00, 0x00, 0x00,
+            0xFF, 0x15, 0x55, 0x00, 0x00, 0x00,
+            0x49, 0x89, 0xC4,
+            0x4C, 0x89, 0xE7,
+            0x48, 0x8D, 0x35, 0x68, 0x00, 0x00, 0x00,
+            0xBA, 0x04, 0x00, 0x00, 0x00,
+            0xFF, 0x15, 0x45, 0x00, 0x00, 0x00,
+            0x41, 0x8B, 0x1C, 0x24,
+            0x4C, 0x89, 0xE7,
+            0xFF, 0x15, 0x40, 0x00, 0x00, 0x00,
+            0xB8, 0x3C, 0x00, 0x00, 0x00,
+            0x89, 0xDF,
+            0x0F, 0x05,
+        ];
+        payload[..code.len()].copy_from_slice(&code);
+        payload[0x80..0x84].copy_from_slice(&42u32.to_le_bytes());
+
+        // Verify exact RIP-rel displacements:
+        //  0x0B + 0x55 = 0x60; 0x18 + 0x68 = 0x80; 0x23 + 0x45 = 0x68; 0x30 + 0x40 = 0x70
+        let dynstr = b"\0malloc\0memcpy\0free\0";
+        let mut dynsym = vec![0u8; 24 * 4]; // null, malloc, memcpy, free
+        for (idx, name_off) in [(1usize, 1u32), (2, 8), (3, 15)] {
+            let o = idx * 24;
+            dynsym[o..o + 4].copy_from_slice(&name_off.to_le_bytes());
+            dynsym[o + 4] = 0x12; // STB_GLOBAL | STT_FUNC (SHN_UNDEF)
+        }
+        let mut rela = vec![0u8; 24 * 4];
+        // GOT[0] -> malloc, GOT[1] -> memcpy, GOT[2] -> free
+        for (idx, sym_idx) in [(0usize, 1u64), (1, 2), (2, 3)] {
+            let o = idx * 24;
+            rela[o..o + 8].copy_from_slice(&((0x60 + idx * 8) as u64).to_le_bytes());
+            let r_info = (sym_idx << 32) | (R_X86_64_JUMP_SLOT as u64);
+            rela[o + 8..o + 16].copy_from_slice(&r_info.to_le_bytes());
+        }
+        // GOT[3] -> R_X86_64_RELATIVE -> 0x80
+        let r3 = 3 * 24;
+        rela[r3..r3 + 8].copy_from_slice(&0x78u64.to_le_bytes());
+        rela[r3 + 8..r3 + 16].copy_from_slice(&(R_X86_64_RELATIVE as u64).to_le_bytes());
+        rela[r3 + 16..r3 + 24].copy_from_slice(&0x80i64.to_le_bytes());
+
+        let mut buf = vec![0u8; 64 + 56 + payload.len()];
+        buf[0..4].copy_from_slice(ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        buf[24..32].copy_from_slice(&0u64.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        buf[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[72..80].copy_from_slice(&120u64.to_le_bytes());
+        buf[80..88].copy_from_slice(&0u64.to_le_bytes());
+        buf[96..104].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf[104..112].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf[120..120 + payload.len()].copy_from_slice(&payload);
+
+        let dynsym_off = buf.len();
+        buf.extend_from_slice(&dynsym);
+        let dynstr_off = buf.len();
+        buf.extend_from_slice(dynstr);
+        let rela_off = buf.len();
+        buf.extend_from_slice(&rela);
+        let sh_off = buf.len();
+        buf.resize(sh_off + 64 * 4, 0);
+        buf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&4u16.to_le_bytes());
+        // Sec 1: SHT_DYNSYM (11), link = 2, entsize = 24
+        let s1 = sh_off + 64;
+        buf[s1 + 4..s1 + 8].copy_from_slice(&11u32.to_le_bytes());
+        buf[s1 + 24..s1 + 32].copy_from_slice(&(dynsym_off as u64).to_le_bytes());
+        buf[s1 + 32..s1 + 40].copy_from_slice(&(dynsym.len() as u64).to_le_bytes());
+        buf[s1 + 40..s1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        buf[s1 + 56..s1 + 64].copy_from_slice(&24u64.to_le_bytes());
+        // Sec 2: SHT_STRTAB (3)
+        let s2 = sh_off + 128;
+        buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        buf[s2 + 24..s2 + 32].copy_from_slice(&(dynstr_off as u64).to_le_bytes());
+        buf[s2 + 32..s2 + 40].copy_from_slice(&(dynstr.len() as u64).to_le_bytes());
+        // Sec 3: SHT_RELA (4), link = 1, entsize = 24
+        let s3 = sh_off + 192;
+        buf[s3 + 4..s3 + 8].copy_from_slice(&4u32.to_le_bytes());
+        buf[s3 + 24..s3 + 32].copy_from_slice(&(rela_off as u64).to_le_bytes());
+        buf[s3 + 32..s3 + 40].copy_from_slice(&(rela.len() as u64).to_le_bytes());
+        buf[s3 + 40..s3 + 44].copy_from_slice(&1u32.to_le_bytes());
+        buf[s3 + 56..s3 + 64].copy_from_slice(&24u64.to_le_bytes());
+
+        let mapped = MappedElf::from_bytes(&buf).expect("map dynamic pie elf64");
+        assert_eq!(mapped.relocs_applied, 4);
+        assert_eq!(mapped.import_stubs.len(), 3);
+        let rel_ptr = u64::from_le_bytes(mapped.image[0x78..0x80].try_into().unwrap());
+        assert_eq!(rel_ptr, mapped.guest_base + 0x80);
+
+        let mut eng = ExecutionEngine::new(EngineConfig::default());
+        let bound = a2x_thunk::sysv_x86_64::bind_sysv_x86_64_thunks(
+            &mut eng,
+            &mapped.all_thunk_symbols(),
+        );
+        assert_eq!(bound, 3);
+
+        let mut st = CpuState::new(mapped.initial_rip, false);
+        st.regs[a2x_core::state::REG_RSP as usize] = mapped.initial_rsp;
+        let mut handler = LinuxSyscallHandler::new();
+        eng.run_with_syscalls(
+            &mapped.image,
+            mapped.guest_base,
+            mapped.elf.arch,
+            &mut st,
+            &mut handler,
+        )
+        .expect("run dynamic pie elf64");
+        assert_eq!(handler.exit_code, Some(42));
+        assert_eq!(eng.native_thunk_hits, 3);
     }
 }

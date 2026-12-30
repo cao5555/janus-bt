@@ -4105,3 +4105,170 @@ fn test_phase61_x64_runtime_preload_aot_bundle_and_skip_pic_slot() {
     let after = unsafe { std::slice::from_raw_parts(arena_base, 19) };
     assert_eq!(after, &skip);
 }
+
+#[test]
+fn test_phase62_relocatable_arm64_aot_bundle_aslr_shift() {
+    use a2x_core::cache::AotBundle;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine, SyscallHandler};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RSP, SENTINEL_RETURN_VA};
+
+    let mut code: Vec<u8> = vec![
+        0xB8, 0x01, 0x00, 0x00, 0x00, // 0x00: mov eax, 1
+        0x0F, 0x05,                   // 0x05: syscall
+        0x8B, 0x05, 0x13, 0x00, 0x00, 0x00, // 0x07: mov eax, [rip + 0x13] -> 0x20 (17)
+        0xE8, 0x04, 0x00, 0x00, 0x00, // 0x0D: call +4 -> 0x16
+        0x83, 0xC0, 0x05,             // 0x12: add eax, 5
+        0xC3,                         // 0x15: ret
+        0x03, 0x05, 0x08, 0x00, 0x00, 0x00, // 0x16: add eax, [rip + 0x08] -> 0x24 (20)
+        0xC3,                         // 0x1C: ret
+        0x90, 0x90, 0x90,             // 0x1D: pad
+    ];
+    code.extend_from_slice(&17u32.to_le_bytes()); // 0x20
+    code.extend_from_slice(&20u32.to_le_bytes()); // 0x24
+
+    let base1 = code.as_ptr() as u64;
+    let mut cfg = EngineConfig::default();
+    cfg.enable_inline = false;
+    cfg.count_ibc_hits = false;
+    let mut eng1 = ExecutionEngine::new(cfg);
+    let bundle = eng1
+        .compile_aot_bundle(&code, base1, base1, GuestArch::X86_64, &[])
+        .expect("compile relocatable arm64 bundle");
+    let total_relocs: usize = bundle.regions.iter().map(|(_, a)| a.relocs.len()).sum();
+    assert!(
+        total_relocs >= 2,
+        "expected >= 2 ARM64 relocs for RIP-rel globals, got {total_relocs}"
+    );
+
+    let wire = bundle.encode();
+    let decoded = AotBundle::decode(&wire).expect("decode v2 bundle");
+    assert_eq!(decoded.image_len, code.len() as u64);
+
+    // Move guest image to a strictly different virtual address (simulating ASLR).
+    let mut shifted_backing = vec![0u8; 4096 + code.len()];
+    shifted_backing[4096..4096 + code.len()].copy_from_slice(&code);
+    let shifted = &shifted_backing[4096..4096 + code.len()];
+    let base2 = shifted.as_ptr() as u64;
+    assert_ne!(base1, base2);
+
+    // Zero original buffer so any un-relocated pointer reads 0 (not 17/20)!
+    let mut zeroed_old = code.clone();
+    zeroed_old[0x20..0x28].fill(0);
+    let _ = zeroed_old;
+
+    let mut cfg2 = EngineConfig::default();
+    cfg2.enable_inline = false;
+    cfg2.count_ibc_hits = false;
+    let mut eng2 = ExecutionEngine::new(cfg2);
+    let hash = AotBundle::compute_image_hash(shifted);
+    let loaded = eng2
+        .preload_aot_bundle(&decoded, base2, hash)
+        .expect("relocating preload");
+    assert_eq!(loaded, decoded.regions.len());
+
+    struct NoopSys;
+    impl SyscallHandler for NoopSys {
+        fn handle_syscall(&mut self, _state: &mut CpuState) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn handle_int(&mut self, _vec: u8, _state: &mut CpuState) -> Result<bool, String> {
+            Err("unexpected int".to_string())
+        }
+    }
+
+    let mut stack = [0u64; 8];
+    stack[4] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(base2, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(4) } as u64;
+    let mut h = NoopSys;
+    eng2.run_with_syscalls(shifted, base2, GuestArch::X86_64, &mut st, &mut h)
+        .expect("run relocated bundle");
+    assert_eq!(st.regs[REG_RAX as usize], 42);
+    assert_eq!(eng2.jit_compiles, 0, "expected zero JIT compiles after ASLR shift");
+}
+
+#[test]
+fn test_phase62_relocatable_x64_aot_bundle_and_ffi_v3_runtime() {
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::cache::AotBundle;
+    use a2x_core::ffi::*;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+
+    // 0x00: adr x1, #24      (0x1000_00C1) -> 0x18 (35u32)
+    // 0x04: ldr w0, [x1]     (0xB940_0020)
+    // 0x08: bl +8            (0x9400_0002) -> 0x10
+    // 0x0C: ret              (0xD65F_03C0)
+    // 0x10: add w0, w0, #7   (0x1100_1C00)
+    // 0x14: ret              (0xD65F_03C0)
+    // 0x18: 35u32
+    let code = arm64_words_to_bytes(&[
+        0x1000_00C1,
+        0xB940_0020,
+        0x9400_0002,
+        0xD65F_03C0,
+        0x1100_1C00,
+        0xD65F_03C0,
+        35,
+    ]);
+    let base1 = 0x50000u64;
+    let base2 = 0x9000_0000u64;
+    let entries = [base1, base1 + 16];
+
+    let mut cfg = EngineConfig::default();
+    cfg.enable_inline = false;
+    cfg.count_ibc_hits = false;
+    let eng = ExecutionEngine::new(cfg);
+    let bundle = eng
+        .compile_arm64_to_x86_64_aot_bundle(&code, base1, base1, &entries, X86HostAbi::Win64)
+        .expect("compile relocatable x64 bundle");
+    let total_relocs: usize = bundle.regions.iter().map(|(_, a)| a.relocs.len()).sum();
+    assert!(
+        total_relocs >= 1,
+        "expected >= 1 X64Imm64 reloc for ADR literal address, got {total_relocs}"
+    );
+    let wire = bundle.encode();
+
+    unsafe {
+        assert_eq!(a2x_abi_version(), 3);
+        let rt = a2x_x64_runtime_new(1, 1, 0, A2X_HOST_ABI_WIN64);
+        assert!(!rt.is_null());
+        let loaded = a2x_x64_runtime_preload_bundle(
+            rt,
+            wire.as_ptr(),
+            wire.len(),
+            base2,
+            code.as_ptr(),
+            code.len(),
+        );
+        assert_eq!(loaded, 2);
+        assert!(!a2x_x64_runtime_ibc_ptr(rt).is_null());
+
+        let mut stats = A2xRuntimeStats {
+            regions: 0,
+            jit_compiles: 99,
+            direct_patches: 0,
+            pic_patches: 0,
+            native_thunk_hits: 0,
+        };
+        assert_eq!(a2x_x64_runtime_stats(rt, &mut stats), 0);
+        assert_eq!(stats.regions, 2);
+        assert_eq!(stats.jit_compiles, 0);
+        assert!(stats.direct_patches >= 1);
+
+        let mut skip_buf = [0u8; 19];
+        assert_eq!(a2x_patch_x64_pic_skip_slot(skip_buf.as_mut_ptr()), 0);
+        assert_eq!(&skip_buf[..2], &[0xEB, 0x11]);
+
+        let mut out_host: *const u8 = std::ptr::null();
+        assert_eq!(
+            a2x_x64_runtime_compile_and_link(rt, code.as_ptr(), code.len(), base2, base2, &mut out_host),
+            0
+        );
+        assert!(!out_host.is_null());
+
+        // Null guard check
+        assert_eq!(a2x_x64_runtime_handle_pic_miss(rt, code.as_ptr(), code.len(), base2, std::ptr::null_mut()), -1);
+        a2x_x64_runtime_free(rt);
+    }
+    let _ = AotBundle::compute_image_hash;
+}

@@ -4,8 +4,8 @@
 
 use crate::backend::arm64::Arm64Backend;
 use crate::backend::x86_64::X86_64Backend;
-use crate::backend::{CompileOpts, CompiledCode, DirectPatchSite, PicSite, X86HostAbi};
-use crate::cache::{AotBundle, AotCache, AotHostTarget, CachedArtifact};
+use crate::backend::{AotReloc, CompileOpts, CompiledCode, DirectPatchSite, PicSite, X86HostAbi};
+use crate::cache::{apply_aot_reloc, AotBundle, AotCache, AotHostTarget, CachedArtifact};
 use crate::caps::TargetCaps;
 use crate::frontend::arm64::Arm64Frontend;
 use crate::frontend::x86::X86Frontend;
@@ -137,6 +137,7 @@ struct CompiledBytes {
     side_table: Vec<SideTableEntry>,
     patch_sites: Vec<DirectPatchSite>,
     pic_sites: Vec<PicSite>,
+    relocs: Vec<AotReloc>,
     exit_continuations: Vec<u64>,
     opt_stats: OptStats,
     cache_hit: bool,
@@ -245,6 +246,17 @@ impl ExecutionEngine {
         entry_va: u64,
         abi: X86HostAbi,
     ) -> Result<(CompiledCode, OptStats), String> {
+        self.compile_arm64_to_x86_64_with_reloc(code, base_va, entry_va, abi, None)
+    }
+
+    fn compile_arm64_to_x86_64_with_reloc(
+        &self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+        abi: X86HostAbi,
+        reloc_range: Option<(u64, u64)>,
+    ) -> Result<(CompiledCode, OptStats), String> {
         let mut region = Arm64Frontend.lift_region(code, base_va, entry_va, GuestArch::Arm64)?;
         let opt_stats = optimize_region_full(
             &mut region,
@@ -259,6 +271,7 @@ impl ExecutionEngine {
                 count_ibc_hits: self.config.count_ibc_hits,
                 enable_sched: self.config.enable_sched,
                 enable_pic: self.config.enable_ibc && !self.config.count_ibc_hits,
+                reloc_range,
             },
             abi,
         )?;
@@ -271,6 +284,17 @@ impl ExecutionEngine {
         base_va: u64,
         entry_va: u64,
         arch: GuestArch,
+    ) -> Result<CompiledBytes, String> {
+        self.compile_to_bytes_with_reloc(code, base_va, entry_va, arch, None)
+    }
+
+    fn compile_to_bytes_with_reloc(
+        &mut self,
+        code: &[u8],
+        base_va: u64,
+        entry_va: u64,
+        arch: GuestArch,
+        reloc_range: Option<(u64, u64)>,
     ) -> Result<CompiledBytes, String> {
         let cache_key = if self.config.aot_cache.is_some() {
             // Hash only a bounded <= 4 KiB code window starting at entry_va
@@ -297,6 +321,7 @@ impl ExecutionEngine {
                     side_table: hit.side_table,
                     patch_sites: hit.patch_sites,
                     pic_sites: hit.pic_sites,
+                    relocs: hit.relocs,
                     exit_continuations: Vec::new(),
                     opt_stats: OptStats {
                         flags_before: hit.flags_before as usize,
@@ -359,6 +384,7 @@ impl ExecutionEngine {
                 count_ibc_hits: self.config.count_ibc_hits,
                 enable_sched: self.config.enable_sched,
                 enable_pic: self.config.enable_ibc && !self.config.count_ibc_hits,
+                reloc_range,
             },
         )?;
         opt_stats.addr_modes_fused = compiled.addr_modes_fused;
@@ -373,6 +399,7 @@ impl ExecutionEngine {
                 side_table: compiled.side_table.clone(),
                 patch_sites: compiled.patch_sites.clone(),
                 pic_sites: compiled.pic_sites.clone(),
+                relocs: compiled.relocs.clone(),
                 flags_before: opt_stats.flags_before as u32,
                 flags_eliminated: opt_stats.flags_eliminated as u32,
             };
@@ -385,6 +412,7 @@ impl ExecutionEngine {
             side_table: compiled.side_table,
             patch_sites: compiled.patch_sites,
             pic_sites: compiled.pic_sites,
+            relocs: compiled.relocs,
             exit_continuations,
             opt_stats,
             cache_hit: false,
@@ -500,7 +528,9 @@ impl ExecutionEngine {
             if self.native_thunks.contains_key(&va) {
                 continue;
             }
-            if let Ok(cb) = self.compile_to_bytes(code, base_va, va, arch) {
+            if let Ok(cb) =
+                self.compile_to_bytes_with_reloc(code, base_va, va, arch, Some((base_va, end_va)))
+            {
                 for target_va in cb
                     .patch_sites
                     .iter()
@@ -523,6 +553,7 @@ impl ExecutionEngine {
                         side_table: cb.side_table,
                         patch_sites: cb.patch_sites,
                         pic_sites: cb.pic_sites,
+                        relocs: cb.relocs,
                         flags_before: cb.opt_stats.flags_before as u32,
                         flags_eliminated: cb.opt_stats.flags_eliminated as u32,
                     },
@@ -537,12 +568,13 @@ impl ExecutionEngine {
             enable_sched: self.config.enable_sched,
             base_va,
             entry_va,
+            image_len: code.len() as u64,
             image_hash: AotBundle::compute_image_hash(code),
             regions,
         })
     }
 
-    /// Compile all specified ARM64 entry points into a single x86_64 `.a2xbin` AOT bundle.
+    /// Compile all specified ARM64 entry points into a single relocatable x86_64 `.a2xbin` v2 bundle.
     pub fn compile_arm64_to_x86_64_aot_bundle(
         &self,
         code: &[u8],
@@ -551,9 +583,11 @@ impl ExecutionEngine {
         entries: &[u64],
         abi: X86HostAbi,
     ) -> Result<AotBundle, String> {
+        let reloc_range = Some((base_va, base_va + code.len() as u64));
         let mut regions = Vec::with_capacity(entries.len());
         for &va in entries {
-            let (compiled, opt_stats) = self.compile_arm64_to_x86_64(code, base_va, va, abi)?;
+            let (compiled, opt_stats) =
+                self.compile_arm64_to_x86_64_with_reloc(code, base_va, va, abi, reloc_range)?;
             regions.push((
                 va,
                 CachedArtifact {
@@ -562,6 +596,7 @@ impl ExecutionEngine {
                     side_table: compiled.side_table,
                     patch_sites: compiled.patch_sites,
                     pic_sites: compiled.pic_sites,
+                    relocs: compiled.relocs,
                     flags_before: opt_stats.flags_before as u32,
                     flags_eliminated: opt_stats.flags_eliminated as u32,
                 },
@@ -579,12 +614,13 @@ impl ExecutionEngine {
             enable_sched: self.config.enable_sched,
             base_va,
             entry_va,
+            image_len: code.len() as u64,
             image_hash: AotBundle::compute_image_hash(code),
             regions,
         })
     }
 
-    /// Preload and link a whole-binary ARM64 `.a2xbin` AOT bundle into `JitArena`.
+    /// Preload and link a whole-binary ASLR-relocatable ARM64 `.a2xbin` v2 bundle into `JitArena`.
     pub fn preload_aot_bundle(
         &mut self,
         bundle: &AotBundle,
@@ -593,12 +629,6 @@ impl ExecutionEngine {
     ) -> Result<usize, String> {
         if bundle.host_target != AotHostTarget::Arm64 {
             return Err("AOT bundle host target mismatch (expected Arm64)".to_string());
-        }
-        if bundle.base_va != expected_base_va {
-            return Err(format!(
-                "AOT bundle base_va mismatch (bundle=0x{:x}, expected=0x{:x})",
-                bundle.base_va, expected_base_va
-            ));
         }
         if bundle.image_hash != expected_hash {
             return Err("AOT bundle image hash mismatch".to_string());
@@ -610,28 +640,62 @@ impl ExecutionEngine {
             self.arena = Some(JitArena::new(JitArena::DEFAULT_CAPACITY)?);
         }
         let arena = self.arena.as_mut().unwrap();
+        let old_base = bundle.base_va;
+        let old_end = old_base.wrapping_add(bundle.image_len);
+        let delta = expected_base_va.wrapping_sub(old_base);
+        let in_old_img = |va: u64| va >= old_base && va < old_end;
         let mut loaded = 0usize;
         for (va, art) in &bundle.regions {
-            if self.regions.contains_key(va) {
+            let new_va = if delta != 0 && in_old_img(*va) {
+                va.wrapping_add(delta)
+            } else {
+                *va
+            };
+            if self.regions.contains_key(&new_va) {
                 continue;
             }
-            let host_ptr = arena.alloc_code(&art.code)?;
+            let code_buf = if delta != 0 && !art.relocs.is_empty() {
+                let mut tmp = art.code.clone();
+                for r in &art.relocs {
+                    if !apply_aot_reloc(&mut tmp, *r, expected_base_va) {
+                        return Err("AOT bundle relocation out of bounds".to_string());
+                    }
+                }
+                tmp
+            } else {
+                art.code.clone()
+            };
+            let host_ptr = arena.alloc_code(&code_buf)?;
             let body_ptr = unsafe { host_ptr.add(art.body_entry_offset as usize) };
             if self.config.enable_ibc {
-                let slot = ((*va >> 2) as usize) & IBC_MASK;
+                let slot = ((new_va >> 2) as usize) & IBC_MASK;
                 self.ibc[slot] = IbcEntry {
-                    guest_rip: *va,
+                    guest_rip: new_va,
                     host_ptr: body_ptr,
                 };
             }
+            let mut side_table = art.side_table.clone();
+            let mut patch_sites = art.patch_sites.clone();
+            if delta != 0 {
+                for st in &mut side_table {
+                    if in_old_img(st.guest_pc) {
+                        st.guest_pc = st.guest_pc.wrapping_add(delta);
+                    }
+                }
+                for ps in &mut patch_sites {
+                    if in_old_img(ps.target_va) {
+                        ps.target_va = ps.target_va.wrapping_add(delta);
+                    }
+                }
+            }
             self.regions.insert(
-                *va,
+                new_va,
                 CompiledRegion {
                     backing: CodeBacking::Arena(host_ptr),
-                    code_len: art.code.len(),
+                    code_len: code_buf.len(),
                     body_entry_offset: art.body_entry_offset as usize,
-                    side_table: art.side_table.clone(),
-                    patch_sites: art.patch_sites.clone(),
+                    side_table,
+                    patch_sites,
                     pic_sites: art.pic_sites.clone(),
                     opt_stats: OptStats {
                         flags_before: art.flags_before as usize,
@@ -1056,7 +1120,7 @@ impl X86_64Runtime {
         false
     }
 
-    /// Preload and link a whole-binary `ARM64 -> x86_64` `.a2xbin` AOT bundle into this runtime's arena.
+    /// Preload and link an ASLR-relocatable `ARM64 -> x86_64` `.a2xbin` v2 bundle into this runtime's arena.
     pub fn preload_aot_bundle(
         &mut self,
         bundle: &AotBundle,
@@ -1073,39 +1137,61 @@ impl X86_64Runtime {
                 bundle.host_target, expected_target
             ));
         }
-        if bundle.base_va != expected_base_va {
-            return Err(format!(
-                "AOT bundle base_va mismatch (bundle=0x{:x}, expected=0x{:x})",
-                bundle.base_va, expected_base_va
-            ));
-        }
         if bundle.image_hash != expected_hash {
             return Err("AOT bundle image hash mismatch".to_string());
         }
         if bundle.caps_bits != self.config.caps.cache_key_bits() {
             return Err("AOT bundle target caps mismatch".to_string());
         }
+        let old_base = bundle.base_va;
+        let old_end = old_base.wrapping_add(bundle.image_len);
+        let delta = expected_base_va.wrapping_sub(old_base);
+        let in_old_img = |va: u64| va >= old_base && va < old_end;
         let mut loaded = 0usize;
         for (va, art) in &bundle.regions {
-            if self.regions.contains_key(va) {
+            let new_va = if delta != 0 && in_old_img(*va) {
+                va.wrapping_add(delta)
+            } else {
+                *va
+            };
+            if self.regions.contains_key(&new_va) {
                 continue;
             }
-            let host_ptr = self.arena.alloc_code(&art.code)?;
+            let code_buf = if delta != 0 && !art.relocs.is_empty() {
+                let mut tmp = art.code.clone();
+                for r in &art.relocs {
+                    if !apply_aot_reloc(&mut tmp, *r, expected_base_va) {
+                        return Err("AOT bundle relocation out of bounds".to_string());
+                    }
+                }
+                tmp
+            } else {
+                art.code.clone()
+            };
+            let host_ptr = self.arena.alloc_code(&code_buf)?;
             let body_ptr = unsafe { host_ptr.add(art.body_entry_offset as usize) };
             if self.config.enable_ibc {
-                let slot = ((*va >> 2) as usize) & IBC_MASK;
+                let slot = ((new_va >> 2) as usize) & IBC_MASK;
                 self.ibc[slot] = IbcEntry {
-                    guest_rip: *va,
+                    guest_rip: new_va,
                     host_ptr: body_ptr,
                 };
             }
+            let mut patch_sites = art.patch_sites.clone();
+            if delta != 0 {
+                for ps in &mut patch_sites {
+                    if in_old_img(ps.target_va) {
+                        ps.target_va = ps.target_va.wrapping_add(delta);
+                    }
+                }
+            }
             self.regions.insert(
-                *va,
+                new_va,
                 X64CompiledRegion {
                     host_ptr,
                     body_entry_offset: art.body_entry_offset as usize,
-                    code_len: art.code.len(),
-                    patch_sites: art.patch_sites.clone(),
+                    code_len: code_buf.len(),
+                    patch_sites,
                 },
             );
             loaded += 1;
@@ -1154,6 +1240,7 @@ impl X86_64Runtime {
                 count_ibc_hits: self.config.count_ibc_hits,
                 enable_sched: self.config.enable_sched,
                 enable_pic: self.config.enable_ibc && !self.config.count_ibc_hits,
+                reloc_range: None,
             },
             self.abi,
         )?;
