@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/a2x-core",
-    "crates/a2x-thunk",
-    "crates/a2x-os",
-    "crates/a2x-cli",
-    "crates/a2x-ffi",
+    "crates/janus-core",
+    "crates/janus-thunk",
+    "crates/janus-os",
+    "crates/janus-cli",
+    "crates/janus-ffi",
 ]
 
 [workspace.package]

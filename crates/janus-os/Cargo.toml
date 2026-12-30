@@ -1,0 +1,9 @@
+[package]
+name = "janus-os"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+janus-core = { path = "../janus-core" }
+janus-thunk = { path = "../janus-thunk" }

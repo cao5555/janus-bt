@@ -1,5 +1,5 @@
 /*
- * Real-World C Application Benchmark Suite for a2x Phase 5.4
+ * Real-World C Application Benchmark Suite for janus Phase 5.4
  * Compiles identically to:
  *   1. Native ARM64 Mach-O:
  *      clang -O3 -ffp-contract=off -fno-math-errno -DHOST_NATIVE benchmarks/real_c_app.c -o target/real_c_app_native
@@ -571,7 +571,7 @@ static int run_pass(const char *tag) {
     print_cstr("] ---\n");
 
     /* Deterministic input seeding */
-    const char *phrase = "a2x-binary-translator-darwin-arm64-x86_64-fast-path!";
+    const char *phrase = "janus-binary-translator-darwin-arm64-x86_64-fast-path!";
     uint32_t plen = (uint32_t)cstrlen(phrase);
     for (uint32_t i = 0; i < LZ_LEN; i++) {
         lz_src[i] = (uint8_t)(phrase[i % plen] ^ (uint8_t)((i >> 10) & 0x0Fu));

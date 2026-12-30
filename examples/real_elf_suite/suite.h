@@ -1,5 +1,5 @@
-#ifndef A2X_REAL_ELF_SUITE_H
-#define A2X_REAL_ELF_SUITE_H
+#ifndef JANUS_REAL_ELF_SUITE_H
+#define JANUS_REAL_ELF_SUITE_H
 
 #ifdef __linux__
 typedef unsigned char uint8_t;

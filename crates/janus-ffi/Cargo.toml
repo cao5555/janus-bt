@@ -1,0 +1,14 @@
+[package]
+name = "janus-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "janus_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+janus-core = { path = "../janus-core" }
+janus-os = { path = "../janus-os" }
+janus-thunk = { path = "../janus-thunk" }

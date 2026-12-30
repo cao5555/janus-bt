@@ -3,52 +3,52 @@
 version = 4
 
 [[package]]
-name = "a2x-cli"
-version = "0.1.0"
-dependencies = [
- "a2x-core",
- "a2x-os",
- "a2x-thunk",
-]
-
-[[package]]
-name = "a2x-core"
-version = "0.1.0"
-dependencies = [
- "iced-x86",
-]
-
-[[package]]
-name = "a2x-ffi"
-version = "0.1.0"
-dependencies = [
- "a2x-core",
- "a2x-os",
- "a2x-thunk",
-]
-
-[[package]]
-name = "a2x-os"
-version = "0.1.0"
-dependencies = [
- "a2x-core",
- "a2x-thunk",
-]
-
-[[package]]
-name = "a2x-thunk"
-version = "0.1.0"
-dependencies = [
- "a2x-core",
-]
-
-[[package]]
 name = "iced-x86"
 version = "1.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c23ad4d19dca41180e835ef6fbd2c1ee655777eca086ad80dd517e0513322879"
 dependencies = [
  "lazy_static",
+]
+
+[[package]]
+name = "janus-cli"
+version = "0.1.0"
+dependencies = [
+ "janus-core",
+ "janus-os",
+ "janus-thunk",
+]
+
+[[package]]
+name = "janus-core"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+]
+
+[[package]]
+name = "janus-ffi"
+version = "0.1.0"
+dependencies = [
+ "janus-core",
+ "janus-os",
+ "janus-thunk",
+]
+
+[[package]]
+name = "janus-os"
+version = "0.1.0"
+dependencies = [
+ "janus-core",
+ "janus-thunk",
+]
+
+[[package]]
+name = "janus-thunk"
+version = "0.1.0"
+dependencies = [
+ "janus-core",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 /*
- * Real C Benchmark Suite for a2x Phase 3.1
+ * Real C Benchmark Suite for janus Phase 3.1
  * Compiles identically to:
  *   1. Native ARM64: clang -O3 -ffp-contract=off -DHOST_NATIVE benchmarks/real_c_kernels.c -o target/real_c_native
  *   2. Real x86_64 ELF64: clang --target=x86_64-unknown-linux-gnu -O3 -ffp-contract=off -mno-avx -fPIE -ffreestanding -fno-stack-protector -fno-builtin -c ... + rust-lld
