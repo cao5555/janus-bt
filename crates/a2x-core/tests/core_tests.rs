@@ -4407,3 +4407,94 @@ fn test_phase64_indirect_call_shadow_ras_and_7word_call_pic() {
     assert!(eng.pic_patches_applied >= 2);
     assert!(eng.region_count() <= 4, "caller + optional cold return + 2 callees, got {}", eng.region_count());
 }
+
+#[test]
+fn test_phase65_fast_direct_abi_and_inline_sqrt_trampoline() {
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine, FastThunkKind};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
+
+    extern "C" fn fast_add_pair(a: f64, b: f64) -> f64 {
+        a + b * 2.0
+    }
+    extern "C" fn fast_mul7(x: u64, y: u64, _z: u64) -> u64 {
+        x.wrapping_mul(7).wrapping_add(y)
+    }
+    fn dummy_fallback(_st: &mut CpuState) {
+        panic!("fallback must not be called when fast trampoline is registered");
+    }
+
+    // Guest loop (1000 iters, obeying SysV AMD64 ABI: XMM0..XMM15 are caller-saved across calls):
+    //   [rsp-32] = 9.0, [rsp-24] = 4.0, [rsp-16] = acc (0.0); [rsp-8] is reserved for CALL ret_va!
+    //   0x00: movsd xmm0, [rsp - 32]      (F2 0F 10 44 24 E0)
+    //   0x06: call 0x60 (InlineSqrtF64)   (E8 55 00 00 00) -> 0x0B + 0x55 = 0x60
+    //   0x0B: movsd xmm1, [rsp - 24]      (F2 0F 10 4C 24 E8)
+    //   0x11: call 0x70 (DirectFp2F64)    (E8 5A 00 00 00) -> 0x16 + 0x5A = 0x70
+    //   0x16: addsd xmm0, [rsp - 16]      (F2 0F 58 44 24 F0)
+    //   0x1C: movsd [rsp - 16], xmm0      (F2 0F 11 44 24 F0)
+    //   0x22: mov rdi, r12                (4C 89 E7)
+    //   0x25: mov rsi, rbx                (48 89 DE)
+    //   0x28: call 0x80 (DirectSysVInt3)  (E8 53 00 00 00) -> 0x2D + 0x53 = 0x80
+    //   0x2D: mov r12, rax                (49 89 C4)
+    //   0x30: dec ebx                     (FF CB)
+    //   0x32: jnz 0x00                    (75 CC) -> 0x34 - 52 = 0x00
+    //   0x34: mov rax, r12                (4C 89 E0)
+    //   0x37: movsd xmm0, [rsp - 16]      (F2 0F 10 44 24 F0)
+    //   0x3D: ret                         (C3)
+    let mut code = vec![0x90u8; 0x90];
+    let body: Vec<u8> = vec![
+        0xF2, 0x0F, 0x10, 0x44, 0x24, 0xE0,
+        0xE8, 0x55, 0x00, 0x00, 0x00,
+        0xF2, 0x0F, 0x10, 0x4C, 0x24, 0xE8,
+        0xE8, 0x5A, 0x00, 0x00, 0x00,
+        0xF2, 0x0F, 0x58, 0x44, 0x24, 0xF0,
+        0xF2, 0x0F, 0x11, 0x44, 0x24, 0xF0,
+        0x4C, 0x89, 0xE7,
+        0x48, 0x89, 0xDE,
+        0xE8, 0x53, 0x00, 0x00, 0x00,
+        0x49, 0x89, 0xC4,
+        0xFF, 0xCB,
+        0x75, 0xCC,
+        0x4C, 0x89, 0xE0,
+        0xF2, 0x0F, 0x10, 0x44, 0x24, 0xF0,
+        0xC3,
+    ];
+    code[..body.len()].copy_from_slice(&body);
+    let base_va = code.as_ptr() as u64;
+
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    let mut eng = ExecutionEngine::new(cfg);
+    eng.register_fast_native_thunk(base_va + 0x60, dummy_fallback, FastThunkKind::InlineSqrtF64);
+    eng.register_fast_native_thunk(
+        base_va + 0x70,
+        dummy_fallback,
+        FastThunkKind::DirectFp2F64(fast_add_pair as *const () as usize),
+    );
+    eng.register_fast_native_thunk(
+        base_va + 0x80,
+        dummy_fallback,
+        FastThunkKind::DirectSysVInt3(fast_mul7 as *const () as usize),
+    );
+
+    let mut stack = [0u64; 16];
+    stack[8] = 9.0f64.to_bits(); // [rsp - 32]
+    stack[9] = 4.0f64.to_bits(); // [rsp - 24]
+    stack[10] = 0.0f64.to_bits(); // [rsp - 16]
+    stack[12] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(base_va, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(12) } as u64;
+    st.regs[3] = 1000; // RBX
+    st.regs[12] = 1; // R12
+    eng.call_guest_fn(&code, base_va, GuestArch::X86_64, &mut st)
+        .expect("fast direct-ABI thunk loop");
+
+    let mut expected_r12 = 1u64;
+    for b in (1..=1000u64).rev() {
+        expected_r12 = expected_r12.wrapping_mul(7).wrapping_add(b);
+    }
+    assert_eq!(st.regs[REG_RAX as usize], expected_r12);
+    assert_eq!(f64::from_bits(st.xmm[0][0]), 11_000.0);
+    assert_eq!(eng.native_thunk_hits, 3_000);
+    assert_eq!(eng.region_count(), 1);
+    let _ = REG_RDI;
+}

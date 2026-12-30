@@ -28,6 +28,21 @@ pub trait SyscallHandler {
 /// NullMoth `a2xroute`-style native host thunk interceptor operating on SysV `CpuState`.
 pub type NativeThunkFn = fn(&mut CpuState);
 
+/// Direct-ABI fast-path specification for SysV x86_64 standard C/`libm` native thunks.
+/// Avoids saving/reloading caller-saved GPRs and `XMM0..XMM15` (all caller-saved in SysV AMD64 ABI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FastThunkKind {
+    InlineSqrtF64,
+    InlineSqrtF32,
+    InlineFloorF64,
+    InlineCeilF64,
+    DirectFp1F64(usize),
+    DirectFp2F64(usize),
+    DirectFp1F32(usize),
+    DirectFp2F32(usize),
+    DirectSysVInt3(usize),
+}
+
 extern "C" fn invoke_native_thunk_fast(state: *mut CpuState, thunk_ptr: usize) {
     let st = unsafe { &mut *state };
     let thunk: NativeThunkFn = unsafe { std::mem::transmute(thunk_ptr) };
@@ -184,7 +199,9 @@ pub struct ExecutionEngine {
     regions: HashMap<u64, CompiledRegion>,
     pending_patches: HashMap<u64, Vec<(*const u8, bool)>>,
     native_thunks: HashMap<u64, NativeThunkFn>,
+    fast_thunks: HashMap<u64, FastThunkKind>,
     thunk_trampolines: HashMap<usize, *const u8>,
+    fast_trampolines: HashMap<FastThunkKind, *const u8>,
     ibc: Box<[IbcEntry; IBC_SIZE]>,
     pub direct_patches_applied: usize,
     pub pic_patches_applied: usize,
@@ -201,7 +218,9 @@ impl ExecutionEngine {
             regions: HashMap::new(),
             pending_patches: HashMap::new(),
             native_thunks: HashMap::new(),
+            fast_thunks: HashMap::new(),
             thunk_trampolines: HashMap::new(),
+            fast_trampolines: HashMap::new(),
             ibc,
             direct_patches_applied: 0,
             pic_patches_applied: 0,
@@ -218,6 +237,16 @@ impl ExecutionEngine {
         self.native_thunks.insert(guest_va, handler);
     }
 
+    pub fn register_fast_native_thunk(
+        &mut self,
+        guest_va: u64,
+        fallback: NativeThunkFn,
+        fast: FastThunkKind,
+    ) {
+        self.native_thunks.insert(guest_va, fallback);
+        self.fast_thunks.insert(guest_va, fast);
+    }
+
     pub fn reset_ibc(&mut self) {
         for e in self.ibc.iter_mut() {
             *e = IbcEntry::default();
@@ -225,6 +254,7 @@ impl ExecutionEngine {
         self.regions.clear();
         self.pending_patches.clear();
         self.thunk_trampolines.clear();
+        self.fast_trampolines.clear();
         if let Some(arena) = self.arena.as_mut() {
             arena.reset();
         }
@@ -498,6 +528,26 @@ impl ExecutionEngine {
         Ok(ptr)
     }
 
+    fn ensure_arm64_thunk_trampoline_for_va(
+        &mut self,
+        va: u64,
+        fallback: NativeThunkFn,
+    ) -> Result<*const u8, String> {
+        if let Some(&fast) = self.fast_thunks.get(&va) {
+            if let Some(&ptr) = self.fast_trampolines.get(&fast) {
+                return Ok(ptr);
+            }
+            if self.arena.is_none() {
+                self.arena = Some(JitArena::new(JitArena::DEFAULT_CAPACITY)?);
+            }
+            let code = crate::backend::arm64::emit_arm64_fast_thunk_trampoline(fast);
+            let ptr = self.arena.as_mut().unwrap().alloc_code(&code)?;
+            self.fast_trampolines.insert(fast, ptr);
+            return Ok(ptr);
+        }
+        self.ensure_arm64_thunk_trampoline(fallback)
+    }
+
     fn seed_x64_thunk_trampolines_in_ibc(&mut self) {
         if !self.config.enable_ibc || self.native_thunks.is_empty() {
             return;
@@ -505,7 +555,7 @@ impl ExecutionEngine {
         let entries: Vec<(u64, NativeThunkFn)> =
             self.native_thunks.iter().map(|(&va, &t)| (va, t)).collect();
         for (va, thunk) in entries {
-            if let Ok(tramp_ptr) = self.ensure_arm64_thunk_trampoline(thunk) {
+            if let Ok(tramp_ptr) = self.ensure_arm64_thunk_trampoline_for_va(va, thunk) {
                 let slot = ((va >> 2) as usize) & IBC_MASK;
                 self.ibc[slot] = IbcEntry {
                     guest_rip: va,
@@ -527,23 +577,47 @@ impl ExecutionEngine {
         }
         if let Some(body) = target_body {
             if target_va < (1u64 << 48) {
-                let rel_bytes = (body as isize) - ((slot_ptr as isize) + 20);
+                let hw0 = (target_va & 0xFFFF) as u32;
+                let hw1 = ((target_va >> 16) & 0xFFFF) as u32;
+                let hw2 = ((target_va >> 32) & 0xFFFF) as u32;
                 const MAX_DISP: isize = 128 * 1024 * 1024;
-                if (rel_bytes & 3) == 0 && rel_bytes >= -MAX_DISP && rel_bytes < MAX_DISP {
-                    let w0 = 0xD280_0000u32 | (((target_va & 0xFFFF) as u32) << 5) | 17;
-                    let w1 = 0xF2A0_0000u32 | ((((target_va >> 16) & 0xFFFF) as u32) << 5) | 17;
-                    let w2 = 0xF2C0_0000u32 | ((((target_va >> 32) & 0xFFFF) as u32) << 5) | 17;
-                    let w3 = 0xEB11_021Fu32; // cmp x16, x17
-                    let w4 = if is_call { 0x5400_0061u32 } else { 0x5400_0041u32 }; // b.ne +12 (skip BL+B fallthrough) / +8
-                    let br_op = if is_call { 0x9400_0000u32 } else { 0x1400_0000u32 };
-                    let w5 = br_op | (((rel_bytes >> 2) as u32) & 0x03FF_FFFF);
-                    let mut tail = [0u8; 20];
-                    for (i, w) in [w1, w2, w3, w4, w5].into_iter().enumerate() {
-                        tail[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                if hw1 == 0 {
+                    // Shorter 5-insn critical path when bits 16..31 are 0 (macOS 0x70_0000_xxxx / Linux 0x3_0000_xxxx).
+                    let rel_bytes = (body as isize) - ((slot_ptr as isize) + 16);
+                    if (rel_bytes & 3) == 0 && rel_bytes >= -MAX_DISP && rel_bytes < MAX_DISP {
+                        let w0 = 0xD280_0000u32 | (hw0 << 5) | 17;
+                        let w1 = 0xF2C0_0000u32 | (hw2 << 5) | 17;
+                        let w2 = 0xEB11_021Fu32; // cmp x16, x17
+                        let w3 = if is_call { 0x5400_0081u32 } else { 0x5400_0061u32 }; // b.ne +16 / +12
+                        let br_op = if is_call { 0x9400_0000u32 } else { 0x1400_0000u32 };
+                        let w4 = br_op | (((rel_bytes >> 2) as u32) & 0x03FF_FFFF);
+                        let w5 = 0xD503_201Fu32; // NOP (falls into w6 = B fallthrough for is_call)
+                        let mut tail = [0u8; 20];
+                        for (i, w) in [w1, w2, w3, w4, w5].into_iter().enumerate() {
+                            tail[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                        }
+                        arena.patch_bytes(unsafe { slot_ptr.add(4) }, &tail);
+                        arena.patch_u32(slot_ptr, w0);
+                        return true;
                     }
-                    arena.patch_bytes(unsafe { slot_ptr.add(4) }, &tail);
-                    arena.patch_u32(slot_ptr, w0);
-                    return true;
+                } else {
+                    let rel_bytes = (body as isize) - ((slot_ptr as isize) + 20);
+                    if (rel_bytes & 3) == 0 && rel_bytes >= -MAX_DISP && rel_bytes < MAX_DISP {
+                        let w0 = 0xD280_0000u32 | (hw0 << 5) | 17;
+                        let w1 = 0xF2A0_0000u32 | (hw1 << 5) | 17;
+                        let w2 = 0xF2C0_0000u32 | (hw2 << 5) | 17;
+                        let w3 = 0xEB11_021Fu32; // cmp x16, x17
+                        let w4 = if is_call { 0x5400_0061u32 } else { 0x5400_0041u32 }; // b.ne +12 / +8
+                        let br_op = if is_call { 0x9400_0000u32 } else { 0x1400_0000u32 };
+                        let w5 = br_op | (((rel_bytes >> 2) as u32) & 0x03FF_FFFF);
+                        let mut tail = [0u8; 20];
+                        for (i, w) in [w1, w2, w3, w4, w5].into_iter().enumerate() {
+                            tail[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                        }
+                        arena.patch_bytes(unsafe { slot_ptr.add(4) }, &tail);
+                        arena.patch_u32(slot_ptr, w0);
+                        return true;
+                    }
                 }
             }
         }
@@ -788,7 +862,7 @@ impl ExecutionEngine {
             let mut resolved_thunks: HashMap<u64, *const u8> = HashMap::new();
             for (tva, thunk) in thunk_targets {
                 if !resolved_thunks.contains_key(&tva) {
-                    if let Ok(tp) = self.ensure_arm64_thunk_trampoline(thunk) {
+                    if let Ok(tp) = self.ensure_arm64_thunk_trampoline_for_va(tva, thunk) {
                         resolved_thunks.insert(tva, tp);
                     }
                 }
@@ -848,7 +922,7 @@ impl ExecutionEngine {
             }
 
             // Forward-patch this region's outgoing direct branches/calls (or queue them).
-            let mut thunk_patches: Vec<(*const u8, NativeThunkFn, bool)> = Vec::new();
+            let mut thunk_patches: Vec<(*const u8, u64, NativeThunkFn, bool)> = Vec::new();
             for ps in &cb.patch_sites {
                 let site_ptr = unsafe { host_ptr.add(ps.host_offset as usize) };
                 if ps.target_va == entry_va {
@@ -866,7 +940,7 @@ impl ExecutionEngine {
                     }
                 } else if let Some(&thunk) = self.native_thunks.get(&ps.target_va) {
                     if arch == GuestArch::X86_64 {
-                        thunk_patches.push((site_ptr, thunk, ps.is_call));
+                        thunk_patches.push((site_ptr, ps.target_va, thunk, ps.is_call));
                     }
                 } else {
                     self.pending_patches
@@ -881,8 +955,8 @@ impl ExecutionEngine {
                     }
                 }
             }
-            for (site_ptr, thunk, is_call) in thunk_patches {
-                if let Ok(tp) = self.ensure_arm64_thunk_trampoline(thunk) {
+            for (site_ptr, tva, thunk, is_call) in thunk_patches {
+                if let Ok(tp) = self.ensure_arm64_thunk_trampoline_for_va(tva, thunk) {
                     if let Some(ar) = self.arena.as_ref() {
                         if Self::patch_branch_if_in_range(ar, site_ptr, tp, is_call) {
                             self.direct_patches_applied += 1;
@@ -1045,7 +1119,7 @@ impl ExecutionEngine {
                     let thunk_opt = self.native_thunks.get(&state.rip).copied();
                     let target_body = if let Some(thunk) = thunk_opt {
                         if arch == GuestArch::X86_64 {
-                            Some(self.ensure_arm64_thunk_trampoline(thunk)?)
+                            Some(self.ensure_arm64_thunk_trampoline_for_va(state.rip, thunk)?)
                         } else {
                             None
                         }

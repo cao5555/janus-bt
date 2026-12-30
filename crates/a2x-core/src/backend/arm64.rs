@@ -61,6 +61,118 @@ struct PicColdStub {
     is_call: bool,
 }
 
+/// Emit a minimal-spill, direct-ABI ARM64 trampoline for hot SysV x86_64 standard C/`libm` thunks.
+///
+/// - Inline ARM64 leaf (`sqrt`, `sqrtf`, `floor`, `ceil`): 1 FP instruction, 0 stack frame, 0 `BLR`.
+/// - Direct AAPCS64 call (`sin`/`cos`/`atan2`/`pow`/`fmod`/`memcpy`/`malloc`/`strlen`/...):
+///   saves only `(X22, X30)` + the 7 SysV callee-saved GPRs (`X3, X4, X5, X12..X15`) in an 80-byte
+///   frame (5 stores instead of 32), calls the host function directly without touching `CpuState`,
+///   and returns via hardware `RET` when `ret_va == X22`.
+pub fn emit_arm64_fast_thunk_trampoline(kind: crate::runtime::FastThunkKind) -> Vec<u8> {
+    use crate::runtime::FastThunkKind;
+    let mut words = Vec::with_capacity(64);
+    let emit_compact_mov64 = |words: &mut Vec<u32>, rd: u32, val: u64| {
+        let hws = [
+            (val & 0xFFFF) as u16,
+            ((val >> 16) & 0xFFFF) as u16,
+            ((val >> 32) & 0xFFFF) as u16,
+            ((val >> 48) & 0xFFFF) as u16,
+        ];
+        if let Some(first) = hws.iter().position(|&c| c != 0) {
+            words.push(movz(true, rd, hws[first], first as u32));
+            for (hw, &c) in hws.iter().enumerate() {
+                if hw != first && c != 0 {
+                    words.push(movk(true, rd, c, hw as u32));
+                }
+            }
+        } else {
+            words.push(movz(true, rd, 0, 0));
+        }
+    };
+
+    match kind {
+        FastThunkKind::InlineSqrtF64
+        | FastThunkKind::InlineSqrtF32
+        | FastThunkKind::InlineFloorF64
+        | FastThunkKind::InlineCeilF64 => {
+            let op = match kind {
+                FastThunkKind::InlineSqrtF64 => 0x1E61_C000u32,  // fsqrt d0, d0
+                FastThunkKind::InlineSqrtF32 => 0x1E21_C000u32,  // fsqrt s0, s0
+                FastThunkKind::InlineFloorF64 => 0x1E65_4000u32, // frintm d0, d0
+                FastThunkKind::InlineCeilF64 => 0x1E64_C000u32,  // frintp d0, d0
+                _ => unreachable!(),
+            };
+            words.push(op);
+            words.push(ldr_uimm(Width::B64, SCR0, STATE_PTR, crate::state::OFF_NATIVE_THUNK_HITS));
+            words.push(add_imm12(true, false, SCR0, SCR0, 1));
+            words.push(str_uimm(Width::B64, SCR0, STATE_PTR, crate::state::OFF_NATIVE_THUNK_HITS));
+            words.push(ldr_post_idx(Width::B64, SCR0, REG_RSP as u32, 8));
+            words.push(sub_reg(true, true, XZR, SCR0, 22));
+            words.push(0x5400_0041); // b.ne +8 -> slow_exit
+            words.push(0xD65F_03C0); // ret
+        }
+        FastThunkKind::DirectFp1F64(p)
+        | FastThunkKind::DirectFp2F64(p)
+        | FastThunkKind::DirectFp1F32(p)
+        | FastThunkKind::DirectFp2F32(p)
+        | FastThunkKind::DirectSysVInt3(p) => {
+            words.push(stp_pre(22, 30, SP, -80));
+            words.push(stp_off(3, 4, SP, 16));
+            words.push(stp_off(5, 12, SP, 32));
+            words.push(stp_off(13, 14, SP, 48));
+            words.push(str_uimm(Width::B64, 15, SP, 64));
+            if matches!(kind, FastThunkKind::DirectSysVInt3(_)) {
+                words.push(mov_reg(true, 0, 7)); // X0 = RDI
+                words.push(mov_reg(true, 1, 6)); // X1 = RSI (X2 = RDX already)
+            }
+            emit_compact_mov64(&mut words, SCR0, p as u64);
+            words.push(0xD63F_0000 | (SCR0 << 5)); // BLR X16
+            words.push(ldr_uimm(Width::B64, SCR0, STATE_PTR, crate::state::OFF_NATIVE_THUNK_HITS));
+            words.push(add_imm12(true, false, SCR0, SCR0, 1));
+            words.push(str_uimm(Width::B64, SCR0, STATE_PTR, crate::state::OFF_NATIVE_THUNK_HITS));
+            words.push(ldr_uimm(Width::B64, 15, SP, 64));
+            words.push(ldp_off(13, 14, SP, 48));
+            words.push(ldp_off(5, 12, SP, 32));
+            words.push(ldp_off(3, 4, SP, 16));
+            words.push(ldp_post(22, 30, SP, 80));
+            words.push(ldr_post_idx(Width::B64, SCR0, REG_RSP as u32, 8));
+            words.push(sub_reg(true, true, XZR, SCR0, 22));
+            words.push(0x5400_0041); // b.ne +8 -> slow_exit
+            words.push(0xD65F_03C0); // ret
+        }
+    }
+
+    // slow_exit: sync full guest state (X0..X15 + Q0..Q15) and unwind cleanly to Rust runtime.
+    for pair in 0..8 {
+        let r = (pair * 2) as u32;
+        words.push(stp_off(r, r + 1, STATE_PTR, (pair * 16) as i32));
+    }
+    for qp in 0..8u32 {
+        words.push(stp_q_off(qp * 2, qp * 2 + 1, STATE_PTR, (OFF_XMM + qp * 32) as i32));
+    }
+    words.push(str_uimm(Width::B64, SCR0, STATE_PTR, OFF_RIP));
+    words.push(movz(false, SCR1, EXIT_BRANCH as u16, 0));
+    words.push(str_uimm(Width::B32, SCR1, STATE_PTR, OFF_EXIT_REASON));
+    words.push(str_uimm(Width::B32, XZR, STATE_PTR, OFF_EXIT_IMM));
+    words.push(add_imm12(true, false, SP, 29, 0));
+    for qp in 0..4u32 {
+        words.push(ldp_q_off(8 + qp * 2, 9 + qp * 2, SP, (96 + qp * 32) as i32));
+    }
+    words.push(ldp_off(27, 28, SP, 80));
+    words.push(ldp_off(25, 26, SP, 64));
+    words.push(ldp_off(23, 24, SP, 48));
+    words.push(ldp_off(21, 22, SP, 32));
+    words.push(ldp_off(19, 20, SP, 16));
+    words.push(ldp_post(29, 30, SP, 224));
+    words.push(0xD65F_03C0); // RET
+
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
 /// Emit a self-contained ARM64 trampoline that invokes an x86_64 SysV `NativeThunkFn`
 /// directly from `MAP_JIT` without tearing down the caller's prologue/epilogue.
 ///
@@ -991,14 +1103,21 @@ impl Arm64Backend {
 
         // Hoist shadow-RAS (x22, x30) save/restore to ONCE per region entry/exit
         // (only for regions containing a DirectCallExt; leaf regions pay 0 overhead).
-        let has_direct_calls = region.blocks.iter().any(|bb| {
-            matches!(
-                bb.term,
-                Terminator::DirectCallExt { .. }
-                    | Terminator::IndirectCallExt { .. }
-                    | Terminator::IndirectMemCallExt { .. }
-            )
-        });
+        let mut call_ret_vas: Vec<u64> = Vec::new();
+        for bb in &region.blocks {
+            match bb.term {
+                Terminator::DirectCallExt { ret_va, .. }
+                | Terminator::IndirectCallExt { ret_va, .. }
+                | Terminator::IndirectMemCallExt { ret_va, .. } => call_ret_vas.push(ret_va),
+                _ => {}
+            }
+        }
+        let has_direct_calls = !call_ret_vas.is_empty();
+        let hoisted_ret_va: Option<u64> = if call_ret_vas.len() == 1 {
+            Some(call_ret_vas[0])
+        } else {
+            None
+        };
         if has_direct_calls {
             // Guard host shadow stack depth (< 64 KiB = 4096 nested calls) once per entry.
             em.emit(add_imm12(true, false, SCR1, SP, 0));    // mov x17, sp
@@ -1007,6 +1126,10 @@ impl Arm64Backend {
             em.emit(add_imm12(true, false, SP, 29, 0));      // depth >= 64 KiB: unwind host SP safely
             em.emit(movz(true, 22, 0, 0));                   // clear x22 -> stale callers fall back to IBC
             em.emit(stp_pre(22, 30, SP, -16));               // save caller's (x22, x30) once
+            if let Some(rva) = hoisted_ret_va {
+                // Single-call-site region: hoist X22 = ret_va out of loop!
+                em.emit_mov_imm64(22, rva);
+            }
         }
 
         // Hoist up to 8 unique XmmPermBytes lookup tables into V24..V31 for call/syscall-free regions
@@ -4054,8 +4177,10 @@ impl Arm64Backend {
                     ret_va,
                     fallthrough,
                 } => {
-                    // Hot path: 3 instructions, ZERO host [SP] touches inside loops!
-                    em.emit_mov_imm64(22, ret_va); // arm x22 directly with expected guest ret_va
+                    // Hot path: arm x22 only when not already hoisted at region entry.
+                    if hoisted_ret_va != Some(ret_va) {
+                        em.emit_mov_imm64(22, ret_va);
+                    }
                     em.emit(str_pre_idx(
                         ptr_w,
                         22,
@@ -4175,7 +4300,9 @@ impl Arm64Backend {
                     fallthrough,
                 } => {
                     em.emit(mov_reg(true, SCR0, reg as u32));
-                    em.emit_mov_imm64(22, ret_va);
+                    if hoisted_ret_va != Some(ret_va) {
+                        em.emit_mov_imm64(22, ret_va);
+                    }
                     em.emit(str_pre_idx(
                         ptr_w,
                         22,
@@ -4186,8 +4313,8 @@ impl Arm64Backend {
                         em.pic_sites.push(PicSite {
                             host_offset: (em.words.len() * 4) as u32,
                         });
-                        // 2-slot call-PIC (7 words = 28B each: slot + B fallthrough).
-                        for slot_num in 0..2u32 {
+                        // 4-slot call-PIC (7 words = 28B each: slot + B fallthrough).
+                        for slot_num in 0..4u32 {
                             let s_wi = em.words.len();
                             em.emit(0x1400_0000); // B cold_pic_stub
                             for _ in 0..5 {
@@ -4251,7 +4378,9 @@ impl Arm64Backend {
                 } => {
                     em.emit_addr(SCR0, addr);
                     em.emit(ldr_uimm0(ptr_w, SCR0, SCR0));
-                    em.emit_mov_imm64(22, ret_va);
+                    if hoisted_ret_va != Some(ret_va) {
+                        em.emit_mov_imm64(22, ret_va);
+                    }
                     em.emit(str_pre_idx(
                         ptr_w,
                         22,
@@ -4262,7 +4391,7 @@ impl Arm64Backend {
                         em.pic_sites.push(PicSite {
                             host_offset: (em.words.len() * 4) as u32,
                         });
-                        for slot_num in 0..2u32 {
+                        for slot_num in 0..4u32 {
                             let s_wi = em.words.len();
                             em.emit(0x1400_0000);
                             for _ in 0..5 {

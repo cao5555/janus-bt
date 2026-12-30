@@ -6,7 +6,7 @@
 //!
 //! Portable across macOS, Linux/musl, and Windows x64 hosts without linking target `libc`/`libm`.
 
-use a2x_core::runtime::{ExecutionEngine, NativeThunkFn};
+use a2x_core::runtime::{ExecutionEngine, FastThunkKind, NativeThunkFn};
 use a2x_core::state::{
     CpuState, EXIT_HALT, REG_R8, REG_R9, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP,
     SENTINEL_RETURN_VA,
@@ -756,20 +756,34 @@ pub fn thunk_x64_snprintf(st: &mut CpuState) {
     let dst = arg_ptr(st, REG_RDI);
     let size = arg_u64(st, REG_RSI) as usize;
     let fmt = arg_ptr(st, REG_RDX) as *const u8;
-    let out = format_sysv_varargs(st, fmt, 3);
-    if !dst.is_null() && size > 0 {
-        let copy_n = out.len().min(size - 1);
-        unsafe {
-            ptr::copy_nonoverlapping(out.as_ptr(), dst, copy_n);
-            *dst.add(copy_n) = 0;
-        }
-    }
-    set_ret(st, out.len() as u64);
+    let total = if !dst.is_null() && size > 0 {
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, size - 1) };
+        let len = format_sysv_into_buf(st, fmt, 3, out);
+        let nul_at = len.min(size - 1);
+        unsafe { *dst.add(nul_at) = 0 };
+        len
+    } else {
+        let mut sink = [0u8; 0];
+        format_sysv_into_buf(st, fmt, 3, &mut sink)
+    };
+    set_ret(st, total as u64);
 }
 
 pub fn thunk_x64_sprintf(st: &mut CpuState) {
     let dst = arg_ptr(st, REG_RDI);
     let fmt = arg_ptr(st, REG_RSI) as *const u8;
+    if !dst.is_null() {
+        let mut stack = [0u8; 256];
+        let total = format_sysv_into_buf(st, fmt, 2, &mut stack);
+        if total <= stack.len() {
+            unsafe {
+                ptr::copy_nonoverlapping(stack.as_ptr(), dst, total);
+                *dst.add(total) = 0;
+            }
+            set_ret(st, total as u64);
+            return;
+        }
+    }
     let out = format_sysv_varargs(st, fmt, 2);
     if !dst.is_null() {
         unsafe {
@@ -778,6 +792,184 @@ pub fn thunk_x64_sprintf(st: &mut CpuState) {
         }
     }
     set_ret(st, out.len() as u64);
+}
+
+/// Zero-heap-allocation SysV `snprintf` formatter writing directly into `out`.
+/// Returns total formatted byte count (excluding trailing NUL) per C99 semantics.
+fn format_sysv_into_buf(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize, out: &mut [u8]) -> usize {
+    if fmt_ptr.is_null() {
+        return 0;
+    }
+    let fmt = unsafe { read_cstr_bytes(fmt_ptr) };
+    let mut written = 0usize;
+    let push_byte = |out: &mut [u8], written: &mut usize, b: u8| {
+        if *written < out.len() {
+            out[*written] = b;
+        }
+        *written += 1;
+    };
+    let push_slice = |out: &mut [u8], written: &mut usize, bs: &[u8]| {
+        if *written < out.len() {
+            let n = bs.len().min(out.len() - *written);
+            out[*written..*written + n].copy_from_slice(&bs[..n]);
+        }
+        *written += bs.len();
+    };
+    let fmt_u64 = |mut v: u64, base: u64, upper: bool, num_buf: &mut [u8; 32]| -> usize {
+        if v == 0 {
+            num_buf[31] = b'0';
+            return 1;
+        }
+        let mut pos = 32usize;
+        while v != 0 {
+            let d = (v % base) as u8;
+            pos -= 1;
+            num_buf[pos] = if d < 10 {
+                b'0' + d
+            } else if upper {
+                b'A' + (d - 10)
+            } else {
+                b'a' + (d - 10)
+            };
+            v /= base;
+        }
+        32 - pos
+    };
+
+    let mut fp_idx = 0usize;
+    let mut i = 0usize;
+    let mut num_buf = [0u8; 32];
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            push_byte(out, &mut written, fmt[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() {
+            break;
+        }
+        if fmt[i] == b'%' {
+            push_byte(out, &mut written, b'%');
+            i += 1;
+            continue;
+        }
+        let mut zero_pad = false;
+        if fmt[i] == b'0' {
+            zero_pad = true;
+            i += 1;
+        }
+        let mut width = 0usize;
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            width = width.saturating_mul(10).saturating_add((fmt[i] - b'0') as usize);
+            i += 1;
+        }
+        let mut precision: Option<usize> = None;
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            let mut p = 0usize;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                p = p.saturating_mul(10).saturating_add((fmt[i] - b'0') as usize);
+                i += 1;
+            }
+            precision = Some(p);
+        }
+        let mut is_long = false;
+        while i < fmt.len() && matches!(fmt[i], b'l' | b'z' | b'h') {
+            if fmt[i] == b'l' || fmt[i] == b'z' {
+                is_long = true;
+            }
+            i += 1;
+        }
+        if i >= fmt.len() {
+            break;
+        }
+        let spec = fmt[i];
+        i += 1;
+        let pad_b = if zero_pad { b'0' } else { b' ' };
+        match spec {
+            b'd' | b'i' => {
+                let raw = sysv_int_arg(st, int_idx);
+                int_idx += 1;
+                let signed = if is_long { raw as i64 } else { raw as i32 as i64 };
+                let neg = signed < 0;
+                let mag = if neg { (signed as u64).wrapping_neg() } else { signed as u64 };
+                let dlen = fmt_u64(mag, 10, false, &mut num_buf);
+                let total_len = dlen + neg as usize;
+                if width > total_len {
+                    let pad = width - total_len;
+                    if zero_pad && neg {
+                        push_byte(out, &mut written, b'-');
+                        for _ in 0..pad {
+                            push_byte(out, &mut written, b'0');
+                        }
+                    } else {
+                        for _ in 0..pad {
+                            push_byte(out, &mut written, pad_b);
+                        }
+                        if neg {
+                            push_byte(out, &mut written, b'-');
+                        }
+                    }
+                } else if neg {
+                    push_byte(out, &mut written, b'-');
+                }
+                push_slice(out, &mut written, &num_buf[32 - dlen..]);
+            }
+            b'u' | b'x' | b'X' => {
+                let raw = sysv_int_arg(st, int_idx);
+                int_idx += 1;
+                let val = if is_long { raw } else { raw as u32 as u64 };
+                let base = if spec == b'u' { 10 } else { 16 };
+                let dlen = fmt_u64(val, base, spec == b'X', &mut num_buf);
+                if width > dlen {
+                    for _ in 0..(width - dlen) {
+                        push_byte(out, &mut written, pad_b);
+                    }
+                }
+                push_slice(out, &mut written, &num_buf[32 - dlen..]);
+            }
+            b'p' => {
+                let raw = sysv_int_arg(st, int_idx);
+                int_idx += 1;
+                let dlen = fmt_u64(raw, 16, false, &mut num_buf);
+                push_slice(out, &mut written, b"0x");
+                push_slice(out, &mut written, &num_buf[32 - dlen..]);
+            }
+            b's' => {
+                let p = sysv_int_arg(st, int_idx) as *const u8;
+                int_idx += 1;
+                let bs = unsafe { read_cstr_bytes(p) };
+                let slice = match precision {
+                    Some(max_n) => &bs[..bs.len().min(max_n)],
+                    None => bs,
+                };
+                push_slice(out, &mut written, slice);
+            }
+            b'c' => {
+                let ch = (sysv_int_arg(st, int_idx) & 0xFF) as u8;
+                int_idx += 1;
+                push_byte(out, &mut written, ch);
+            }
+            b'f' | b'F' | b'e' | b'g' => {
+                let v = if fp_idx < 8 {
+                    let x = xmm_f64(st, fp_idx);
+                    fp_idx += 1;
+                    x
+                } else {
+                    0.0
+                };
+                let prec = precision.unwrap_or(6);
+                let s = format!("{v:.prec$}");
+                push_slice(out, &mut written, s.as_bytes());
+            }
+            other => {
+                push_byte(out, &mut written, b'%');
+                push_byte(out, &mut written, other);
+            }
+        }
+    }
+    written
 }
 
 // --- Stdlib & Runtime Thunks (9) ---
@@ -951,11 +1143,350 @@ pub fn sysv_x86_64_thunk_count() -> usize {
     SYSV_X86_64_THUNKS.len()
 }
 
+// --- Direct-ABI Fast Thunk Wrappers (bypass CpuState spill/reload) ---
+
+extern "C" fn fast_sin(x: f64) -> f64 { x.sin() }
+extern "C" fn fast_cos(x: f64) -> f64 { x.cos() }
+extern "C" fn fast_tan(x: f64) -> f64 { x.tan() }
+extern "C" fn fast_exp(x: f64) -> f64 { x.exp() }
+extern "C" fn fast_log(x: f64) -> f64 { x.ln() }
+extern "C" fn fast_log2(x: f64) -> f64 { x.log2() }
+extern "C" fn fast_atan2(y: f64, x: f64) -> f64 { y.atan2(x) }
+extern "C" fn fast_pow(x: f64, y: f64) -> f64 { x.powf(y) }
+extern "C" fn fast_fmod(x: f64, y: f64) -> f64 { x % y }
+extern "C" fn fast_sinf(x: f32) -> f32 { x.sin() }
+extern "C" fn fast_cosf(x: f32) -> f32 { x.cos() }
+extern "C" fn fast_expf(x: f32) -> f32 { x.exp() }
+extern "C" fn fast_logf(x: f32) -> f32 { x.ln() }
+extern "C" fn fast_powf(x: f32, y: f32) -> f32 { x.powf(y) }
+
+extern "C" fn fast_memcpy(dst: u64, src: u64, len: u64) -> u64 {
+    if dst != 0 && src != 0 && len > 0 {
+        unsafe { ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+    }
+    dst
+}
+extern "C" fn fast_memset(dst: u64, val: u64, len: u64) -> u64 {
+    if dst != 0 && len > 0 {
+        unsafe { ptr::write_bytes(dst as *mut u8, (val & 0xFF) as u8, len as usize) };
+    }
+    dst
+}
+extern "C" fn fast_bzero(dst: u64, len: u64, _a2: u64) -> u64 {
+    if dst != 0 && len > 0 {
+        unsafe { ptr::write_bytes(dst as *mut u8, 0, len as usize) };
+    }
+    0
+}
+extern "C" fn fast_memcmp(a: u64, b: u64, len: u64) -> u64 {
+    if a == 0 || b == 0 || len == 0 {
+        return 0;
+    }
+    let sa = unsafe { std::slice::from_raw_parts(a as *const u8, len as usize) };
+    let sb = unsafe { std::slice::from_raw_parts(b as *const u8, len as usize) };
+    let res = match sa.cmp(sb) {
+        Ordering::Less => -1i64,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    };
+    res as u64
+}
+extern "C" fn fast_memchr(p: u64, needle: u64, len: u64) -> u64 {
+    if p == 0 || len == 0 {
+        return 0;
+    }
+    let s = unsafe { std::slice::from_raw_parts(p as *const u8, len as usize) };
+    match s.iter().position(|&b| b == (needle & 0xFF) as u8) {
+        Some(idx) => unsafe { (p as *const u8).add(idx) as u64 },
+        None => 0,
+    }
+}
+extern "C" fn fast_strlen(s: u64, _a1: u64, _a2: u64) -> u64 {
+    if s == 0 {
+        return 0;
+    }
+    let p = s as *const u8;
+    let mut n = 0usize;
+    unsafe {
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+    }
+    n as u64
+}
+extern "C" fn fast_strnlen(s: u64, max_len: u64, _a2: u64) -> u64 {
+    if s == 0 {
+        return 0;
+    }
+    let p = s as *const u8;
+    let mut n = 0usize;
+    let m = max_len as usize;
+    unsafe {
+        while n < m && *p.add(n) != 0 {
+            n += 1;
+        }
+    }
+    n as u64
+}
+extern "C" fn fast_strcmp(a: u64, b: u64, _a2: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let pa = a as *const u8;
+    let pb = b as *const u8;
+    let mut i = 0usize;
+    unsafe {
+        loop {
+            let ca = *pa.add(i);
+            let cb = *pb.add(i);
+            if ca != cb || ca == 0 {
+                return (ca as i32 - cb as i32) as i64 as u64;
+            }
+            i += 1;
+        }
+    }
+}
+extern "C" fn fast_strncmp(a: u64, b: u64, n: u64) -> u64 {
+    if a == 0 || b == 0 || n == 0 {
+        return 0;
+    }
+    let pa = a as *const u8;
+    let pb = b as *const u8;
+    let mut i = 0usize;
+    let max_n = n as usize;
+    unsafe {
+        loop {
+            if i == max_n {
+                return 0;
+            }
+            let ca = *pa.add(i);
+            let cb = *pb.add(i);
+            if ca != cb || ca == 0 {
+                return (ca as i32 - cb as i32) as i64 as u64;
+            }
+            i += 1;
+        }
+    }
+}
+extern "C" fn fast_strcpy(dst: u64, src: u64, _a2: u64) -> u64 {
+    if dst != 0 && src != 0 {
+        let d = dst as *mut u8;
+        let s = src as *const u8;
+        let mut i = 0usize;
+        unsafe {
+            loop {
+                let c = *s.add(i);
+                *d.add(i) = c;
+                if c == 0 {
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    dst
+}
+extern "C" fn fast_strncpy(dst: u64, src: u64, n: u64) -> u64 {
+    if dst != 0 && src != 0 && n > 0 {
+        let d = dst as *mut u8;
+        let s = src as *const u8;
+        let max_n = n as usize;
+        let mut i = 0usize;
+        unsafe {
+            while i < max_n {
+                let c = *s.add(i);
+                *d.add(i) = c;
+                i += 1;
+                if c == 0 {
+                    break;
+                }
+            }
+            while i < max_n {
+                *d.add(i) = 0;
+                i += 1;
+            }
+        }
+    }
+    dst
+}
+extern "C" fn fast_strchr(s: u64, needle: u64, _a2: u64) -> u64 {
+    if s == 0 {
+        return 0;
+    }
+    let p = s as *const u8;
+    let nd = (needle & 0xFF) as u8;
+    let mut i = 0usize;
+    unsafe {
+        loop {
+            let c = *p.add(i);
+            if c == nd {
+                return p.add(i) as u64;
+            }
+            if c == 0 {
+                return 0;
+            }
+            i += 1;
+        }
+    }
+}
+extern "C" fn fast_strrchr(s: u64, needle: u64, _a2: u64) -> u64 {
+    if s == 0 {
+        return 0;
+    }
+    let p = s as *const u8;
+    let nd = (needle & 0xFF) as u8;
+    let mut found = 0u64;
+    let mut i = 0usize;
+    unsafe {
+        loop {
+            let c = *p.add(i);
+            if c == nd {
+                found = p.add(i) as u64;
+            }
+            if c == 0 {
+                return found;
+            }
+            i += 1;
+        }
+    }
+}
+extern "C" fn fast_strstr(hay: u64, needle: u64, _a2: u64) -> u64 {
+    if hay == 0 || needle == 0 {
+        return 0;
+    }
+    let hp = hay as *const u8;
+    let np = needle as *const u8;
+    unsafe {
+        if *np == 0 {
+            return hay;
+        }
+        let mut nlen = 0usize;
+        while *np.add(nlen) != 0 {
+            nlen += 1;
+        }
+        let mut hlen = 0usize;
+        while *hp.add(hlen) != 0 {
+            hlen += 1;
+        }
+        let hs = std::slice::from_raw_parts(hp, hlen);
+        let ns = std::slice::from_raw_parts(np, nlen);
+        if nlen <= hlen {
+            for i in 0..=(hlen - nlen) {
+                if &hs[i..i + nlen] == ns {
+                    return hp.add(i) as u64;
+                }
+            }
+        }
+    }
+    0
+}
+extern "C" fn fast_malloc(sz: u64, _a1: u64, _a2: u64) -> u64 {
+    unsafe { malloc(sz as usize) as u64 }
+}
+extern "C" fn fast_calloc(n: u64, sz: u64, _a2: u64) -> u64 {
+    unsafe { calloc(n as usize, sz as usize) as u64 }
+}
+extern "C" fn fast_realloc(p: u64, sz: u64, _a2: u64) -> u64 {
+    unsafe { realloc(p as *mut c_void, sz as usize) as u64 }
+}
+extern "C" fn fast_free(p: u64, _a1: u64, _a2: u64) -> u64 {
+    if p != 0 {
+        unsafe { free(p as *mut c_void) };
+    }
+    0
+}
+extern "C" fn fast_atoi(p: u64, _a1: u64, _a2: u64) -> u64 {
+    let s = std::str::from_utf8(unsafe { read_cstr_bytes(p as *const u8) })
+        .unwrap_or("")
+        .trim_start();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let val = digits.parse::<i64>().unwrap_or(0);
+    (if neg { -val } else { val } as i32) as i64 as u64
+}
+extern "C" fn fast_atol(p: u64, _a1: u64, _a2: u64) -> u64 {
+    let s = std::str::from_utf8(unsafe { read_cstr_bytes(p as *const u8) })
+        .unwrap_or("")
+        .trim_start();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let val = digits.parse::<i64>().unwrap_or(0);
+    (if neg { -val } else { val }) as u64
+}
+extern "C" fn fast_abs(v: u64, _a1: u64, _a2: u64) -> u64 {
+    (v as i32).wrapping_abs() as i64 as u64
+}
+extern "C" fn fast_labs(v: u64, _a1: u64, _a2: u64) -> u64 {
+    (v as i64).wrapping_abs() as u64
+}
+
+pub fn lookup_sysv_x86_64_fast_thunk(name: &str) -> Option<FastThunkKind> {
+    Some(match normalize_sym(name) {
+        "sqrt" => FastThunkKind::InlineSqrtF64,
+        "sqrtf" => FastThunkKind::InlineSqrtF32,
+        "floor" => FastThunkKind::InlineFloorF64,
+        "ceil" => FastThunkKind::InlineCeilF64,
+        "sin" => FastThunkKind::DirectFp1F64(fast_sin as *const () as usize),
+        "cos" => FastThunkKind::DirectFp1F64(fast_cos as *const () as usize),
+        "tan" => FastThunkKind::DirectFp1F64(fast_tan as *const () as usize),
+        "exp" => FastThunkKind::DirectFp1F64(fast_exp as *const () as usize),
+        "log" => FastThunkKind::DirectFp1F64(fast_log as *const () as usize),
+        "log2" => FastThunkKind::DirectFp1F64(fast_log2 as *const () as usize),
+        "atan2" => FastThunkKind::DirectFp2F64(fast_atan2 as *const () as usize),
+        "pow" => FastThunkKind::DirectFp2F64(fast_pow as *const () as usize),
+        "fmod" => FastThunkKind::DirectFp2F64(fast_fmod as *const () as usize),
+        "sinf" => FastThunkKind::DirectFp1F32(fast_sinf as *const () as usize),
+        "cosf" => FastThunkKind::DirectFp1F32(fast_cosf as *const () as usize),
+        "expf" => FastThunkKind::DirectFp1F32(fast_expf as *const () as usize),
+        "logf" => FastThunkKind::DirectFp1F32(fast_logf as *const () as usize),
+        "powf" => FastThunkKind::DirectFp2F32(fast_powf as *const () as usize),
+        "memcpy" | "memmove" => FastThunkKind::DirectSysVInt3(fast_memcpy as *const () as usize),
+        "memset" => FastThunkKind::DirectSysVInt3(fast_memset as *const () as usize),
+        "bzero" => FastThunkKind::DirectSysVInt3(fast_bzero as *const () as usize),
+        "memcmp" => FastThunkKind::DirectSysVInt3(fast_memcmp as *const () as usize),
+        "memchr" => FastThunkKind::DirectSysVInt3(fast_memchr as *const () as usize),
+        "strlen" => FastThunkKind::DirectSysVInt3(fast_strlen as *const () as usize),
+        "strnlen" => FastThunkKind::DirectSysVInt3(fast_strnlen as *const () as usize),
+        "strcmp" => FastThunkKind::DirectSysVInt3(fast_strcmp as *const () as usize),
+        "strncmp" => FastThunkKind::DirectSysVInt3(fast_strncmp as *const () as usize),
+        "strcpy" => FastThunkKind::DirectSysVInt3(fast_strcpy as *const () as usize),
+        "strncpy" => FastThunkKind::DirectSysVInt3(fast_strncpy as *const () as usize),
+        "strchr" => FastThunkKind::DirectSysVInt3(fast_strchr as *const () as usize),
+        "strrchr" => FastThunkKind::DirectSysVInt3(fast_strrchr as *const () as usize),
+        "strstr" => FastThunkKind::DirectSysVInt3(fast_strstr as *const () as usize),
+        "malloc" => FastThunkKind::DirectSysVInt3(fast_malloc as *const () as usize),
+        "calloc" => FastThunkKind::DirectSysVInt3(fast_calloc as *const () as usize),
+        "realloc" => FastThunkKind::DirectSysVInt3(fast_realloc as *const () as usize),
+        "free" => FastThunkKind::DirectSysVInt3(fast_free as *const () as usize),
+        "atoi" => FastThunkKind::DirectSysVInt3(fast_atoi as *const () as usize),
+        "atol" => FastThunkKind::DirectSysVInt3(fast_atol as *const () as usize),
+        "abs" => FastThunkKind::DirectSysVInt3(fast_abs as *const () as usize),
+        "labs" => FastThunkKind::DirectSysVInt3(fast_labs as *const () as usize),
+        _ => return None,
+    })
+}
+
 pub fn bind_sysv_x86_64_thunks(eng: &mut ExecutionEngine, symbols: &[(String, u64)]) -> usize {
     let mut bound = 0usize;
     for (name, va) in symbols {
         if let Some(thunk) = lookup_sysv_x86_64_thunk(name) {
-            eng.register_native_thunk(*va, thunk);
+            if let Some(fast) = lookup_sysv_x86_64_fast_thunk(name) {
+                eng.register_fast_native_thunk(*va, thunk, fast);
+            } else {
+                eng.register_native_thunk(*va, thunk);
+            }
             bound += 1;
         }
     }
@@ -1230,5 +1761,43 @@ mod tests {
         assert_eq!(st.exit_reason, EXIT_HALT);
         assert_eq!(st.rip, SENTINEL_RETURN_VA);
         assert_eq!(unsafe { *(new_rsp as *const u64) }, SENTINEL_RETURN_VA);
+    }
+
+    #[test]
+    fn test_phase65_fast_thunk_lookup_and_zero_alloc_snprintf() {
+        let fast_syms = [
+            "sqrt", "sqrtf", "floor", "ceil",
+            "sin", "cos", "tan", "exp", "log", "log2",
+            "atan2", "pow", "fmod",
+            "sinf", "cosf", "expf", "logf", "powf",
+            "memcpy", "memmove", "memset", "bzero", "memcmp", "memchr",
+            "strlen", "strnlen", "strcmp", "strncmp", "strcpy", "strncpy",
+            "strchr", "strrchr", "strstr",
+            "malloc", "calloc", "realloc", "free",
+            "atoi", "atol", "abs", "labs",
+        ];
+        assert_eq!(fast_syms.len(), 41);
+        for s in fast_syms {
+            assert!(lookup_sysv_x86_64_fast_thunk(s).is_some(), "missing fast thunk for {s}");
+        }
+        assert!(lookup_sysv_x86_64_fast_thunk("printf").is_none());
+        assert!(lookup_sysv_x86_64_fast_thunk("snprintf").is_none());
+        assert!(lookup_sysv_x86_64_fast_thunk("exit").is_none());
+        assert!(matches!(
+            lookup_sysv_x86_64_fast_thunk("sqrt@@GLIBC_2.2.5"),
+            Some(FastThunkKind::InlineSqrtF64)
+        ));
+
+        // Test C99 snprintf truncation return length (must return full formatted length).
+        let mut st = CpuState::default();
+        let mut tiny = [0xFFu8; 8];
+        st.regs[REG_RDI as usize] = tiny.as_mut_ptr() as u64;
+        st.regs[REG_RSI as usize] = 6;
+        st.regs[REG_RDX as usize] = b"val=%04d-neg=%04d\0".as_ptr() as u64;
+        st.regs[REG_RCX as usize] = 42;
+        st.regs[REG_R8 as usize] = (-7i32) as i64 as u64;
+        thunk_x64_snprintf(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], 17);
+        assert_eq!(&tiny[..6], b"val=0\0");
     }
 }
