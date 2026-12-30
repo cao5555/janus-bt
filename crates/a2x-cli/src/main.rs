@@ -1,6 +1,6 @@
 use a2x_core::backend::x86_64::verify_x86_64_encoding;
 use a2x_core::backend::X86HostAbi;
-use a2x_core::cache::AotCache;
+use a2x_core::cache::{AotBundle, AotCache};
 use a2x_core::caps::TargetCaps;
 use a2x_core::ir::GuestArch;
 use a2x_core::runtime::{EngineConfig, ExecutionEngine};
@@ -44,6 +44,7 @@ fn main() {
         "macho-info" => cmd_macho_info(&args[2..]),
         "macho-audit" => cmd_macho_audit(&args[2..]),
         "run-macho" => cmd_run_macho(&args[2..]),
+        "aot-compile" => cmd_aot_compile(&args[2..]),
         "-h" | "--help" => print_usage(),
         _ => cmd_run(&args[1..]),
     }
@@ -57,7 +58,8 @@ fn print_usage() {
     println!("  a2x macho-info <mach-o>");
     println!("  a2x macho-audit [--abi win64|sysv] [--avx2] <mach-o>");
     println!("  a2x run-macho [--no-dfe] [--no-ibc] [--sched|--no-sched] <mach-o>");
-    println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--sched|--no-sched] [--aot-cache <dir>] [--dump-ir] <elf>");
+    println!("  a2x aot-compile [--arch arm64|x86_64] [--abi win64|sysv] [--avx2] [-o <out.a2xbin>] <elf|mach-o>");
+    println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--sched|--no-sched] [--aot-cache <dir>] [--aot-bundle <file.a2xbin>] [--dump-ir] <elf>");
 }
 
 fn cmd_info() {
@@ -685,12 +687,130 @@ fn cmd_run_macho(args: &[String]) {
     std::process::exit(rc as i32);
 }
 
+fn cmd_aot_compile(args: &[String]) {
+    let mut target_arch = "arm64";
+    let mut abi = X86HostAbi::Win64;
+    let mut use_avx2 = false;
+    let mut out_path: Option<String> = None;
+    let mut in_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--arch" if i + 1 < args.len() => {
+                target_arch = match args[i + 1].as_str() {
+                    "arm64" => "arm64",
+                    "x86_64" => "x86_64",
+                    other => {
+                        eprintln!("unknown --arch value: {other}");
+                        std::process::exit(2);
+                    }
+                };
+                i += 1;
+            }
+            "--abi" if i + 1 < args.len() => {
+                abi = match args[i + 1].as_str() {
+                    "win64" => X86HostAbi::Win64,
+                    "sysv" => X86HostAbi::SysV,
+                    other => {
+                        eprintln!("unknown --abi value: {other}");
+                        std::process::exit(2);
+                    }
+                };
+                i += 1;
+            }
+            "--avx2" => use_avx2 = true,
+            "-o" if i + 1 < args.len() => {
+                out_path = Some(args[i + 1].clone());
+                i += 1;
+            }
+            s => in_path = Some(s.to_string()),
+        }
+        i += 1;
+    }
+
+    let Some(in_path) = in_path else {
+        print_usage();
+        std::process::exit(2);
+    };
+    let out_path = out_path.unwrap_or_else(|| format!("{in_path}.a2xbin"));
+    let data = fs::read(&in_path).expect("failed to read input binary");
+    let mut caps = TargetCaps::detect_host();
+    if use_avx2 {
+        caps.has_avx2 = true;
+        caps.has_fma = true;
+    }
+    let t0 = Instant::now();
+    let is_elf = data.len() >= 4 && &data[0..4] == b"\x7fELF";
+    let bundle = if is_elf {
+        let mapped = MappedElf::from_bytes(&data).expect("failed to map ELF");
+        let mut eng = ExecutionEngine::new(EngineConfig {
+            caps,
+            enable_dfe: true,
+            enable_ibc: true,
+            enable_inline: true,
+            enable_sched: false,
+            count_ibc_hits: false,
+            aot_cache: None,
+        });
+        eng.compile_aot_bundle(
+            &mapped.image,
+            mapped.guest_base,
+            mapped.initial_rip,
+            mapped.elf.arch,
+            &[],
+        )
+        .expect("ELF AOT bundle compile failed")
+    } else {
+        let mapped = MappedMachO::from_bytes(&data).expect("failed to map Mach-O");
+        let entries: Vec<u64> = mapped
+            .text_function_symbols()
+            .into_iter()
+            .map(|(_, va)| va)
+            .collect();
+        let entry_va = entries.first().copied().unwrap_or(mapped.guest_base);
+        let eng = ExecutionEngine::new(EngineConfig {
+            caps,
+            enable_dfe: true,
+            enable_ibc: true,
+            enable_inline: true,
+            enable_sched: false,
+            count_ibc_hits: false,
+            aot_cache: None,
+        });
+        if target_arch != "x86_64" {
+            eprintln!("Mach-O ARM64 AOT compilation currently targets --arch x86_64");
+            std::process::exit(2);
+        }
+        eng.compile_arm64_to_x86_64_aot_bundle(
+            mapped.image(),
+            mapped.guest_base,
+            entry_va,
+            &entries,
+            abi,
+        )
+        .expect("Mach-O AOT bundle compile failed")
+    };
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let total_code: usize = bundle.regions.iter().map(|(_, a)| a.code.len()).sum();
+    bundle
+        .save(std::path::Path::new(&out_path))
+        .expect("failed to save .a2xbin bundle");
+    let file_len = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "AOT bundle saved: {out_path} ({file_len} B) | {} regions | {total_code} B code | base=0x{:x} | {dt_ms:.2} ms",
+        bundle.regions.len(),
+        bundle.base_va
+    );
+}
+
 fn cmd_run(args: &[String]) {
     let mut enable_dfe = true;
     let mut enable_ibc = true;
     let mut enable_sched = false;
     let mut caps = TargetCaps::detect_host();
     let mut cache_dir: Option<String> = None;
+    let mut bundle_path: Option<String> = None;
     let mut dump_ir = false;
     let mut path: Option<String> = None;
 
@@ -705,6 +825,10 @@ fn cmd_run(args: &[String]) {
             "--dump-ir" => dump_ir = true,
             "--aot-cache" if i + 1 < args.len() => {
                 cache_dir = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--aot-bundle" if i + 1 < args.len() => {
+                bundle_path = Some(args[i + 1].clone());
                 i += 1;
             }
             s => path = Some(s.to_string()),
@@ -727,6 +851,15 @@ fn cmd_run(args: &[String]) {
         count_ibc_hits: false,
         aot_cache: cache_dir.map(AotCache::new),
     });
+
+    if let Some(bp) = bundle_path {
+        let bundle = AotBundle::load(std::path::Path::new(&bp)).expect("failed to load .a2xbin");
+        let hash = AotBundle::compute_image_hash(&mapped.image);
+        match eng.preload_aot_bundle(&bundle, mapped.guest_base, hash) {
+            Ok(n) => eprintln!("[a2x] preloaded {n} regions from {bp} (direct_patches={})", eng.direct_patches_applied),
+            Err(e) => eprintln!("[a2x] AOT bundle skipped: {e}"),
+        }
+    }
 
     if dump_ir {
         let ir = eng

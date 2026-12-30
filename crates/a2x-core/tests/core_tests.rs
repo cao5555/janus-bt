@@ -1679,6 +1679,7 @@ fn test_c_ffi_arm64_to_x86_64_win64_and_sysv() {
                 len: 0,
                 body_entry_offset: 0,
                 patch_site_count: 0,
+                pic_site_count: 0,
             };
             let rc = a2x_compile_arm64_to_x86_64(
                 eng,
@@ -1703,6 +1704,7 @@ fn test_c_ffi_arm64_to_x86_64_win64_and_sysv() {
             len: 0,
             body_entry_offset: 0,
             patch_site_count: 0,
+            pic_site_count: 0,
         };
         assert_eq!(
             a2x_compile_arm64_to_x86_64(eng, code.as_ptr(), code.len(), 0x1000, 0x1000, 99, &mut out),
@@ -3794,4 +3796,170 @@ fn test_phase59_fast_b8_alu_zext_ldrsw_test_tbz_and_multiblock_licm() {
         exp = (exp ^ k).wrapping_mul(0x0100_0193);
     }
     assert_eq!(st.regs[REG_RAX as usize], exp as u64);
+}
+
+#[test]
+fn test_phase60_arm64_2slot_pic_mono_bi_megamorphic() {
+    use a2x_core::ir::GuestArch;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, OFF_PIC_SITE_PTR, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
+
+    // Compile-time / runtime layout verification for CpuState::pic_site_ptr.
+    let s0 = CpuState::default();
+    let off = (&s0.pic_site_ptr as *const u64 as usize) - (&s0 as *const CpuState as usize);
+    assert_eq!(off, OFF_PIC_SITE_PTR as usize, "OFF_PIC_SITE_PTR mismatch");
+
+    // Layout: 4 tiny leaf functions at offsets +0, +16, +32, +48 returning rdi+1..rdi+4,
+    // and dispatcher at +64 doing `jmp *%rax` (IndirectBranch!).
+    let mut code = Vec::with_capacity(128);
+    for add_k in [1u8, 2, 3, 4] {
+        code.extend_from_slice(&[
+            0x48, 0x8D, 0x47, add_k, // lea add_k(%rdi), %rax
+            0xC3,                    // ret
+        ]);
+        while code.len() % 16 != 0 {
+            code.push(0x90);
+        }
+    }
+    let disp_off = code.len();
+    code.extend_from_slice(&[0xFF, 0xE0]); // jmp *%rax
+
+    let base_va = code.as_ptr() as u64;
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    let mut eng = ExecutionEngine::new(cfg);
+
+    let mut stack = vec![0u64; 64];
+    let mut run_one = |eng: &mut ExecutionEngine, target_idx: usize, x: u64| -> u64 {
+        stack[32] = SENTINEL_RETURN_VA;
+        let mut st = CpuState::new(base_va + disp_off as u64, false);
+        st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(32) } as u64;
+        st.regs[REG_RDI as usize] = x;
+        st.regs[REG_RAX as usize] = base_va + (target_idx as u64) * 16;
+        eng.call_guest_fn(&code, base_va, GuestArch::X86_64, &mut st).unwrap();
+        st.regs[REG_RAX as usize]
+    };
+
+    // Monomorphic (slot 0 patched), bimorphic (slot 1 patched), megamorphic (targets 2 & 3 hit inline IBC).
+    for i in 0..500u64 {
+        assert_eq!(run_one(&mut eng, 0, i), i + 1);
+    }
+    assert_eq!(eng.pic_patches_applied, 1, "expected slot 0 patched");
+    for i in 0..500u64 {
+        assert_eq!(run_one(&mut eng, 1, i), i + 2);
+    }
+    assert_eq!(eng.pic_patches_applied, 2, "expected both PIC slots patched");
+    for i in 0..2000u64 {
+        let t = (i & 3) as usize;
+        assert_eq!(run_one(&mut eng, t, i), i + t as u64 + 1);
+    }
+    assert_eq!(eng.pic_patches_applied, 2, "megamorphic targets must not overwrite PIC slots");
+}
+
+#[test]
+fn test_phase60_whole_binary_aot_bundle_roundtrip() {
+    use a2x_core::cache::AotBundle;
+    use a2x_core::ir::GuestArch;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
+
+    // caller @ +0: call callee (+16); add $10, %rax; ret
+    // callee @ +16: imull $3, %edi, %eax; ret
+    let code: Vec<u8> = vec![
+        0xE8, 0x0B, 0x00, 0x00, 0x00, // call +16 (next_ip=5, disp=11)
+        0x48, 0x83, 0xC0, 0x0A,       // addq $10, %rax
+        0xC3,                         // ret
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x6B, 0xC7, 0x03,             // imull $3, %edi, %eax
+        0xC3,                         // ret
+    ];
+    let base_va = code.as_ptr() as u64;
+    let hash = AotBundle::compute_image_hash(&code);
+
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    cfg.enable_inline = false;
+    let mut eng1 = ExecutionEngine::new(cfg);
+    let bundle = eng1
+        .compile_aot_bundle(&code, base_va, base_va, GuestArch::X86_64, &[])
+        .unwrap();
+    assert!(bundle.regions.len() >= 2, "expected caller + callee in bundle");
+
+    let tmp_path = std::env::temp_dir().join("a2x_phase60_test.a2xbin");
+    bundle.save(&tmp_path).unwrap();
+    let loaded_bundle = AotBundle::load(&tmp_path).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut cfg2 = EngineConfig::default();
+    cfg2.count_ibc_hits = false;
+    let mut eng2 = ExecutionEngine::new(cfg2);
+    let n_loaded = eng2.preload_aot_bundle(&loaded_bundle, base_va, hash).unwrap();
+    assert!(n_loaded >= 2);
+    assert!(eng2.direct_patches_applied >= 1, "expected direct call pre-linked");
+
+    // Hash mismatch must be rejected cleanly.
+    assert!(eng2.preload_aot_bundle(&loaded_bundle, base_va, hash ^ 1).is_err());
+
+    let mut stack = vec![0u64; 64];
+    stack[32] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(base_va, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(32) } as u64;
+    st.regs[REG_RDI as usize] = 14;
+    eng2.call_guest_fn(&code, base_va, GuestArch::X86_64, &mut st).unwrap();
+    assert_eq!(st.regs[REG_RAX as usize], 14 * 3 + 10);
+}
+
+#[test]
+fn test_phase60_x64_bmi2_direct_xmm_movsx_tbz_and_pic() {
+    use a2x_core::backend::x86_64::{encode_x64_pic_slot, verify_x86_64_encoding};
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::caps::TargetCaps;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine};
+
+    // ARM64 code exercising:
+    //  - ROR x0, x1, #13           (RORX)
+    //  - LSL x2, x1, x3            (SHLX)
+    //  - LSR x4, x1, x3            (SHRX)
+    //  - ASR x5, x1, x3            (SARX)
+    //  - BIC x6, x1, x3            (ANDN)
+    //  - LDR q0, [x7, #16]         (direct movups)
+    //  - LDRSW x8, [x7, x9, lsl #2](direct movsxd)
+    //  - TBNZ x1, #63, +8          (test+js)
+    //  - TBNZ x1, #40, +8          (bt+jc)
+    //  - RET
+    let code = arm64_words_to_bytes(&[
+        0x93C1_3420, // ror x0, x1, #13
+        0x9AC3_2022, // lsl x2, x1, x3
+        0x9AC3_2424, // lsr x4, x1, x3
+        0x9AC3_2825, // asr x5, x1, x3
+        0x8A23_0026, // bic x6, x1, x3
+        0x3DC0_04E0, // ldr q0, [x7, #16]
+        0xB8A9_78E8, // ldrsw x8, [x7, x9, lsl #2]
+        0xB7F8_0041, // tbnz x1, #63, +8
+        0xB740_0041, // tbnz x1, #40, +8
+        0xD65F_03C0, // ret
+    ]);
+
+    let mut caps = TargetCaps::detect_host();
+    caps.has_avx2 = true;
+    caps.has_fma = true;
+    let eng = ExecutionEngine::new(EngineConfig {
+        caps,
+        enable_dfe: true,
+        enable_ibc: true,
+        enable_inline: true,
+        enable_sched: false,
+        count_ibc_hits: false,
+        aot_cache: None,
+    });
+    let (compiled, _) = eng
+        .compile_arm64_to_x86_64(&code, 0x10000, 0x10000, X86HostAbi::Win64)
+        .unwrap();
+    let insns = verify_x86_64_encoding(&compiled.code).expect("valid x86_64 BMI2 code");
+    assert!(insns > 10);
+    assert!(compiled.vex_insts_emitted >= 5, "expected >= 5 BMI1/BMI2 VEX insts, got {}", compiled.vex_insts_emitted);
+
+    // Verify 19-byte x86_64 PIC slot encoding decodes cleanly via iced-x86.
+    let pic_bytes = encode_x64_pic_slot(0x1000, 0x4000_1234, 0x1200).expect("in-range PIC");
+    assert_eq!(verify_x86_64_encoding(&pic_bytes).unwrap(), 3);
 }

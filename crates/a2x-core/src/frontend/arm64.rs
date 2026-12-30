@@ -207,6 +207,39 @@ impl GuestFrontend for Arm64Frontend {
                                 Terminator::Branch {
                                     target: if !is_nz { t } else { f },
                                 }
+                            } else if bit == 63 {
+                                insts.push(IrInst::Test {
+                                    lhs: rt,
+                                    rhs: Operand::Reg(rt),
+                                    width: Width::B64,
+                                });
+                                Terminator::CondBranch {
+                                    cc: if is_nz { CondCode::S } else { CondCode::Ns },
+                                    target: t,
+                                    fallthrough: f,
+                                }
+                            } else if bit == 31 {
+                                insts.push(IrInst::Test {
+                                    lhs: rt,
+                                    rhs: Operand::Reg(rt),
+                                    width: Width::B32,
+                                });
+                                Terminator::CondBranch {
+                                    cc: if is_nz { CondCode::S } else { CondCode::Ns },
+                                    target: t,
+                                    fallthrough: f,
+                                }
+                            } else if bit >= 32 {
+                                insts.push(IrInst::BitTest {
+                                    src: Operand::Reg(rt),
+                                    bit: Operand::Imm(bit as u64),
+                                    width: Width::B64,
+                                });
+                                Terminator::CondBranch {
+                                    cc: if is_nz { CondCode::B } else { CondCode::Ae },
+                                    target: t,
+                                    fallthrough: f,
+                                }
                             } else {
                                 insts.push(IrInst::Test {
                                     lhs: rt,

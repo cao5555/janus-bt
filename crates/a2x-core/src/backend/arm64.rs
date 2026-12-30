@@ -14,16 +14,16 @@
 //! - `X21`     : Scratch 3 (for memory-ALU / div / cmov)
 //! - `X29/X30` : Frame pointer / Link register
 
-use crate::backend::{CompileOpts, CompiledCode, DirectPatchSite, HostBackend};
+use crate::backend::{CompileOpts, CompiledCode, DirectPatchSite, HostBackend, PicSite};
 use crate::caps::TargetCaps;
 use crate::ir::{
     AluBinOp, CondCode, FpBinOp, GuestArch, IndexExt, IrInst, IrRegion, MemAddr, MemOrder, Operand,
     SegBase, SideTableEntry, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
 };
 use crate::state::{
-    EXIT_BRANCH, EXIT_INT, EXIT_RETURN, EXIT_SYSCALL, OFF_EXIT_IMM, OFF_EXIT_REASON,
-    OFF_FS_BASE, OFF_GS_BASE, OFF_IBC_HITS, OFF_IBC_PTR, OFF_RIP, OFF_XMM, REG_RAX, REG_RCX,
-    REG_RDI, REG_RDX, REG_RSI, REG_RSP,
+    EXIT_BRANCH, EXIT_INT, EXIT_PIC_MISS, EXIT_RETURN, EXIT_SYSCALL, OFF_EXIT_IMM,
+    OFF_EXIT_REASON, OFF_FS_BASE, OFF_GS_BASE, OFF_IBC_HITS, OFF_IBC_PTR, OFF_PIC_SITE_PTR,
+    OFF_RIP, OFF_XMM, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP,
 };
 
 const SCR0: u32 = 16;
@@ -53,6 +53,11 @@ struct LabelFixup {
 struct CallSlowStub {
     target_va: u64,
     wi_patch: usize,
+}
+
+struct PicColdStub {
+    slot_word_idx: usize,
+    slot_num: u32,
 }
 
 struct SwitchTableEmit {
@@ -847,6 +852,7 @@ impl HostBackend for Arm64Backend {
                 caps,
                 count_ibc_hits: true,
                 enable_sched: true,
+                enable_pic: false,
             },
         )
     }
@@ -859,6 +865,7 @@ impl Arm64Backend {
             words: Vec::with_capacity(320),
             side_table: Vec::new(),
             patch_sites: Vec::new(),
+            pic_sites: Vec::new(),
             hoisted_consts: Vec::new(),
             hoisted_base_disps: Vec::new(),
             hoisted_perm_tbls: Vec::new(),
@@ -965,6 +972,7 @@ impl Arm64Backend {
         let mut ibc_miss_fixups: Vec<LabelFixup> = Vec::new();
         let mut ras_miss_fixups: Vec<LabelFixup> = Vec::new();
         let mut call_slow_stubs: Vec<CallSlowStub> = Vec::new();
+        let mut pic_cold_stubs: Vec<PicColdStub> = Vec::new();
         let mut switch_tables: Vec<SwitchTableEmit> = Vec::new();
         let mut ret_compat_fixups: Vec<LabelFixup> = Vec::new();
 
@@ -3993,6 +4001,23 @@ impl Arm64Backend {
                         em.emit(ldp_post(22, 30, SP, 16));
                     }
                     em.emit(mov_reg(true, SCR0, reg as u32));
+                    if opts.enable_pic {
+                        em.pic_sites.push(PicSite {
+                            host_offset: (em.words.len() * 4) as u32,
+                        });
+                        // 2-slot direct-branch PIC (each slot is 6 words = 24B, patched in-place).
+                        for slot_num in 0..2u32 {
+                            let s_wi = em.words.len();
+                            em.emit(0x1400_0000); // B cold_pic_stub
+                            for _ in 0..5 {
+                                em.emit(0xD503_201F); // NOP
+                            }
+                            pic_cold_stubs.push(PicColdStub {
+                                slot_word_idx: s_wi,
+                                slot_num,
+                            });
+                        }
+                    }
                     // Per-site inline IBC probe so each indirect branch gets its own BTB entry for `BR X17`.
                     em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_IBC_PTR));
                     let wi_null = em.words.len();
@@ -4134,6 +4159,30 @@ impl Arm64Backend {
                 encode_branch(FixupKind::B, slow_stub_off as isize - stub.wi_patch as isize);
         }
 
+        // --- Unpatched 2-Slot PIC Cold Stubs ---
+        for stub in pic_cold_stubs {
+            let stub_off = em.words.len();
+            em.words[stub.slot_word_idx] = encode_branch(
+                FixupKind::B,
+                stub_off as isize - stub.slot_word_idx as isize,
+            );
+            let byte_off = (stub.slot_word_idx as isize - stub_off as isize) * 4;
+            debug_assert!((-1_048_576..=1_048_575).contains(&byte_off));
+            let imm = byte_off as u32;
+            let immlo = imm & 3;
+            let immhi = (imm >> 2) & 0x7FFFF;
+            em.emit(0x1000_0000 | (immlo << 29) | (immhi << 5) | SCR2); // ADR X20, slot_start
+            em.emit(str_uimm(Width::B64, SCR2, STATE_PTR, OFF_PIC_SITE_PTR));
+            em.emit_mov_imm32(SCR1, EXIT_PIC_MISS);
+            em.emit_mov_imm32(SCR2, stub.slot_num);
+            let wi_epi = em.words.len();
+            em.emit(0x1400_0000);
+            epi_fixups.push(LabelFixup {
+                word_idx: wi_epi,
+                kind: FixupKind::B,
+            });
+        }
+
         // --- Shadow RAS Mismatch Recovery (unwind host frames -> IBC) ---
         let ras_miss_off = em.words.len();
         em.emit(add_imm12(true, false, SP, 29, 0)); // mov sp, x29
@@ -4253,6 +4302,7 @@ impl Arm64Backend {
             body_entry_offset: BODY_ENTRY_OFFSET,
             side_table: em.side_table,
             patch_sites: em.patch_sites,
+            pic_sites: em.pic_sites,
             tso_plain_loads: em.tso_plain_loads,
             ordered_loads: em.ordered_loads,
             addr_modes_fused: em.addr_modes_fused,
@@ -4301,6 +4351,7 @@ struct Emitter {
     words: Vec<u32>,
     side_table: Vec<SideTableEntry>,
     patch_sites: Vec<DirectPatchSite>,
+    pic_sites: Vec<PicSite>,
     hoisted_consts: Vec<(u64, u32)>,
     hoisted_base_disps: Vec<(u8, i32, u32)>,
     hoisted_perm_tbls: Vec<([u8; 16], u32)>,

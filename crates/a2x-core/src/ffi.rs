@@ -8,7 +8,7 @@ use crate::state::CpuState;
 use std::ptr;
 use std::slice;
 
-pub const A2X_ABI_VERSION: u32 = 1;
+pub const A2X_ABI_VERSION: u32 = 2;
 pub const A2X_HOST_ABI_SYSV: u32 = 0;
 pub const A2X_HOST_ABI_WIN64: u32 = 1;
 
@@ -19,6 +19,7 @@ pub struct A2xCompiledSlice {
     pub len: usize,
     pub body_entry_offset: usize,
     pub patch_site_count: usize,
+    pub pic_site_count: usize,
 }
 
 #[no_mangle]
@@ -54,7 +55,7 @@ pub extern "C" fn a2x_engine_new(
         enable_ibc: enable_ibc != 0,
         enable_inline: enable_dfe != 0,
         enable_sched: enable_sched != 0,
-        count_ibc_hits: true,
+        count_ibc_hits: false,
         aot_cache: None,
     };
     Box::into_raw(Box::new(ExecutionEngine::new(cfg)))
@@ -99,6 +100,7 @@ pub unsafe extern "C" fn a2x_compile_arm64_to_x86_64(
     };
     let body_entry_offset = compiled.body_entry_offset;
     let patch_site_count = compiled.patch_sites.len();
+    let pic_site_count = compiled.pic_sites.len();
     let boxed: Box<[u8]> = compiled.code.into_boxed_slice();
     let len = boxed.len();
     let ptr = Box::into_raw(boxed) as *mut u8;
@@ -107,6 +109,7 @@ pub unsafe extern "C" fn a2x_compile_arm64_to_x86_64(
         len,
         body_entry_offset,
         patch_site_count,
+        pic_site_count,
     };
     0
 }
@@ -169,4 +172,35 @@ pub unsafe extern "C" fn a2x_state_get_exit_reason(state: *const CpuState) -> u3
     } else {
         (*state).exit_reason
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn a2x_state_get_pic_site_ptr(state: *const CpuState) -> u64 {
+    if state.is_null() {
+        0
+    } else {
+        (*state).pic_site_ptr
+    }
+}
+
+/// Patch a 19-byte x86_64 2-slot PIC entry in-place (`mov rcx, imm64; cmp rax, rcx; je rel32`).
+/// Returns `0` on success, `-1` on null pointer or out-of-range rel32.
+#[no_mangle]
+pub unsafe extern "C" fn a2x_patch_x64_pic_slot(
+    slot_ptr: *mut u8,
+    guest_va: u64,
+    target_body: *const u8,
+) -> i32 {
+    if slot_ptr.is_null() || target_body.is_null() {
+        return -1;
+    }
+    let Some(bytes) = crate::backend::x86_64::encode_x64_pic_slot(
+        slot_ptr as usize,
+        guest_va,
+        target_body as usize,
+    ) else {
+        return -1;
+    };
+    ptr::copy_nonoverlapping(bytes.as_ptr(), slot_ptr, bytes.len());
+    0
 }

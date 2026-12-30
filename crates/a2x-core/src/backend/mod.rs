@@ -14,12 +14,18 @@ pub struct DirectPatchSite {
     pub is_call: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PicSite {
+    pub host_offset: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledCode {
     pub code: Vec<u8>,
     pub body_entry_offset: usize,
     pub side_table: Vec<SideTableEntry>,
     pub patch_sites: Vec<DirectPatchSite>,
+    pub pic_sites: Vec<PicSite>,
     pub tso_plain_loads: usize,
     pub ordered_loads: usize,
     pub addr_modes_fused: usize,
@@ -52,6 +58,7 @@ pub struct CompileOpts {
     pub caps: TargetCaps,
     pub count_ibc_hits: bool,
     pub enable_sched: bool,
+    pub enable_pic: bool,
 }
 
 pub trait HostBackend {

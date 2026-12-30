@@ -30,11 +30,111 @@ pub struct LoadedElf {
     pub segments: Vec<ElfSegment>,
 }
 
+/// Contiguous guest memory image buffer preferring a deterministic base VA (`0x3_0000_0000`)
+/// via `mmap` (without `MAP_FIXED`) so `.a2xcache` / `.a2xbin` bundles hit across restarts.
+pub struct MappedGuestBuf {
+    ptr: *mut u8,
+    len: usize,
+    mmap_len: usize,
+}
+
+unsafe impl Send for MappedGuestBuf {}
+unsafe impl Sync for MappedGuestBuf {}
+
+impl MappedGuestBuf {
+    fn new_zeroed(len: usize) -> Self {
+        let len = len.max(4096);
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn mmap(
+                    addr: *mut u8,
+                    len: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    offset: i64,
+                ) -> *mut u8;
+            }
+            const PROT_READ: i32 = 1;
+            const PROT_WRITE: i32 = 2;
+            const MAP_PRIVATE: i32 = 2;
+            #[cfg(target_os = "macos")]
+            const MAP_ANON: i32 = 0x1000;
+            #[cfg(not(target_os = "macos"))]
+            const MAP_ANON: i32 = 0x20;
+            const MAP_FAILED: *mut u8 = !0usize as *mut u8;
+            const PREFERRED_BASE: usize = 0x3_0000_0000;
+            let page = 16384usize;
+            let mmap_len = (len + page - 1) & !(page - 1);
+            let p = unsafe {
+                mmap(
+                    PREFERRED_BASE as *mut u8,
+                    mmap_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if p != MAP_FAILED && !p.is_null() {
+                return Self {
+                    ptr: p,
+                    len,
+                    mmap_len,
+                };
+            }
+        }
+        let mut v = vec![0u8; len];
+        let ptr = v.as_mut_ptr();
+        std::mem::forget(v);
+        Self {
+            ptr,
+            len,
+            mmap_len: 0,
+        }
+    }
+}
+
+impl std::ops::Deref for MappedGuestBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for MappedGuestBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for MappedGuestBuf {
+    fn drop(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        #[cfg(unix)]
+        if self.mmap_len > 0 {
+            extern "C" {
+                fn munmap(addr: *mut u8, len: usize) -> i32;
+            }
+            unsafe {
+                munmap(self.ptr, self.mmap_len);
+            }
+            return;
+        }
+        unsafe {
+            drop(Vec::from_raw_parts(self.ptr, self.len, self.len));
+        }
+    }
+}
+
 /// Real contiguous guest memory image with an allocated 1 MiB guest stack.
 pub struct MappedElf {
     pub elf: LoadedElf,
     pub guest_base: u64,
-    pub image: Vec<u8>,
+    pub image: MappedGuestBuf,
     pub stack: Vec<u8>,
     pub initial_rsp: u64,
     pub initial_rip: u64,
@@ -51,7 +151,7 @@ impl MappedElf {
             .max()
             .unwrap();
         let total = (max_va - min_va) as usize;
-        let mut image = vec![0u8; total.max(4096)];
+        let mut image = MappedGuestBuf::new_zeroed(total);
         for seg in &elf.segments {
             let off = (seg.vaddr - min_va) as usize;
             let len = seg.data.len();

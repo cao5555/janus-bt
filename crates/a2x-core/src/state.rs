@@ -28,6 +28,7 @@ pub const EXIT_INT: u32 = 2;
 pub const EXIT_HALT: u32 = 3;
 pub const EXIT_UNIMPL: u32 = 4;
 pub const EXIT_BRANCH: u32 = 5;
+pub const EXIT_PIC_MISS: u32 = 6;
 
 pub const SENTINEL_RETURN_VA: u64 = 0xDEAD_0000_0000_0000;
 pub const SENTINEL_RETURN_VA_32: u64 = 0xDEAD_0000;
@@ -77,6 +78,7 @@ impl Default for IbcEntry {
 /// - `832..840` : `tpidr_el0`
 /// - `840..848` : `tpidrro_el0` (Apple macOS `arm64`/`arm64e` TLS/pthread pointer)
 /// - `848..856` : `x64_host_sp` (host RSP anchor for x86_64 shadow-RAS unwind)
+/// - `856..864` : `pic_site_ptr` (address of cold 2-slot PIC slot to patch on `EXIT_PIC_MISS`)
 #[repr(C, align(16))]
 #[derive(Debug, Clone)]
 pub struct CpuState {
@@ -97,6 +99,7 @@ pub struct CpuState {
     pub tpidr_el0: u64,
     pub tpidrro_el0: u64,
     pub x64_host_sp: u64,
+    pub pic_site_ptr: u64,
 }
 
 impl Default for CpuState {
@@ -119,6 +122,7 @@ impl Default for CpuState {
             tpidr_el0: 0,
             tpidrro_el0: 0,
             x64_host_sp: 0,
+            pic_site_ptr: 0,
         }
     }
 }
@@ -200,3 +204,4 @@ pub const OFF_XMM_EXT: u32 = 576;
 pub const OFF_TPIDR_EL0: u32 = 832;
 pub const OFF_TPIDRRO_EL0: u32 = 840;
 pub const OFF_X64_HOST_SP: u32 = 848;
+pub const OFF_PIC_SITE_PTR: u32 = 856;

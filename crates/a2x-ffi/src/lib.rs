@@ -16,7 +16,7 @@ struct ExportPtr(*const ());
 unsafe impl Sync for ExportPtr {}
 
 #[used]
-static A2X_CORE_FFI_EXPORTS: [ExportPtr; 13] = [
+static A2X_CORE_FFI_EXPORTS: [ExportPtr; 15] = [
     ExportPtr(a2x_abi_version as *const ()),
     ExportPtr(a2x_host_caps_mask as *const ()),
     ExportPtr(a2x_engine_new as *const ()),
@@ -30,6 +30,8 @@ static A2X_CORE_FFI_EXPORTS: [ExportPtr; 13] = [
     ExportPtr(a2x_state_set_tpidrro_el0 as *const ()),
     ExportPtr(a2x_state_get_rip as *const ()),
     ExportPtr(a2x_state_get_exit_reason as *const ()),
+    ExportPtr(a2x_state_get_pic_site_ptr as *const ()),
+    ExportPtr(a2x_patch_x64_pic_slot as *const ()),
 ];
 
 #[no_mangle]
