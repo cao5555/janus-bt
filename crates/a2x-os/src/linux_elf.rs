@@ -22,12 +22,20 @@ pub struct ElfSegment {
 }
 
 #[derive(Debug, Clone)]
+pub struct ElfSymbol {
+    pub name: String,
+    pub vaddr: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct LoadedElf {
     pub arch: GuestArch,
     pub entry_va: u64,
     pub base_va: u64,
     pub flat_code: Vec<u8>,
     pub segments: Vec<ElfSegment>,
+    pub symbols: Vec<ElfSymbol>,
 }
 
 /// Contiguous guest memory image buffer preferring a deterministic base VA (`0x3_0000_0000`)
@@ -183,6 +191,22 @@ impl MappedElf {
             initial_rip,
         })
     }
+
+    /// Return all parsed `STT_FUNC` symbols mapped into the contiguous guest image VA range.
+    pub fn function_symbols(&self) -> Vec<(String, u64)> {
+        let Some(min_va) = self.elf.segments.iter().map(|s| s.vaddr).min() else {
+            return Vec::new();
+        };
+        let Some(max_va) = self.elf.segments.iter().map(|s| s.vaddr + s.memsz).max() else {
+            return Vec::new();
+        };
+        self.elf
+            .symbols
+            .iter()
+            .filter(|s| s.vaddr >= min_va && s.vaddr < max_va)
+            .map(|s| (s.name.clone(), self.guest_base + (s.vaddr - min_va)))
+            .collect()
+    }
 }
 
 pub fn parse_static_elf(data: &[u8]) -> Result<LoadedElf, String> {
@@ -234,7 +258,157 @@ fn parse_elf64(data: &[u8]) -> Result<LoadedElf, String> {
             data: seg_data,
         });
     }
-    build_loaded(GuestArch::X86_64, entry_va, segments)
+    let symbols = parse_elf64_symbols(data);
+    build_loaded(GuestArch::X86_64, entry_va, segments, symbols)
+}
+
+fn read_cstr(buf: &[u8], off: usize) -> String {
+    if off >= buf.len() {
+        return String::new();
+    }
+    let slice = &buf[off..];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).into_owned()
+}
+
+fn parse_elf64_symbols(data: &[u8]) -> Vec<ElfSymbol> {
+    if data.len() < 64 {
+        return Vec::new();
+    }
+    let shoff = u64::from_le_bytes(data[40..48].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(data[58..60].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(data[60..62].try_into().unwrap()) as usize;
+    if shoff == 0 || shnum == 0 || shentsize < 64 {
+        return Vec::new();
+    }
+    let mut secs = Vec::with_capacity(shnum);
+    for i in 0..shnum {
+        let Some(off) = shoff.checked_add(i.saturating_mul(shentsize)) else {
+            return Vec::new();
+        };
+        if off + 64 > data.len() {
+            break;
+        }
+        let sh_type = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+        let sh_offset = u64::from_le_bytes(data[off + 24..off + 32].try_into().unwrap()) as usize;
+        let sh_size = u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap()) as usize;
+        let sh_link = u32::from_le_bytes(data[off + 40..off + 44].try_into().unwrap()) as usize;
+        let sh_entsize = u64::from_le_bytes(data[off + 56..off + 64].try_into().unwrap()) as usize;
+        secs.push((sh_type, sh_offset, sh_size, sh_link, sh_entsize));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for &(sh_type, sh_offset, sh_size, sh_link, sh_entsize) in &secs {
+        if sh_type != 2 && sh_type != 11 {
+            continue;
+        }
+        if sh_entsize < 24 || sh_link >= secs.len() {
+            continue;
+        }
+        let Some(sym_end) = sh_offset.checked_add(sh_size) else {
+            continue;
+        };
+        if sym_end > data.len() {
+            continue;
+        }
+        let (_, str_off, str_size, _, _) = secs[sh_link];
+        let Some(str_end) = str_off.checked_add(str_size) else {
+            continue;
+        };
+        if str_end > data.len() {
+            continue;
+        }
+        let strtab = &data[str_off..str_end];
+        let mut pos = sh_offset;
+        while pos + 24 <= sym_end {
+            let st_name = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            let st_info = data[pos + 4];
+            let st_value = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap());
+            let st_size = u64::from_le_bytes(data[pos + 16..pos + 24].try_into().unwrap());
+            if (st_info & 0x0f) == 2 && st_value != 0 {
+                let name = read_cstr(strtab, st_name);
+                if !name.is_empty() && seen.insert((name.clone(), st_value)) {
+                    out.push(ElfSymbol {
+                        name,
+                        vaddr: st_value,
+                        size: st_size,
+                    });
+                }
+            }
+            pos += sh_entsize;
+        }
+    }
+    out
+}
+
+fn parse_elf32_symbols(data: &[u8]) -> Vec<ElfSymbol> {
+    if data.len() < 52 {
+        return Vec::new();
+    }
+    let shoff = u32::from_le_bytes(data[32..36].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(data[46..48].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(data[48..50].try_into().unwrap()) as usize;
+    if shoff == 0 || shnum == 0 || shentsize < 40 {
+        return Vec::new();
+    }
+    let mut secs = Vec::with_capacity(shnum);
+    for i in 0..shnum {
+        let Some(off) = shoff.checked_add(i.saturating_mul(shentsize)) else {
+            return Vec::new();
+        };
+        if off + 40 > data.len() {
+            break;
+        }
+        let sh_type = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+        let sh_offset = u32::from_le_bytes(data[off + 16..off + 20].try_into().unwrap()) as usize;
+        let sh_size = u32::from_le_bytes(data[off + 20..off + 24].try_into().unwrap()) as usize;
+        let sh_link = u32::from_le_bytes(data[off + 24..off + 28].try_into().unwrap()) as usize;
+        let sh_entsize = u32::from_le_bytes(data[off + 36..off + 40].try_into().unwrap()) as usize;
+        secs.push((sh_type, sh_offset, sh_size, sh_link, sh_entsize));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for &(sh_type, sh_offset, sh_size, sh_link, sh_entsize) in &secs {
+        if sh_type != 2 && sh_type != 11 {
+            continue;
+        }
+        if sh_entsize < 16 || sh_link >= secs.len() {
+            continue;
+        }
+        let Some(sym_end) = sh_offset.checked_add(sh_size) else {
+            continue;
+        };
+        if sym_end > data.len() {
+            continue;
+        }
+        let (_, str_off, str_size, _, _) = secs[sh_link];
+        let Some(str_end) = str_off.checked_add(str_size) else {
+            continue;
+        };
+        if str_end > data.len() {
+            continue;
+        }
+        let strtab = &data[str_off..str_end];
+        let mut pos = sh_offset;
+        while pos + 16 <= sym_end {
+            let st_name = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            let st_value = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as u64;
+            let st_size = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap()) as u64;
+            let st_info = data[pos + 12];
+            if (st_info & 0x0f) == 2 && st_value != 0 {
+                let name = read_cstr(strtab, st_name);
+                if !name.is_empty() && seen.insert((name.clone(), st_value)) {
+                    out.push(ElfSymbol {
+                        name,
+                        vaddr: st_value,
+                        size: st_size,
+                    });
+                }
+            }
+            pos += sh_entsize;
+        }
+    }
+    out
 }
 
 fn parse_elf32(data: &[u8]) -> Result<LoadedElf, String> {
@@ -270,13 +444,15 @@ fn parse_elf32(data: &[u8]) -> Result<LoadedElf, String> {
             data: seg_data,
         });
     }
-    build_loaded(GuestArch::I386, entry_va, segments)
+    let symbols = parse_elf32_symbols(data);
+    build_loaded(GuestArch::I386, entry_va, segments, symbols)
 }
 
 fn build_loaded(
     arch: GuestArch,
     entry_va: u64,
     segments: Vec<ElfSegment>,
+    symbols: Vec<ElfSymbol>,
 ) -> Result<LoadedElf, String> {
     if segments.is_empty() {
         return Err("ELF has no PT_LOAD segments".to_string());
@@ -291,6 +467,7 @@ fn build_loaded(
         base_va: entry_seg.vaddr,
         flat_code: entry_seg.data.clone(),
         segments,
+        symbols,
     })
 }
 
@@ -737,5 +914,72 @@ mod tests {
         .expect("run elf64");
         assert_eq!(handler.exit_code, Some(0));
         assert_eq!(handler.stdout_capture, msg);
+    }
+
+    #[test]
+    fn parses_elf64_symtab_func_symbols_and_stripped_fallback() {
+        // Minimal stripped ELF64 (e_shoff = 0)
+        let payload = [0xC3u8; 8];
+        let mut stripped = vec![0u8; 64 + 56 + payload.len()];
+        stripped[0..4].copy_from_slice(ELF_MAGIC);
+        stripped[4] = ELFCLASS64;
+        stripped[5] = 1;
+        stripped[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        stripped[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
+        stripped[32..40].copy_from_slice(&64u64.to_le_bytes());
+        stripped[54..56].copy_from_slice(&56u16.to_le_bytes());
+        stripped[56..58].copy_from_slice(&1u16.to_le_bytes());
+        stripped[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+        stripped[72..80].copy_from_slice(&120u64.to_le_bytes());
+        stripped[80..88].copy_from_slice(&0x400000u64.to_le_bytes());
+        stripped[96..104].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        stripped[104..112].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        stripped[120..120 + payload.len()].copy_from_slice(&payload);
+        let mapped_stripped = MappedElf::from_bytes(&stripped).expect("map stripped");
+        assert!(mapped_stripped.function_symbols().is_empty());
+
+        // ELF64 with .symtab (section 1) -> .strtab (section 2) containing 1 STT_FUNC + 1 STT_OBJECT
+        let strtab = b"\0helper\0global_var\0";
+        let mut symtab = vec![0u8; 24 * 3]; // null + helper + global_var
+        // entry 1: helper (STT_FUNC = 0x12) @ 0x400004, size 4
+        symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
+        symtab[28] = 0x12;
+        symtab[32..40].copy_from_slice(&0x400004u64.to_le_bytes());
+        symtab[40..48].copy_from_slice(&4u64.to_le_bytes());
+        // entry 2: global_var (STT_OBJECT = 0x11) @ 0x400000, size 4
+        symtab[48..52].copy_from_slice(&8u32.to_le_bytes());
+        symtab[52] = 0x11;
+        symtab[56..64].copy_from_slice(&0x400000u64.to_le_bytes());
+        symtab[64..72].copy_from_slice(&4u64.to_le_bytes());
+
+        let mut buf = stripped;
+        let sym_off = buf.len();
+        buf.extend_from_slice(&symtab);
+        let str_off = buf.len();
+        buf.extend_from_slice(strtab);
+        let sh_off = buf.len();
+        buf.resize(sh_off + 64 * 3, 0);
+        // Header fields
+        buf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&3u16.to_le_bytes());
+        // Section 1: SHT_SYMTAB (2), link = 2, entsize = 24
+        let s1 = sh_off + 64;
+        buf[s1 + 4..s1 + 8].copy_from_slice(&2u32.to_le_bytes());
+        buf[s1 + 24..s1 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes());
+        buf[s1 + 32..s1 + 40].copy_from_slice(&(symtab.len() as u64).to_le_bytes());
+        buf[s1 + 40..s1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        buf[s1 + 56..s1 + 64].copy_from_slice(&24u64.to_le_bytes());
+        // Section 2: SHT_STRTAB (3)
+        let s2 = sh_off + 128;
+        buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        buf[s2 + 24..s2 + 32].copy_from_slice(&(str_off as u64).to_le_bytes());
+        buf[s2 + 32..s2 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+
+        let mapped = MappedElf::from_bytes(&buf).expect("map with symtab");
+        let syms = mapped.function_symbols();
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].0, "helper");
+        assert_eq!(syms[0].1, mapped.guest_base + 4);
     }
 }

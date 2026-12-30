@@ -4,6 +4,7 @@
 //! crypto, and GPU APIs) bypass translation and run directly as native host code.
 
 pub mod darwin_arm64;
+pub mod sysv_x86_64;
 
 use std::collections::HashMap;
 use std::ptr;

@@ -10,7 +10,7 @@ use crate::caps::TargetCaps;
 use crate::frontend::arm64::Arm64Frontend;
 use crate::frontend::x86::X86Frontend;
 use crate::frontend::GuestFrontend;
-use crate::ir::{GuestArch, IrRegion, SideTableEntry};
+use crate::ir::{GuestArch, IrRegion, SideTableEntry, Terminator};
 use crate::jit_mem::{JitArena, JitMemory};
 use crate::opt::{optimize_region_full, OptStats};
 use crate::state::{
@@ -137,6 +137,7 @@ struct CompiledBytes {
     side_table: Vec<SideTableEntry>,
     patch_sites: Vec<DirectPatchSite>,
     pic_sites: Vec<PicSite>,
+    exit_continuations: Vec<u64>,
     opt_stats: OptStats,
     cache_hit: bool,
     tso_plain_loads: usize,
@@ -179,6 +180,7 @@ pub struct ExecutionEngine {
     pub direct_patches_applied: usize,
     pub pic_patches_applied: usize,
     pub native_thunk_hits: usize,
+    pub jit_compiles: usize,
 }
 
 impl ExecutionEngine {
@@ -194,7 +196,12 @@ impl ExecutionEngine {
             direct_patches_applied: 0,
             pic_patches_applied: 0,
             native_thunk_hits: 0,
+            jit_compiles: 0,
         }
+    }
+
+    pub fn region_count(&self) -> usize {
+        self.regions.len()
     }
 
     pub fn register_native_thunk(&mut self, guest_va: u64, handler: NativeThunkFn) {
@@ -212,6 +219,7 @@ impl ExecutionEngine {
         }
         self.direct_patches_applied = 0;
         self.pic_patches_applied = 0;
+        self.jit_compiles = 0;
     }
 
     pub fn lift(
@@ -289,6 +297,7 @@ impl ExecutionEngine {
                     side_table: hit.side_table,
                     patch_sites: hit.patch_sites,
                     pic_sites: hit.pic_sites,
+                    exit_continuations: Vec::new(),
                     opt_stats: OptStats {
                         flags_before: hit.flags_before as usize,
                         flags_eliminated: hit.flags_eliminated as usize,
@@ -317,6 +326,32 @@ impl ExecutionEngine {
             self.config.enable_sched,
         );
         opt_stats.inlined_calls = inlined_calls;
+        let mut exit_continuations = Vec::new();
+        for blk in &region.blocks {
+            match blk.term {
+                Terminator::Exit { next_rip, reason }
+                    if next_rip != 0
+                        && (reason == EXIT_SYSCALL
+                            || reason == EXIT_INT
+                            || reason == EXIT_BRANCH) =>
+                {
+                    exit_continuations.push(next_rip);
+                }
+                Terminator::DirectBranchExt { target_va } => {
+                    exit_continuations.push(target_va);
+                }
+                Terminator::DirectCallExt {
+                    target_va, ret_va, ..
+                } => {
+                    exit_continuations.push(target_va);
+                    exit_continuations.push(ret_va);
+                }
+                _ => {}
+            }
+        }
+        exit_continuations.sort_unstable();
+        exit_continuations.dedup();
+
         let compiled = Arm64Backend.compile_with_opts(
             &region,
             CompileOpts {
@@ -350,6 +385,7 @@ impl ExecutionEngine {
             side_table: compiled.side_table,
             patch_sites: compiled.patch_sites,
             pic_sites: compiled.pic_sites,
+            exit_continuations,
             opt_stats,
             cache_hit: false,
             tso_plain_loads: compiled.tso_plain_loads,
@@ -367,6 +403,7 @@ impl ExecutionEngine {
         arch: GuestArch,
     ) -> Result<CompiledRegion, String> {
         let cb = self.compile_to_bytes(code, base_va, entry_va, arch)?;
+        self.jit_compiles += 1;
         let mem = JitMemory::from_code(&cb.code)?;
         Ok(CompiledRegion {
             backing: CodeBacking::Owned(mem),
@@ -464,13 +501,18 @@ impl ExecutionEngine {
                 continue;
             }
             if let Ok(cb) = self.compile_to_bytes(code, base_va, va, arch) {
-                for ps in &cb.patch_sites {
-                    if ps.target_va >= base_va
-                        && ps.target_va < end_va
-                        && !self.native_thunks.contains_key(&ps.target_va)
-                        && seen.insert(ps.target_va)
+                for target_va in cb
+                    .patch_sites
+                    .iter()
+                    .map(|ps| ps.target_va)
+                    .chain(cb.exit_continuations.iter().copied())
+                {
+                    if target_va >= base_va
+                        && target_va < end_va
+                        && !self.native_thunks.contains_key(&target_va)
+                        && seen.insert(target_va)
                     {
-                        work.push_back(ps.target_va);
+                        work.push_back(target_va);
                     }
                 }
                 regions.push((
@@ -609,9 +651,14 @@ impl ExecutionEngine {
             let mut patches = Vec::new();
             for reg in self.regions.values() {
                 for ps in &reg.patch_sites {
+                    let site_ptr = unsafe { reg.host_ptr().add(ps.host_offset as usize) };
                     if let Some(target_reg) = self.regions.get(&ps.target_va) {
-                        let site_ptr = unsafe { reg.host_ptr().add(ps.host_offset as usize) };
                         patches.push((site_ptr, target_reg.body_ptr(), ps.is_call));
+                    } else if !self.native_thunks.contains_key(&ps.target_va) {
+                        self.pending_patches
+                            .entry(ps.target_va)
+                            .or_default()
+                            .push((site_ptr, ps.is_call));
                     }
                 }
             }
@@ -632,6 +679,7 @@ impl ExecutionEngine {
         arch: GuestArch,
     ) -> Result<Vec<u64>, String> {
         let cb = self.compile_to_bytes(code, base_va, entry_va, arch)?;
+        self.jit_compiles += 1;
         if self.arena.is_none() {
             self.arena = Some(JitArena::new(JitArena::DEFAULT_CAPACITY)?);
         }
@@ -905,7 +953,9 @@ pub struct X86_64Runtime {
     native_thunks: HashMap<u64, NativeThunkFn>,
     ibc: Box<[IbcEntry; IBC_SIZE]>,
     pub direct_patches_applied: usize,
+    pub pic_patches_applied: usize,
     pub native_thunk_hits: usize,
+    pub jit_compiles: usize,
 }
 
 unsafe impl Send for X86_64Runtime {}
@@ -924,8 +974,14 @@ impl X86_64Runtime {
             native_thunks: HashMap::new(),
             ibc,
             direct_patches_applied: 0,
+            pic_patches_applied: 0,
             native_thunk_hits: 0,
+            jit_compiles: 0,
         })
+    }
+
+    pub fn region_count(&self) -> usize {
+        self.regions.len()
     }
 
     pub fn register_native_thunk(&mut self, guest_va: u64, handler: NativeThunkFn) {
@@ -974,6 +1030,110 @@ impl X86_64Runtime {
         true
     }
 
+    /// Patch a 19-byte x86_64 PIC slot if `target_body` is `Some` and in `rel32` range;
+    /// otherwise emit a permanent `jmp +19` skip-slot so future calls bypass the cold stub.
+    pub fn patch_x64_pic_slot_or_skip(
+        &self,
+        slot_ptr: *const u8,
+        guest_va: u64,
+        target_body: Option<*const u8>,
+    ) -> bool {
+        if !self.arena.contains(slot_ptr) || !self.arena.contains(unsafe { slot_ptr.add(18) }) {
+            return false;
+        }
+        if let Some(body) = target_body {
+            if let Some(bytes) = crate::backend::x86_64::encode_x64_pic_slot(
+                slot_ptr as usize,
+                guest_va,
+                body as usize,
+            ) {
+                self.arena.patch_bytes(slot_ptr, &bytes);
+                return true;
+            }
+        }
+        let skip = crate::backend::x86_64::encode_x64_pic_skip_slot();
+        self.arena.patch_bytes(slot_ptr, &skip);
+        false
+    }
+
+    /// Preload and link a whole-binary `ARM64 -> x86_64` `.a2xbin` AOT bundle into this runtime's arena.
+    pub fn preload_aot_bundle(
+        &mut self,
+        bundle: &AotBundle,
+        expected_base_va: u64,
+        expected_hash: u128,
+    ) -> Result<usize, String> {
+        let expected_target = match self.abi {
+            X86HostAbi::SysV => AotHostTarget::X86_64SysV,
+            X86HostAbi::Win64 => AotHostTarget::X86_64Win64,
+        };
+        if bundle.host_target != expected_target {
+            return Err(format!(
+                "AOT bundle host target mismatch (bundle={:?}, expected={:?})",
+                bundle.host_target, expected_target
+            ));
+        }
+        if bundle.base_va != expected_base_va {
+            return Err(format!(
+                "AOT bundle base_va mismatch (bundle=0x{:x}, expected=0x{:x})",
+                bundle.base_va, expected_base_va
+            ));
+        }
+        if bundle.image_hash != expected_hash {
+            return Err("AOT bundle image hash mismatch".to_string());
+        }
+        if bundle.caps_bits != self.config.caps.cache_key_bits() {
+            return Err("AOT bundle target caps mismatch".to_string());
+        }
+        let mut loaded = 0usize;
+        for (va, art) in &bundle.regions {
+            if self.regions.contains_key(va) {
+                continue;
+            }
+            let host_ptr = self.arena.alloc_code(&art.code)?;
+            let body_ptr = unsafe { host_ptr.add(art.body_entry_offset as usize) };
+            if self.config.enable_ibc {
+                let slot = ((*va >> 2) as usize) & IBC_MASK;
+                self.ibc[slot] = IbcEntry {
+                    guest_rip: *va,
+                    host_ptr: body_ptr,
+                };
+            }
+            self.regions.insert(
+                *va,
+                X64CompiledRegion {
+                    host_ptr,
+                    body_entry_offset: art.body_entry_offset as usize,
+                    code_len: art.code.len(),
+                    patch_sites: art.patch_sites.clone(),
+                },
+            );
+            loaded += 1;
+        }
+        if self.config.enable_ibc {
+            let mut patches = Vec::new();
+            for reg in self.regions.values() {
+                for ps in &reg.patch_sites {
+                    let site_ptr = unsafe { reg.host_ptr.add(ps.host_offset as usize) };
+                    if let Some(target_reg) = self.regions.get(&ps.target_va) {
+                        patches.push((site_ptr, target_reg.body_ptr(), ps.is_call));
+                    } else if !self.native_thunks.contains_key(&ps.target_va) {
+                        self.pending_patches
+                            .entry(ps.target_va)
+                            .or_default()
+                            .push((site_ptr, ps.is_call));
+                    }
+                }
+            }
+            for (site_ptr, target_body, is_call) in patches {
+                if Self::patch_x64_branch_if_in_range(&self.arena, site_ptr, target_body, is_call) {
+                    self.direct_patches_applied += 1;
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
     fn compile_into_arena(
         &mut self,
         code: &[u8],
@@ -998,6 +1158,7 @@ impl X86_64Runtime {
             self.abi,
         )?;
         let host_ptr = self.arena.alloc_code(&compiled.code)?;
+        self.jit_compiles += 1;
         let new_body = unsafe { host_ptr.add(compiled.body_entry_offset) };
         let end_va = base_va + code.len() as u64;
         let mut unresolved_calls = Vec::new();
@@ -1154,6 +1315,25 @@ impl X86_64Runtime {
                 EXIT_BRANCH => {
                     if state.rip == SENTINEL_RETURN_VA {
                         return Ok(());
+                    }
+                }
+                EXIT_PIC_MISS => {
+                    if state.rip == SENTINEL_RETURN_VA {
+                        return Ok(());
+                    }
+                    let slot_ptr = state.pic_site_ptr as *const u8;
+                    state.pic_site_ptr = 0;
+                    let is_thunk = self.native_thunks.contains_key(&state.rip);
+                    let target_body = if !is_thunk {
+                        let _ = self.compile_and_link(code, base_va, state.rip)?;
+                        self.regions.get(&state.rip).map(|r| r.body_ptr())
+                    } else {
+                        None
+                    };
+                    if !slot_ptr.is_null()
+                        && self.patch_x64_pic_slot_or_skip(slot_ptr, state.rip, target_body)
+                    {
+                        self.pic_patches_applied += 1;
                     }
                 }
                 other => {

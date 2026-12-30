@@ -59,7 +59,7 @@ fn print_usage() {
     println!("  a2x macho-audit [--abi win64|sysv] [--avx2] <mach-o>");
     println!("  a2x run-macho [--no-dfe] [--no-ibc] [--sched|--no-sched] <mach-o>");
     println!("  a2x aot-compile [--arch arm64|x86_64] [--abi win64|sysv] [--avx2] [-o <out.a2xbin>] <elf|mach-o>");
-    println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--sched|--no-sched] [--aot-cache <dir>] [--aot-bundle <file.a2xbin>] [--dump-ir] <elf>");
+    println!("  a2x [run] [--no-dfe] [--no-tso] [--no-ibc] [--sched|--no-sched] [--no-thunks] [--stats] [--aot-cache <dir>] [--aot-bundle <file.a2xbin>] [--dump-ir] <elf>");
 }
 
 fn cmd_info() {
@@ -744,6 +744,8 @@ fn cmd_aot_compile(args: &[String]) {
     let is_elf = data.len() >= 4 && &data[0..4] == b"\x7fELF";
     let bundle = if is_elf {
         let mapped = MappedElf::from_bytes(&data).expect("failed to map ELF");
+        let syms = mapped.function_symbols();
+        let extra_entries: Vec<u64> = syms.iter().map(|(_, va)| *va).collect();
         let mut eng = ExecutionEngine::new(EngineConfig {
             caps,
             enable_dfe: true,
@@ -753,12 +755,15 @@ fn cmd_aot_compile(args: &[String]) {
             count_ibc_hits: false,
             aot_cache: None,
         });
+        if mapped.elf.arch == GuestArch::X86_64 {
+            a2x_thunk::sysv_x86_64::bind_sysv_x86_64_thunks(&mut eng, &syms);
+        }
         eng.compile_aot_bundle(
             &mapped.image,
             mapped.guest_base,
             mapped.initial_rip,
             mapped.elf.arch,
-            &[],
+            &extra_entries,
         )
         .expect("ELF AOT bundle compile failed")
     } else {
@@ -808,6 +813,8 @@ fn cmd_run(args: &[String]) {
     let mut enable_dfe = true;
     let mut enable_ibc = true;
     let mut enable_sched = false;
+    let mut enable_thunks = true;
+    let mut show_stats = false;
     let mut caps = TargetCaps::detect_host();
     let mut cache_dir: Option<String> = None;
     let mut bundle_path: Option<String> = None;
@@ -822,6 +829,8 @@ fn cmd_run(args: &[String]) {
             "--no-ibc" => enable_ibc = false,
             "--sched" => enable_sched = true,
             "--no-sched" => enable_sched = false,
+            "--no-thunks" => enable_thunks = false,
+            "--stats" => show_stats = true,
             "--dump-ir" => dump_ir = true,
             "--aot-cache" if i + 1 < args.len() => {
                 cache_dir = Some(args[i + 1].clone());
@@ -852,11 +861,19 @@ fn cmd_run(args: &[String]) {
         aot_cache: cache_dir.map(AotCache::new),
     });
 
+    if enable_thunks && mapped.elf.arch == GuestArch::X86_64 {
+        a2x_thunk::sysv_x86_64::bind_sysv_x86_64_thunks(&mut eng, &mapped.function_symbols());
+    }
+
+    let mut preloaded = 0usize;
     if let Some(bp) = bundle_path {
         let bundle = AotBundle::load(std::path::Path::new(&bp)).expect("failed to load .a2xbin");
         let hash = AotBundle::compute_image_hash(&mapped.image);
         match eng.preload_aot_bundle(&bundle, mapped.guest_base, hash) {
-            Ok(n) => eprintln!("[a2x] preloaded {n} regions from {bp} (direct_patches={})", eng.direct_patches_applied),
+            Ok(n) => {
+                preloaded = n;
+                eprintln!("[a2x] preloaded {n} regions from {bp} (direct_patches={})", eng.direct_patches_applied);
+            }
             Err(e) => eprintln!("[a2x] AOT bundle skipped: {e}"),
         }
     }
@@ -876,6 +893,7 @@ fn cmd_run(args: &[String]) {
     let mut state = CpuState::new(mapped.initial_rip, mapped.elf.arch == GuestArch::I386);
     state.regs[REG_RSP as usize] = mapped.initial_rsp;
     let mut handler = LinuxSyscallHandler::new();
+    let t0 = Instant::now();
     eng.run_with_syscalls(
         &mapped.image,
         mapped.guest_base,
@@ -884,5 +902,17 @@ fn cmd_run(args: &[String]) {
         &mut handler,
     )
     .expect("execution failed");
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if show_stats {
+        eprintln!(
+            "[a2x-stats] regions={} preloaded={} jit_compiles={} direct_patches={} pic_patches={} native_thunks={} wall_ms={wall_ms:.2}",
+            eng.region_count(),
+            preloaded,
+            eng.jit_compiles,
+            eng.direct_patches_applied,
+            eng.pic_patches_applied,
+            eng.native_thunk_hits
+        );
+    }
     std::process::exit(handler.exit_code.unwrap_or(0));
 }

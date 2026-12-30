@@ -135,6 +135,15 @@ pub fn encode_x64_pic_slot(
     Some(b)
 }
 
+/// Encode a 19-byte x86_64 PIC skip-slot (`jmp +19` followed by 17 NOPs) to permanently
+/// bypass a slot whose target is a native thunk or out of rel32 branch range.
+pub fn encode_x64_pic_skip_slot() -> [u8; 19] {
+    let mut out = [0x90u8; 19];
+    out[0] = 0xEB;
+    out[1] = 0x11; // rel8 = +17 -> skips remaining 17 bytes to byte +19
+    out
+}
+
 #[derive(Default)]
 struct RegRemapPlan {
     gpr_remaps: Vec<(u8, u8, u8)>, // (canonical_u, hot_h, host_hr)

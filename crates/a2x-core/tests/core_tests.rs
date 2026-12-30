@@ -3963,3 +3963,145 @@ fn test_phase60_x64_bmi2_direct_xmm_movsx_tbz_and_pic() {
     let pic_bytes = encode_x64_pic_slot(0x1000, 0x4000_1234, 0x1200).expect("in-range PIC");
     assert_eq!(verify_x86_64_encoding(&pic_bytes).unwrap(), 3);
 }
+
+#[test]
+fn test_phase61_aot_bundle_follows_syscall_continuations() {
+    use a2x_core::cache::AotBundle;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine, SyscallHandler};
+    use a2x_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
+
+    // 0x00: mov eax, 1        (B8 01 00 00 00)
+    // 0x05: syscall           (0F 05)             -> continuation @ 0x07
+    // 0x07: call +4 (to 0x10) (E8 04 00 00 00)
+    // 0x0C: add eax, 10       (83 C0 0A)
+    // 0x0F: ret               (C3)
+    // 0x10: lea eax, [rdi+5]  (8D 47 05)
+    // 0x13: ret               (C3)
+    let code: Vec<u8> = vec![
+        0xB8, 0x01, 0x00, 0x00, 0x00,
+        0x0F, 0x05,
+        0xE8, 0x04, 0x00, 0x00, 0x00,
+        0x83, 0xC0, 0x0A,
+        0xC3,
+        0x8D, 0x47, 0x05,
+        0xC3,
+    ];
+    let base_va = code.as_ptr() as u64;
+    let hash = AotBundle::compute_image_hash(&code);
+
+    let mut cfg = EngineConfig::default();
+    cfg.enable_inline = false;
+    cfg.count_ibc_hits = false;
+    let mut eng = ExecutionEngine::new(cfg);
+    let bundle = eng
+        .compile_aot_bundle(&code, base_va, base_va, GuestArch::X86_64, &[])
+        .expect("compile_aot_bundle");
+    let region_vas: Vec<u64> = bundle.regions.iter().map(|(va, _)| *va).collect();
+    assert!(
+        region_vas.contains(&(base_va + 7)),
+        "expected post-syscall continuation in bundle, got {region_vas:x?}"
+    );
+    assert!(
+        bundle.regions.len() >= 3,
+        "expected >= 3 regions (entry, cont, helper), got {}",
+        bundle.regions.len()
+    );
+
+    let mut cfg2 = EngineConfig::default();
+    cfg2.enable_inline = false;
+    cfg2.count_ibc_hits = false;
+    let mut eng2 = ExecutionEngine::new(cfg2);
+    let loaded = eng2
+        .preload_aot_bundle(&bundle, base_va, hash)
+        .expect("preload_aot_bundle");
+    assert_eq!(loaded, bundle.regions.len());
+
+    struct TestSyscall;
+    impl SyscallHandler for TestSyscall {
+        fn handle_syscall(&mut self, state: &mut CpuState) -> Result<bool, String> {
+            assert_eq!(state.regs[REG_RAX as usize], 1);
+            state.regs[REG_RDI as usize] = 100;
+            Ok(true)
+        }
+        fn handle_int(&mut self, _vec: u8, _state: &mut CpuState) -> Result<bool, String> {
+            Err("unexpected int".to_string())
+        }
+    }
+
+    let mut stack = [0u64; 8];
+    stack[4] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(base_va, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(4) } as u64;
+    let mut h = TestSyscall;
+    eng2.run_with_syscalls(&code, base_va, GuestArch::X86_64, &mut st, &mut h)
+        .expect("run preloaded bundle");
+    assert_eq!(st.regs[REG_RAX as usize], 115);
+    assert_eq!(eng2.jit_compiles, 0, "expected zero JIT compiles from preloaded bundle");
+}
+
+#[test]
+fn test_phase61_x64_runtime_preload_aot_bundle_and_skip_pic_slot() {
+    use a2x_core::backend::x86_64::{encode_x64_pic_skip_slot, verify_x86_64_encoding};
+    use a2x_core::backend::X86HostAbi;
+    use a2x_core::cache::AotBundle;
+    use a2x_core::caps::TargetCaps;
+    use a2x_core::runtime::{EngineConfig, ExecutionEngine, X86_64Runtime};
+
+    // 0x00: bl +12 (to 0x0C)  -> 0x9400_0003
+    // 0x04: add x0, x0, #1    -> 0x9100_0400
+    // 0x08: ret               -> 0xD65F_03C0
+    // 0x0C: add x0, x0, #7    -> 0x9100_1C00
+    // 0x10: ret               -> 0xD65F_03C0
+    let code = arm64_words_to_bytes(&[
+        0x9400_0003,
+        0x9100_0400,
+        0xD65F_03C0,
+        0x9100_1C00,
+        0xD65F_03C0,
+    ]);
+    let base_va = 0x50000u64;
+    let entries = [base_va, base_va + 12];
+    let hash = AotBundle::compute_image_hash(&code);
+
+    let mut caps = TargetCaps::detect_host();
+    caps.has_avx2 = true;
+    caps.has_fma = true;
+    let mk_cfg = || EngineConfig {
+        caps,
+        enable_dfe: true,
+        enable_ibc: true,
+        enable_inline: false,
+        enable_sched: false,
+        count_ibc_hits: false,
+        aot_cache: None,
+    };
+
+    let eng = ExecutionEngine::new(mk_cfg());
+    let bundle = eng
+        .compile_arm64_to_x86_64_aot_bundle(&code, base_va, base_va, &entries, X86HostAbi::Win64)
+        .expect("compile arm64->x64 bundle");
+    let wire = bundle.encode();
+    let decoded = AotBundle::decode(&wire).expect("decode arm64->x64 bundle");
+
+    let mut rt = X86_64Runtime::new(mk_cfg(), X86HostAbi::Win64).expect("X86_64Runtime::new");
+    let loaded = rt
+        .preload_aot_bundle(&decoded, base_va, hash)
+        .expect("preload x64 bundle");
+    assert_eq!(loaded, 2);
+    assert_eq!(rt.region_count(), 2);
+    assert_eq!(rt.jit_compiles, 0);
+    assert!(rt.direct_patches_applied >= 1, "expected direct call patch after preload");
+
+    // Verify 19-byte skip-slot encoding (`jmp +19` + 17 NOPs) decodes cleanly.
+    let skip = encode_x64_pic_skip_slot();
+    assert_eq!(&skip[..2], &[0xEB, 0x11]);
+    assert!(verify_x86_64_encoding(&skip).is_ok());
+
+    // Verify `patch_x64_pic_slot_or_skip(..., None)` writes the skip slot inside the arena.
+    let (arena_base, used) = rt.arena_base_and_used();
+    assert!(used >= 19);
+    let patched = rt.patch_x64_pic_slot_or_skip(arena_base, 0x60000, None);
+    assert!(!patched);
+    let after = unsafe { std::slice::from_raw_parts(arena_base, 19) };
+    assert_eq!(after, &skip);
+}
