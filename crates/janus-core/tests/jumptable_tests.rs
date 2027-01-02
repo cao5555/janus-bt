@@ -1028,3 +1028,526 @@ fn test_phase70_arm64_guest_cmn_blo_preserves_native_carry_polarity() {
         );
     }
 }
+
+#[test]
+fn test_phase71_prefetch_hints_lift_as_nop() {
+    use janus_core::ir::IrInst;
+
+    // prefetcht0 (%rdx)  : 0F 18 0A
+    // prefetcht1 (%rdx)  : 0F 18 12
+    // prefetcht2 (%rdx)  : 0F 18 1A
+    // prefetchnta (%rdx) : 0F 18 02
+    // prefetchw (%rdx)   : 0F 0D 0A
+    // ret                : C3
+    let code: [u8; 16] = [
+        0x0F, 0x18, 0x0A, 0x0F, 0x18, 0x12, 0x0F, 0x18, 0x1A, 0x0F, 0x18, 0x02, 0x0F, 0x0D, 0x0A,
+        0xC3,
+    ];
+    let (ir, _, _) = X86Frontend
+        .lift_region_with_targets(&code, 0x1000, 0x1000, GuestArch::X86_64, false)
+        .expect("lift prefetch hints");
+    let nops = ir.blocks[0]
+        .insts
+        .iter()
+        .filter(|i| matches!(i, IrInst::Nop))
+        .count();
+    assert_eq!(nops, 5, "all 5 prefetch hints must lift as Nop:\n{ir}");
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_phase71_prefetcht0_preserves_eflags_exec() {
+    use janus_core::runtime::{EngineConfig, ExecutionEngine};
+    use janus_core::state::{CpuState, REG_RAX, REG_RDI, REG_RDX, REG_RSI};
+
+    // xorl %eax, %eax; cmpq %rsi, %rdi; prefetcht0 (%rdx); setg %al; ret
+    let code: [u8; 12] = [
+        0x31, 0xC0, 0x48, 0x39, 0xF7, 0x0F, 0x18, 0x0A, 0x0F, 0x9F, 0xC0, 0xC3,
+    ];
+    let base_va = code.as_ptr() as u64;
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let reg = eng
+        .compile_region(&code, base_va, base_va, GuestArch::X86_64)
+        .expect("compile prefetcht0");
+    let dummy = 0u64;
+    for (a, b, exp) in [(10i64, 3i64, 1u64), (3, 10, 0), (5, 5, 0)] {
+        let mut st = CpuState::new(base_va, false);
+        st.regs[REG_RDI as usize] = a as u64;
+        st.regs[REG_RSI as usize] = b as u64;
+        st.regs[REG_RDX as usize] = &dummy as *const u64 as u64;
+        reg.execute_once(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], exp, "prefetcht0 clobbered flags");
+    }
+}
+
+#[test]
+fn test_phase71_bts_btr_btc_lift_cleanly() {
+    use janus_core::ir::{BitModOp, IrInst, Width};
+
+    // btsl $5, %eax     : 0F BA E8 05
+    // btrl %ecx, %eax   : 0F B3 C8
+    // btcq %rcx, %rax   : 48 0F BB C8
+    // btsl %ecx, (%rdx) : 0F AB 0A
+    // ret               : C3
+    let code: [u8; 15] = [
+        0x0F, 0xBA, 0xE8, 0x05, 0x0F, 0xB3, 0xC8, 0x48, 0x0F, 0xBB, 0xC8, 0x0F, 0xAB, 0x0A, 0xC3,
+    ];
+    let (ir, _, _) = X86Frontend
+        .lift_region_with_targets(&code, 0x1000, 0x1000, GuestArch::X86_64, false)
+        .expect("lift bts/btr/btc");
+    let insts = &ir.blocks[0].insts;
+    assert!(insts.iter().any(|i| matches!(
+        i,
+        IrInst::BitTestMod {
+            width: Width::B32,
+            op: BitModOp::Set,
+            ..
+        }
+    )));
+    assert!(insts.iter().any(|i| matches!(
+        i,
+        IrInst::BitTestMod {
+            width: Width::B32,
+            op: BitModOp::Reset,
+            ..
+        }
+    )));
+    assert!(insts.iter().any(|i| matches!(
+        i,
+        IrInst::BitTestMod {
+            width: Width::B64,
+            op: BitModOp::Complement,
+            ..
+        }
+    )));
+    assert!(
+        insts
+            .iter()
+            .filter(|i| matches!(i, IrInst::BitTestMod { .. }))
+            .count()
+            == 4
+    );
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_phase71_bts_btr_btc_execute_exact() {
+    use janus_core::runtime::{EngineConfig, ExecutionEngine};
+    use janus_core::state::{CpuState, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI};
+
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+
+    // 1. btsl $5, %edi; setc %al; ret (checks CF and zero-extending 32-bit dst)
+    let code_btsl_imm: [u8; 10] = [0x31, 0xC0, 0x0F, 0xBA, 0xEF, 0x05, 0x0F, 0x92, 0xC0, 0xC3];
+    let reg_btsl_imm = eng
+        .compile_region(
+            &code_btsl_imm,
+            code_btsl_imm.as_ptr() as u64,
+            code_btsl_imm.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile btsl imm");
+    for (v, exp_cf, exp_rdi) in [
+        (0xDEAD_BEEF_0000_0001u64, 0u64, 0x21u64),
+        (0xDEAD_BEEF_0000_0021u64, 1u64, 0x21u64),
+    ] {
+        let mut st = CpuState::new(code_btsl_imm.as_ptr() as u64, false);
+        st.regs[REG_RDI as usize] = v;
+        reg_btsl_imm.execute_once(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], exp_cf, "btsl imm cf");
+        assert_eq!(st.regs[REG_RDI as usize], exp_rdi, "btsl imm dst");
+    }
+
+    // 2. btsq %rsi, %rdi; setc %al; ret (checks high bit 40+)
+    let code_btsq_reg: [u8; 10] = [0x31, 0xC0, 0x48, 0x0F, 0xAB, 0xF7, 0x0F, 0x92, 0xC0, 0xC3];
+    let reg_btsq_reg = eng
+        .compile_region(
+            &code_btsq_reg,
+            code_btsq_reg.as_ptr() as u64,
+            code_btsq_reg.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile btsq reg");
+    for (dst, bit, exp_cf, exp_dst) in [
+        (0u64, 41u64, 0u64, 1u64 << 41),
+        (1u64 << 41, 41, 1, 1u64 << 41),
+        (0u64, 41 + 64, 0, 1u64 << 41), // masked mod 64 for register operand
+    ] {
+        let mut st = CpuState::new(code_btsq_reg.as_ptr() as u64, false);
+        st.regs[REG_RDI as usize] = dst;
+        st.regs[REG_RSI as usize] = bit;
+        reg_btsq_reg.execute_once(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], exp_cf, "btsq reg cf bit={bit}");
+        assert_eq!(st.regs[REG_RDI as usize], exp_dst, "btsq reg dst bit={bit}");
+    }
+
+    // 3. btrl %esi, %edi; setc %al; ret
+    let code_btrl: [u8; 9] = [0x31, 0xC0, 0x0F, 0xB3, 0xF7, 0x0F, 0x92, 0xC0, 0xC3];
+    let reg_btrl = eng
+        .compile_region(
+            &code_btrl,
+            code_btrl.as_ptr() as u64,
+            code_btrl.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile btrl");
+    let mut st_r = CpuState::new(code_btrl.as_ptr() as u64, false);
+    st_r.regs[REG_RDI as usize] = 0b1010;
+    st_r.regs[REG_RSI as usize] = 3;
+    reg_btrl.execute_once(&mut st_r);
+    assert_eq!(st_r.regs[REG_RAX as usize], 1);
+    assert_eq!(st_r.regs[REG_RDI as usize], 0b0010);
+
+    // 4. btcl %esi, %edi; setc %al; ret
+    let code_btcl: [u8; 9] = [0x31, 0xC0, 0x0F, 0xBB, 0xF7, 0x0F, 0x92, 0xC0, 0xC3];
+    let reg_btcl = eng
+        .compile_region(
+            &code_btcl,
+            code_btcl.as_ptr() as u64,
+            code_btcl.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile btcl");
+    let mut st_c = CpuState::new(code_btcl.as_ptr() as u64, false);
+    st_c.regs[REG_RDI as usize] = 0b1010;
+    st_c.regs[REG_RSI as usize] = 0;
+    reg_btcl.execute_once(&mut st_c);
+    assert_eq!(st_c.regs[REG_RAX as usize], 0);
+    assert_eq!(st_c.regs[REG_RDI as usize], 0b1011);
+
+    // 5. Self-alias: btsl %ecx, %ecx; setc %al; ret
+    let code_self: [u8; 9] = [0x31, 0xC0, 0x0F, 0xAB, 0xC9, 0x0F, 0x92, 0xC0, 0xC3];
+    let reg_self = eng
+        .compile_region(
+            &code_self,
+            code_self.as_ptr() as u64,
+            code_self.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile btsl self");
+    let mut st_s = CpuState::new(code_self.as_ptr() as u64, false);
+    st_s.regs[REG_RCX as usize] = 3; // bit 3 is 0 in 0b11 -> sets bit 3 -> 0b1011
+    reg_self.execute_once(&mut st_s);
+    assert_eq!(st_s.regs[REG_RAX as usize], 0);
+    assert_eq!(st_s.regs[REG_RCX as usize], 0b1011);
+
+    // 6. 16-bit btsw $2, %di; setc %al; ret (must preserve upper 48 bits of RDI)
+    let code_btsw: [u8; 11] = [
+        0x31, 0xC0, 0x66, 0x0F, 0xBA, 0xEF, 0x02, 0x0F, 0x92, 0xC0, 0xC3,
+    ];
+    let reg_btsw = eng
+        .compile_region(
+            &code_btsw,
+            code_btsw.as_ptr() as u64,
+            code_btsw.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile btsw");
+    let mut st_w = CpuState::new(code_btsw.as_ptr() as u64, false);
+    st_w.regs[REG_RDI as usize] = 0x1234_5678_9ABC_0001;
+    reg_btsw.execute_once(&mut st_w);
+    assert_eq!(st_w.regs[REG_RAX as usize], 0);
+    assert_eq!(st_w.regs[REG_RDI as usize], 0x1234_5678_9ABC_0005);
+
+    // 7. Memory operand with signed register bit index: btsl %ecx, (%rdx); setc %al; ret
+    let code_mem: [u8; 9] = [0x31, 0xC0, 0x0F, 0xAB, 0x0A, 0x0F, 0x92, 0xC0, 0xC3];
+    let reg_mem = eng
+        .compile_region(
+            &code_mem,
+            code_mem.as_ptr() as u64,
+            code_mem.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile btsl mem reg");
+    let mut words = [0u32; 4];
+    let base_mem = unsafe { words.as_mut_ptr().add(1) as u64 };
+    // bit = -1 -> words[0] bit 31
+    let mut st_m = CpuState::new(code_mem.as_ptr() as u64, false);
+    st_m.regs[REG_RDX as usize] = base_mem;
+    st_m.regs[REG_RCX as usize] = (-1i32) as u32 as u64;
+    reg_mem.execute_once(&mut st_m);
+    assert_eq!(st_m.regs[REG_RAX as usize], 0);
+    assert_eq!(words[0], 0x8000_0000);
+    // bit = 35 -> words[2] bit 3
+    let mut st_m2 = CpuState::new(code_mem.as_ptr() as u64, false);
+    st_m2.regs[REG_RDX as usize] = base_mem;
+    st_m2.regs[REG_RCX as usize] = 35;
+    reg_mem.execute_once(&mut st_m2);
+    assert_eq!(st_m2.regs[REG_RAX as usize], 0);
+    assert_eq!(words[2], 1 << 3);
+    // re-test bit = 35 -> CF=1, unchanged
+    let mut st_m3 = CpuState::new(code_mem.as_ptr() as u64, false);
+    st_m3.regs[REG_RDX as usize] = base_mem;
+    st_m3.regs[REG_RCX as usize] = 35;
+    reg_mem.execute_once(&mut st_m3);
+    assert_eq!(st_m3.regs[REG_RAX as usize], 1);
+    assert_eq!(words[2], 1 << 3);
+}
+
+/// Build a hoisted-base PIC jump table (like Clang's `cJSON_Minify` / `parse_string`):
+/// `leaq tbl(%rip), %r12` happens in the entry block (optionally followed by a `call`
+/// before the 3-instruction switch block `movslq (%r12,%rdi,4),%rcx; addq %r12,%rcx; jmpq *%rcx`).
+fn build_hoisted_base_pic_switch(with_intervening_call: bool) -> (Vec<u8>, u64, Vec<usize>) {
+    let mut code = Vec::with_capacity(256);
+    // 0x00: leaq tbl(%rip), %r12        (4C 8D 25 disp32)  -> next_ip = 0x07
+    code.extend_from_slice(&[0x4C, 0x8D, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    let call_patch_off = if with_intervening_call {
+        // callq helper (E8 rel32) -> 5 bytes
+        let off = code.len() + 1;
+        code.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00]);
+        Some(off)
+    } else {
+        None
+    };
+    // cmpl $3, %edi (83 FF 03)
+    // ja default    (77 rel8)
+    code.extend_from_slice(&[0x83, 0xFF, 0x03, 0x77, 0x00]);
+    let ja_disp_off = code.len() - 1;
+    let ja_next_ip = code.len();
+    // 3-instruction switch block (NO in-block lea!):
+    //   movslq (%r12,%rdi,4), %rcx (49 63 0C BC)
+    //   addq   %r12, %rcx          (4C 01 E1)
+    //   jmpq   *%rcx               (FF E1)
+    code.extend_from_slice(&[0x49, 0x63, 0x0C, 0xBC, 0x4C, 0x01, 0xE1, 0xFF, 0xE1]);
+
+    let mut case_offs = Vec::new();
+    for val in [11u32, 22, 33, 44] {
+        case_offs.push(code.len());
+        code.push(0xB8);
+        code.extend_from_slice(&val.to_le_bytes());
+        code.push(0xC3);
+    }
+    let default_off = code.len();
+    code.push(0xB8);
+    code.extend_from_slice(&99u32.to_le_bytes());
+    code.push(0xC3);
+
+    if let Some(cpo) = call_patch_off {
+        let helper_off = code.len();
+        code.push(0xC3); // ret (preserves callee-saved %r12)
+        let call_rel = (helper_off as i32) - ((cpo + 4) as i32);
+        code[cpo..cpo + 4].copy_from_slice(&call_rel.to_le_bytes());
+    }
+
+    let tbl_off = code.len();
+    for &co in &case_offs {
+        let rel = (co as i32) - (tbl_off as i32);
+        code.extend_from_slice(&rel.to_le_bytes());
+    }
+    let lea_disp = (tbl_off as i32) - 7;
+    code[3..7].copy_from_slice(&lea_disp.to_le_bytes());
+    code[ja_disp_off] = (default_off - ja_next_ip) as u8;
+    let base_va = code.as_ptr() as u64;
+    (code, base_va, case_offs)
+}
+
+#[test]
+fn test_phase71_hoisted_base_pic_switch_folds_without_call_and_falls_back_with_call() {
+    // Without intervening call: folds into SwitchTable with 0 fallback targets.
+    let (code_no_call, base_no_call, _) = build_hoisted_base_pic_switch(false);
+    let (ir1, _, extra1) = X86Frontend
+        .lift_region_with_targets(&code_no_call, base_no_call, base_no_call, GuestArch::X86_64, false)
+        .expect("lift hoisted base without call");
+    assert!(
+        ir1.blocks.iter().any(|b| matches!(
+            b.term,
+            Terminator::SwitchTable {
+                idx_reg: 7,
+                idx_is_32: true,
+                base_reg: 12,
+                tmp_reg: 1,
+                ref targets,
+            } if targets.len() == 4
+        )),
+        "expected hoisted-base SwitchTable(4), got:\n{ir1}"
+    );
+    assert!(extra1.is_empty(), "folded SwitchTable must have no fallback targets");
+
+    // With intervening call: must NOT fold, must still discover all 4 target VAs!
+    let (code_call, base_call, case_offs) = build_hoisted_base_pic_switch(true);
+    let (ir2, _, extra2) = X86Frontend
+        .lift_region_with_targets(&code_call, base_call, base_call, GuestArch::X86_64, false)
+        .expect("lift hoisted base with call");
+    assert!(
+        !ir2.blocks
+            .iter()
+            .any(|b| matches!(b.term, Terminator::SwitchTable { .. })),
+        "hoisted base crossing call must NOT fold into SwitchTable:\n{ir2}"
+    );
+    assert!(
+        ir2.blocks
+            .iter()
+            .any(|b| matches!(b.term, Terminator::IndirectBranch { reg: 1 })),
+        "hoisted base crossing call must preserve IndirectBranch:\n{ir2}"
+    );
+    let mut expected: Vec<u64> = case_offs.iter().map(|&o| base_call + o as u64).collect();
+    expected.sort_unstable();
+    assert_eq!(extra2, expected, "must discover all 4 hoisted-base targets across call");
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_phase71_hoisted_base_pic_switch_executes_exact() {
+    use janus_core::runtime::{EngineConfig, ExecutionEngine};
+    use janus_core::state::{CpuState, REG_RAX, REG_RDI};
+
+    let (code, base_va, _) = build_hoisted_base_pic_switch(false);
+    let mut cfg = EngineConfig::default();
+    cfg.count_ibc_hits = false;
+    let mut eng = ExecutionEngine::new(cfg);
+    let reg = eng
+        .compile_region(&code, base_va, base_va, GuestArch::X86_64)
+        .expect("compile hoisted-base switch");
+    let expected = [11u64, 22, 33, 44];
+    for idx in 0..=5u64 {
+        let mut st = CpuState::new(base_va, false);
+        st.regs[REG_RDI as usize] = idx;
+        reg.execute_once(&mut st);
+        assert_eq!(
+            st.regs[REG_RAX as usize],
+            if idx < 4 { expected[idx as usize] } else { 99 },
+            "hoisted-base switch idx={idx}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_phase71_shift_live_flags_exact() {
+    use janus_core::runtime::{EngineConfig, ExecutionEngine};
+    use janus_core::state::{CpuState, REG_RAX, REG_RCX, REG_RDI};
+
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+
+    // Exact miniz `mz_compress2` / `mz_uncompress2` pattern:
+    //   cmpq  %rdi, %rdi         (sets ZF=1 beforehand to catch stale flags!)
+    //   shrq  $0x20, %rcx        (48 C1 E9 20) -> updates ZF!
+    //   movl  $0xffffd8f0, %eax  (B8 F0 D8 FF FF)
+    //   jne   err                (75 02)
+    //   xorl  %eax, %eax         (31 C0)
+    // err:
+    //   ret                      (C3)
+    let code_miniz: [u8; 17] = [
+        0x48, 0x39, 0xFF, 0x48, 0xC1, 0xE9, 0x20, 0xB8, 0xF0, 0xD8, 0xFF, 0xFF, 0x75, 0x02, 0x31,
+        0xC0, 0xC3,
+    ];
+    let reg_miniz = eng
+        .compile_region(
+            &code_miniz,
+            code_miniz.as_ptr() as u64,
+            code_miniz.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile miniz shrq+jne");
+    for (rcx, exp_eax) in [
+        (0u64, 0u64),
+        (0x0000_FFFF_FFFF, 0),
+        (0x0001_0000_0000, 0xFFFF_D8F0),
+        (0x1234_0000_0000, 0xFFFF_D8F0),
+    ] {
+        let mut st = CpuState::new(code_miniz.as_ptr() as u64, false);
+        st.regs[REG_RCX as usize] = rcx;
+        reg_miniz.execute_once(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], exp_eax, "shrq $32, {rcx:#x}");
+    }
+
+    // 32-bit shll $1, %edi; setz %al (stale ZF=0 from `test %eax,%eax` after `mov $1,%eax`)
+    let code_shll: [u8; 12] = [
+        0xB8, 0x01, 0x00, 0x00, 0x00, 0x85, 0xC0, 0xD1, 0xE7, 0x0F, 0x94, 0xC0,
+    ];
+    let mut code_shll_ret = code_shll.to_vec();
+    code_shll_ret.push(0xC3);
+    let reg_shll = eng
+        .compile_region(
+            &code_shll_ret,
+            code_shll_ret.as_ptr() as u64,
+            code_shll_ret.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile shll+setz");
+    for (rdi, exp_zf) in [(0x8000_0000u64, 1u64), (0x4000_0000, 0), (0, 1)] {
+        let mut st = CpuState::new(code_shll_ret.as_ptr() as u64, false);
+        st.regs[REG_RDI as usize] = rdi;
+        reg_shll.execute_once(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], exp_zf, "shll $1, {rdi:#x} setz");
+    }
+
+    // 64-bit sarq $4, %rdi; setz %al (and check sign-extended result)
+    let code_sarq: [u8; 13] = [
+        0xB8, 0x01, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x48, 0xC1, 0xFF, 0x04, 0x0F, 0x94,
+    ];
+    let mut code_sarq_ret = code_sarq.to_vec();
+    code_sarq_ret.extend_from_slice(&[0xC0, 0xC3]);
+    let reg_sarq = eng
+        .compile_region(
+            &code_sarq_ret,
+            code_sarq_ret.as_ptr() as u64,
+            code_sarq_ret.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile sarq+setz");
+    for (rdi, exp_zf) in [(0x0Fu64, 1u64), (0x10, 0), (-1i64 as u64, 0)] {
+        let mut st = CpuState::new(code_sarq_ret.as_ptr() as u64, false);
+        st.regs[REG_RDI as usize] = rdi;
+        reg_sarq.execute_once(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], exp_zf, "sarq $4, {rdi:#x} setz");
+    }
+
+    // 8-bit shlb $1, %dil; setz %al
+    let code_shlb: [u8; 15] = [
+        0xB8, 0x01, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x40, 0xD0, 0xE7, 0x0F, 0x94, 0xC0, 0xC3, 0x90,
+    ];
+    let reg_shlb = eng
+        .compile_region(
+            &code_shlb,
+            code_shlb.as_ptr() as u64,
+            code_shlb.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile shlb+setz");
+    for (rdi, exp_zf) in [(0x80u64, 1u64), (0x40, 0)] {
+        let mut st = CpuState::new(code_shlb.as_ptr() as u64, false);
+        st.regs[REG_RDI as usize] = rdi;
+        reg_shlb.execute_once(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], exp_zf, "shlb $1, {rdi:#x} setz");
+    }
+
+    // 16-bit shrw $1, %di; setz %al
+    let code_shrw: [u8; 15] = [
+        0xB8, 0x01, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x66, 0xD1, 0xEF, 0x0F, 0x94, 0xC0, 0xC3, 0x90,
+    ];
+    let reg_shrw = eng
+        .compile_region(
+            &code_shrw,
+            code_shrw.as_ptr() as u64,
+            code_shrw.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile shrw+setz");
+    for (rdi, exp_zf) in [(0x0001u64, 1u64), (0x0002, 0)] {
+        let mut st = CpuState::new(code_shrw.as_ptr() as u64, false);
+        st.regs[REG_RDI as usize] = rdi;
+        reg_shrw.execute_once(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], exp_zf, "shrw $1, {rdi:#x} setz");
+    }
+
+    // Variable shift: shrq %cl, %rdi; setz %al
+    let code_var: [u8; 14] = [
+        0xB8, 0x01, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x48, 0xD3, 0xEF, 0x0F, 0x94, 0xC0, 0xC3,
+    ];
+    let reg_var = eng
+        .compile_region(
+            &code_var,
+            code_var.as_ptr() as u64,
+            code_var.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile shrq %cl+setz");
+    for (rdi, cl, exp_zf) in [(0xFFu64, 8u64, 1u64), (0x100, 8, 0)] {
+        let mut st = CpuState::new(code_var.as_ptr() as u64, false);
+        st.regs[REG_RDI as usize] = rdi;
+        st.regs[REG_RCX as usize] = cl;
+        reg_var.execute_once(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], exp_zf, "shrq {cl}, {rdi:#x} setz");
+    }
+}

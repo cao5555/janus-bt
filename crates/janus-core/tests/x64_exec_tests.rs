@@ -541,3 +541,320 @@ fn x64_native_aslr_relocated_aot_bundle_exec() {
         rt.jit_compiles
     );
 }
+
+#[test]
+fn x64_native_carry_polarity_cmn_adds_blo_bhs_bhi_bls_csel() {
+    let abi = host_abi();
+
+    // ARM64 kernel assembled via `llvm-mc -triple=aarch64-apple-darwin`:
+    //   Input:  w0 = value
+    //   Output: w1 = bitmask:
+    //     bit 0: cmn w0, #10 -> b.lo  (C==0, i.e. w0 < 0xFFFF_FFF6)
+    //     bit 1: cmn w0, #10 -> b.hs  (C==1, i.e. w0 >= 0xFFFF_FFF6)
+    //     bit 2: adds w2, w0, #10 -> b.hi (C==1 && Z==0)
+    //     bit 3: adds w2, w0, #10 -> b.ls (!(C==1 && Z==0))
+    //     bit 4: cmn w0, #10 -> csel w5, #16, #0, hs
+    let code = arm64_words_to_bytes(&[
+        0x5280_0001, // mov w1, #0
+        0x3100_281F, // cmn w0, #10
+        0x5400_0043, // b.lo +8
+        0x1400_0002, // b +8
+        0x3200_0021, // orr w1, w1, #1
+        0x3100_281F, // cmn w0, #10
+        0x5400_0042, // b.hs +8
+        0x1400_0002, // b +8
+        0x321F_0021, // orr w1, w1, #2
+        0x3100_2802, // adds w2, w0, #10
+        0x5400_0048, // b.hi +8
+        0x1400_0002, // b +8
+        0x321E_0021, // orr w1, w1, #4
+        0x3100_2802, // adds w2, w0, #10
+        0x5400_0049, // b.ls +8
+        0x1400_0002, // b +8
+        0x321D_0021, // orr w1, w1, #8
+        0x5280_0203, // mov w3, #16
+        0x5280_0004, // mov w4, #0
+        0x3100_281F, // cmn w0, #10
+        0x1A84_2065, // csel w5, w3, w4, hs
+        0x2A05_0021, // orr w1, w1, w5
+        0xD65F_03C0, // ret
+    ]);
+
+    let cases: &[(u32, u32)] = &[
+        // val, expected mask
+        (0, 0x09),           // C=0, Z=0 -> b.lo(1) | b.ls(8)
+        (0xFFFF_FFF5, 0x09), // +10 = 0xFFFF_FFFF, C=0, Z=0 -> b.lo(1) | b.ls(8)
+        (0xFFFF_FFF6, 0x1A), // +10 = 0x0000_0000, C=1, Z=1 -> b.hs(2) | b.ls(8) | csel(16)
+        (0xFFFF_FFF7, 0x16), // +10 = 0x0000_0001, C=1, Z=0 -> b.hs(2) | b.hi(4) | csel(16)
+        (0xFFFF_FFFF, 0x16), // +10 = 0x0000_0009, C=1, Z=0 -> b.hs(2) | b.hi(4) | csel(16)
+    ];
+
+    let mut rt = X86_64Runtime::new(EngineConfig::default(), abi).expect("X86_64Runtime::new");
+    for &(val, exp_mask) in cases {
+        let mut st = CpuState::new(0x1000, false);
+        st.set_arm64_reg(0, val as u64);
+        st.set_arm64_reg(30, SENTINEL_RETURN_VA);
+        rt.run_arm64_native(&code, 0x1000, &mut st)
+            .expect("run_arm64_native carry polarity");
+        assert_eq!(
+            st.arm64_reg(1) as u32,
+            exp_mask,
+            "carry polarity mismatch for w0=0x{val:08x}: got 0x{:x}, expected 0x{exp_mask:x}",
+            st.arm64_reg(1)
+        );
+        assert_eq!(st.arm64_reg(2) as u32, val.wrapping_add(10));
+        assert_eq!(st.rip, SENTINEL_RETURN_VA);
+    }
+
+    println!(
+        "[x64_exec:{abi:?}] carry_polarity_cmn_adds PASS: {} cases verified",
+        cases.len()
+    );
+}
+
+#[test]
+fn x64_native_crc32_ieee_byte_loop_256b() {
+    let abi = host_abi();
+    let mut data = [0u8; 256];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = ((i as u32).wrapping_mul(37).wrapping_add(13) & 0xFF) as u8;
+    }
+
+    let ref_crc32 = |buf: &[u8]| -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in buf {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    };
+    let expected = ref_crc32(&data);
+
+    // ARM64 IEEE CRC32 byte-loop kernel assembled via `llvm-mc`:
+    //   x0 = ptr, x1 = len -> w0 = crc32
+    let code = arm64_words_to_bytes(&[
+        0x529F_FFE2, // mov w2, #0xffff
+        0x72BF_FFE2, // movk w2, #0xffff, lsl #16
+        0x5290_6405, // mov w5, #0x8320
+        0x72BD_B705, // movk w5, #0xedb8, lsl #16
+        0xB400_01C1, // cbz x1, .done (+14 words -> word 18)
+        0x3940_0003, // ldrb w3, [x0]
+        0x9100_0400, // add x0, x0, #1
+        0x4A03_0042, // eor w2, w2, w3
+        0x5280_0104, // mov w4, #8
+        0x5301_7C46, // lsr w6, w2, #1
+        0x1200_0047, // and w7, w2, #1
+        0x3400_0047, // cbz w7, .no_poly
+        0x4A05_00C6, // eor w6, w6, w5
+        0x2A06_03E2, // mov w2, w6
+        0x5100_0484, // sub w4, w4, #1
+        0x35FF_FF44, // cbnz w4, .bit_loop
+        0xD100_0421, // sub x1, x1, #1
+        0xB5FF_FE81, // cbnz x1, .byte_loop
+        0x529F_FFE8, // mov w8, #0xffff
+        0x72BF_FFE8, // movk w8, #0xffff, lsl #16
+        0x4A08_0040, // eor w0, w2, w8
+        0xD65F_03C0, // ret
+    ]);
+
+    let mut rt = X86_64Runtime::new(EngineConfig::default(), abi).expect("X86_64Runtime::new");
+    let mut st = CpuState::new(0x1000, false);
+    st.set_arm64_reg(0, data.as_ptr() as u64);
+    st.set_arm64_reg(1, data.len() as u64);
+    st.set_arm64_reg(30, SENTINEL_RETURN_VA);
+    rt.run_arm64_native(&code, 0x1000, &mut st)
+        .expect("run_arm64_native CRC32");
+
+    assert_eq!(
+        st.arm64_reg(0) as u32,
+        expected,
+        "CRC32 mismatch: got 0x{:08x}, expected 0x{expected:08x}",
+        st.arm64_reg(0) as u32
+    );
+    assert_eq!(st.arm64_reg(1), 0);
+    assert_eq!(st.rip, SENTINEL_RETURN_VA);
+
+    println!(
+        "[x64_exec:{abi:?}] crc32_ieee_256b PASS: crc=0x{:08x}",
+        st.arm64_reg(0) as u32
+    );
+}
+
+#[test]
+fn x64_native_insertion_sort_i32_with_bl_swap_helper() {
+    let abi = host_abi();
+    let mut arr: [i32; 16] = [
+        42, -17, 0, 1024, -1024, 7, 7, -3, 999, -1, 1, 128, -256, 15, 3, -42,
+    ];
+    let mut expected = arr;
+    expected.sort();
+
+    // ARM64 insertion sort with BL helper swap_i32 (assembled via `llvm-mc`):
+    //   0x1000: sort(x0 = &mut [i32], x1 = len)
+    //   0x1060: swap_i32(x9 = &arr[j-1], x10 = &arr[j])
+    let code = arm64_words_to_bytes(&[
+        0xA9BF_7BFD, // 0x00: stp x29, x30, [sp, #-16]!
+        0x9100_03FD, // 0x04: mov x29, sp
+        0xF100_083F, // 0x08: cmp x1, #2
+        0x5400_0263, // 0x0c: b.lo .sort_done (0x58)
+        0xD280_0022, // 0x10: mov x2, #1
+        0xAA02_03E3, // 0x14: mov x3, x2
+        0xB400_01A3, // 0x18: cbz x3, .next_i (0x4c)
+        0xD100_0464, // 0x1c: sub x4, x3, #1
+        0xD37E_F485, // 0x20: lsl x5, x4, #2
+        0xD37E_F466, // 0x24: lsl x6, x3, #2
+        0x8B05_0009, // 0x28: add x9, x0, x5
+        0x8B06_000A, // 0x2c: add x10, x0, x6
+        0xB940_0127, // 0x30: ldr w7, [x9]
+        0xB940_0148, // 0x34: ldr w8, [x10]
+        0x6B08_00FF, // 0x38: cmp w7, w8
+        0x5400_008D, // 0x3c: b.le .next_i (0x4c)
+        0x9400_0008, // 0x40: bl .swap_i32 (0x60)
+        0xD100_0463, // 0x44: sub x3, x3, #1
+        0x17FF_FFF4, // 0x48: b .inner (0x18)
+        0x9100_0442, // 0x4c: add x2, x2, #1
+        0xEB01_005F, // 0x50: cmp x2, x1
+        0x54FF_FE03, // 0x54: b.lo .outer (0x14)
+        0xA8C1_7BFD, // 0x58: ldp x29, x30, [sp], #16
+        0xD65F_03C0, // 0x5c: ret
+        0xB940_0127, // 0x60: ldr w7, [x9]
+        0xB940_0148, // 0x64: ldr w8, [x10]
+        0xB900_0128, // 0x68: str w8, [x9]
+        0xB900_0147, // 0x6c: str w7, [x10]
+        0xD65F_03C0, // 0x70: ret
+    ]);
+
+    let mut gstack = vec![0u8; 4096];
+    let gsp = unsafe { gstack.as_mut_ptr().add(3840) } as u64;
+    let mut rt = X86_64Runtime::new(EngineConfig::default(), abi).expect("X86_64Runtime::new");
+    let mut st = CpuState::new(0x1000, false);
+    st.set_arm64_reg(0, arr.as_mut_ptr() as u64);
+    st.set_arm64_reg(1, arr.len() as u64);
+    st.set_arm64_reg(29, 0x2222_3333_4444_5555);
+    st.set_arm64_reg(30, SENTINEL_RETURN_VA);
+    st.set_arm64_reg(31, gsp);
+
+    rt.run_arm64_native(&code, 0x1000, &mut st)
+        .expect("run_arm64_native insertion sort");
+
+    assert_eq!(arr, expected, "sorted i32 array mismatch");
+    assert!(rt.direct_patches_applied >= 1, "BL swap_i32 must be patched");
+    assert_eq!(st.arm64_reg(29), 0x2222_3333_4444_5555);
+    assert_eq!(st.arm64_reg(30), SENTINEL_RETURN_VA);
+    assert_eq!(st.arm64_reg(31), gsp);
+    assert_eq!(st.rip, SENTINEL_RETURN_VA);
+
+    println!(
+        "[x64_exec:{abi:?}] sort_i32_bl_swap PASS: len={} direct_patches={} out={:?}",
+        arr.len(),
+        rt.direct_patches_applied,
+        arr
+    );
+}
+
+#[test]
+fn x64_native_simd_fp_dot_product_avx2_fma_and_sse2() {
+    let abi = host_abi();
+    let zeros: [f32; 4] = [0.0; 4];
+    // Use exact dyadic rationals so FMLA (fused) and FMUL+FADD (unfused) agree bit-for-bit.
+    let a: [f32; 16] = [
+        1.0, -2.5, 3.25, 0.5, 4.0, 1.5, -0.75, 2.0, 0.25, -4.0, 3.0, 1.25, -2.0, 0.5, 1.0, -1.5,
+    ];
+    let b: [f32; 16] = [
+        2.0, 4.0, -2.0, 8.0, 0.5, -2.0, 4.0, 1.5, 8.0, 0.25, -1.0, 4.0, -3.0, 6.0, 2.5, -2.0,
+    ];
+    let expected: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+
+    // ARM64 SIMD + scalar FP dot-product kernel (assembled via `llvm-mc`):
+    //   x0 = a_ptr, x1 = b_ptr, x2 = vec_count (4 vectors = 16 floats), x8 = zeros_ptr
+    //   returns s1 = scalar dot product, s2 = NEON FMLA.4S reduced dot product
+    let code = arm64_words_to_bytes(&[
+        0x3DC0_0100, // ldr q0, [x8]
+        0x3DC0_0101, // ldr q1, [x8]
+        0xAA00_03E3, // mov x3, x0
+        0xAA01_03E4, // mov x4, x1
+        0xAA02_03E5, // mov x5, x2
+        0xB400_0105, // cbz x5, .reduce
+        0x3DC0_0062, // ldr q2, [x3]
+        0x3DC0_0083, // ldr q3, [x4]
+        0x4E23_CC40, // fmla.4s v0, v2, v3
+        0x9100_4063, // add x3, x3, #16
+        0x9100_4084, // add x4, x4, #16
+        0xD100_04A5, // sub x5, x5, #1
+        0xB5FF_FF45, // cbnz x5, .vec_loop
+        0xD37E_F446, // lsl x6, x2, #2
+        0xB400_0266, // cbz x6, .done
+        0xBD40_0004, // ldr s4, [x0]
+        0xBD40_0025, // ldr s5, [x1]
+        0x1E25_0886, // fmul s6, s4, s5
+        0x1E26_2821, // fadd s1, s1, s6
+        0x9100_1000, // add x0, x0, #4
+        0x9100_1021, // add x1, x1, #4
+        0xD100_04C6, // sub x6, x6, #1
+        0xB5FF_FF26, // cbnz x6, .sc_loop
+        0xD100_43FF, // sub sp, sp, #16
+        0x3D80_03E0, // str q0, [sp]
+        0xBD40_03E2, // ldr s2, [sp]
+        0xBD40_07E3, // ldr s3, [sp, #4]
+        0x1E23_2842, // fadd s2, s2, s3
+        0xBD40_0BE3, // ldr s3, [sp, #8]
+        0x1E23_2842, // fadd s2, s2, s3
+        0xBD40_0FE3, // ldr s3, [sp, #12]
+        0x1E23_2842, // fadd s2, s2, s3
+        0x9100_43FF, // add sp, sp, #16
+        0xD65F_03C0, // ret
+    ]);
+
+    let host_caps = TargetCaps::detect_host();
+    let sse2_caps = TargetCaps {
+        has_avx2: false,
+        has_fma: false,
+        ..host_caps
+    };
+
+    for (label, caps) in [("host_caps", host_caps), ("sse2_only", sse2_caps)] {
+        let mut gstack = vec![0u8; 4096];
+        let gsp = unsafe { gstack.as_mut_ptr().add(3840) } as u64;
+        let cfg = EngineConfig {
+            caps,
+            ..EngineConfig::default()
+        };
+        let mut rt = X86_64Runtime::new(cfg, abi).expect("X86_64Runtime::new");
+        let mut st = CpuState::new(0x1000, false);
+        st.set_arm64_reg(0, a.as_ptr() as u64);
+        st.set_arm64_reg(1, b.as_ptr() as u64);
+        st.set_arm64_reg(2, 4);
+        st.set_arm64_reg(8, zeros.as_ptr() as u64);
+        st.set_arm64_reg(30, SENTINEL_RETURN_VA);
+        st.set_arm64_reg(31, gsp);
+
+        rt.run_arm64_native(&code, 0x1000, &mut st)
+            .expect("run_arm64_native SIMD dot product");
+
+        let got_scalar = f32::from_bits(st.arm64_v(1)[0] as u32);
+        let got_neon = f32::from_bits(st.arm64_v(2)[0] as u32);
+        assert_eq!(
+            got_scalar.to_bits(),
+            expected.to_bits(),
+            "{label}: scalar dot mismatch: got {got_scalar}, expected {expected}"
+        );
+        assert_eq!(
+            got_neon.to_bits(),
+            expected.to_bits(),
+            "{label}: NEON FMLA.4S dot mismatch: got {got_neon}, expected {expected}"
+        );
+        assert_eq!(st.arm64_reg(31), gsp);
+        assert_eq!(st.rip, SENTINEL_RETURN_VA);
+
+        println!(
+            "[x64_exec:{abi:?}] simd_dot({label}, avx2={}, fma={}) PASS: scalar={got_scalar} neon={got_neon}",
+            caps.has_avx2, caps.has_fma
+        );
+    }
+}

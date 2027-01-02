@@ -144,6 +144,13 @@ pub enum CondSelOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BitModOp {
+    Set,
+    Reset,
+    Complement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SimdBitOp {
     And,
     Or,
@@ -706,6 +713,13 @@ pub enum IrInst {
         src: Operand,
         bit: Operand,
         width: Width,
+    },
+    /// Bit test and modify (`BTS` = 1 Set, `BTR` = 2 Reset, `BTC` = 3 Complement).
+    BitTestMod {
+        dst: Operand,
+        bit: Operand,
+        width: Width,
+        op: BitModOp,
     },
     XmmShiftImm {
         dst: u8,

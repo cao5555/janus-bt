@@ -1218,8 +1218,81 @@ impl ExecutionEngine {
                         if !slot_ptr.is_null() {
                             if exit_imm == PIC_PROMOTE_CALL_IMM {
                                 if arena.contains(slot_ptr) {
-                                    // Promote polymorphic 2-slot Call-PIC directly to O(1) call_ibc_probe (+15 words = +60B).
-                                    arena.patch_u32(slot_ptr, 0x1400_000Fu32);
+                                    let mut inlined = false;
+                                    if !self.config.count_ibc_hits
+                                        && arena.contains(unsafe { slot_ptr.add(21 * 4) })
+                                    {
+                                        let read_w = |idx: usize| -> u32 {
+                                            unsafe {
+                                                std::ptr::read(slot_ptr.add(idx * 4) as *const u32)
+                                            }
+                                        };
+                                        let reloc_imm19 = |w: u32, delta: i32| -> Option<u32> {
+                                            let raw = ((w >> 5) & 0x7_FFFF) as i32;
+                                            let imm = (raw << 13) >> 13;
+                                            let new_imm = imm.checked_add(delta)?;
+                                            if !(-(1 << 18)..(1 << 18)).contains(&new_imm) {
+                                                return None;
+                                            }
+                                            Some(
+                                                (w & !((0x7_FFFFu32) << 5))
+                                                    | (((new_imm as u32) & 0x7_FFFF) << 5),
+                                            )
+                                        };
+                                        let reloc_imm26 = |w: u32, delta: i32| -> Option<u32> {
+                                            let raw = (w & 0x03FF_FFFF) as i32;
+                                            let imm = (raw << 6) >> 6;
+                                            let new_imm = imm.checked_add(delta)?;
+                                            if !(-(1 << 25)..(1 << 25)).contains(&new_imm) {
+                                                return None;
+                                            }
+                                            Some(
+                                                (w & !0x03FF_FFFF)
+                                                    | ((new_imm as u32) & 0x03FF_FFFF),
+                                            )
+                                        };
+                                        let (w0, w1, w2, w3, w4, w5, w6, b_ft) = (
+                                            read_w(15),
+                                            read_w(16),
+                                            read_w(17),
+                                            read_w(18),
+                                            read_w(19),
+                                            read_w(20),
+                                            read_w(21),
+                                            read_w(6),
+                                        );
+                                        let pattern_ok = (w0 & 0xFF00_001F) == 0xB400_0017 // cbz x23, miss
+                                            && (w1 & 0xFFC0_0000) == 0xD340_0000 // ubfx
+                                            && (w2 & 0xFF00_0000) == 0x8B00_0000 // add (shifted reg)
+                                            && (w3 & 0xFFC0_0000) == 0xA940_0000 // ldp (signed offset)
+                                            && (w4 & 0xFFE0_001F) == 0xEB00_001F // subs xzr, ..., ...
+                                            && (w5 & 0xFF00_001F) == 0x5400_0001 // b.ne miss
+                                            && w6 == 0xD63F_0220 // blr x17
+                                            && (b_ft & 0xFC00_0000) == 0x1400_0000; // b fallthrough
+                                        if pattern_ok {
+                                            if let (Some(nw0), Some(nw5), Some(nb_ft)) = (
+                                                reloc_imm19(w0, 15),
+                                                reloc_imm19(w5, 15),
+                                                reloc_imm26(b_ft, -1),
+                                            ) {
+                                                // Inline the 7-word call_ibc probe into slot 0 (+ adjusted B fallthrough at [7])
+                                                // to eliminate the unconditional B +15 hop on megamorphic Call-PIC sites.
+                                                let words = [nw0, w1, w2, w3, w4, nw5, w6, nb_ft];
+                                                for (i, &w) in words.iter().enumerate().skip(1) {
+                                                    arena.patch_u32(
+                                                        unsafe { slot_ptr.add(i * 4) },
+                                                        w,
+                                                    );
+                                                }
+                                                arena.patch_u32(slot_ptr, words[0]);
+                                                inlined = true;
+                                            }
+                                        }
+                                    }
+                                    if !inlined {
+                                        // Fallback: promote polymorphic 2-slot Call-PIC via B +15 words (+60B).
+                                        arena.patch_u32(slot_ptr, 0x1400_000Fu32);
+                                    }
                                     self.pic_patches_applied += 1;
                                 }
                             } else if Self::patch_arm64_pic_slot(

@@ -864,6 +864,19 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             apply_op_read(&mut e, bit, width);
             e.flags_write = true;
         }
+        IrInst::BitTestMod {
+            dst, bit, width, ..
+        } => {
+            apply_op_read(&mut e, dst, width);
+            match dst {
+                Operand::Reg(r) => e.gpr_write |= gpr_bit(r),
+                Operand::Mem(_) => e.mem_write = true,
+                Operand::Imm(_) => {}
+            }
+            apply_op_read(&mut e, bit, width);
+            e.flags_write = true;
+            e.latency = e.latency.max(2);
+        }
         IrInst::XmmShiftImm { dst, .. } => {
             e.xmm_read |= xmm_bit(dst);
             e.xmm_write |= xmm_bit(dst);

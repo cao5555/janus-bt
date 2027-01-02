@@ -17,8 +17,8 @@
 use crate::backend::{AotReloc, AotRelocKind, CompileOpts, CompiledCode, DirectPatchSite, HostBackend, PicSite};
 use crate::caps::TargetCaps;
 use crate::ir::{
-    AluBinOp, CondCode, FpBinOp, GuestArch, IndexExt, IrInst, IrRegion, MemAddr, MemOrder, Operand,
-    SegBase, SideTableEntry, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
+    AluBinOp, BitModOp, CondCode, FpBinOp, GuestArch, IndexExt, IrInst, IrRegion, MemAddr,
+    MemOrder, Operand, SegBase, SideTableEntry, SimdBitOp, SimdElem, Terminator, Width, XmmSrc,
 };
 use crate::state::{
     EXIT_BRANCH, EXIT_INT, EXIT_PIC_MISS, EXIT_RETURN, EXIT_SYSCALL, OFF_CALL_IBC_PTR,
@@ -315,6 +315,7 @@ fn compute_flags_live_out(region: &IrRegion) -> Vec<bool> {
                     | IrInst::Test { .. }
                     | IrInst::TestMem { .. }
                     | IrInst::BitTest { .. }
+                    | IrInst::BitTestMod { .. }
                     | IrInst::XmmCmp { .. }
                     | IrInst::AtomicCmpXchg { .. }
                     | IrInst::AtomicXadd { .. }
@@ -395,6 +396,7 @@ fn flag_use_after(
             | IrInst::Test { .. }
             | IrInst::TestMem { .. }
             | IrInst::BitTest { .. }
+            | IrInst::BitTestMod { .. }
             | IrInst::XmmCmp { .. }
             | IrInst::AtomicCmpXchg { .. }
             | IrInst::AtomicXadd { .. }
@@ -1753,7 +1755,12 @@ impl Arm64Backend {
                                         em.emit(sub_reg(false, true, XZR, SCR2, SCR0));
                                         cf_inverted = true;
                                     }
-                                    AluBinOp::And | AluBinOp::Or | AluBinOp::Xor => {
+                                    AluBinOp::And
+                                    | AluBinOp::Or
+                                    | AluBinOp::Xor
+                                    | AluBinOp::Shl
+                                    | AluBinOp::Shr
+                                    | AluBinOp::Sar => {
                                         em.emit(ubfm(false, SCR2, SCR1, 32 - sh, 31 - sh));
                                         em.emit(ands_reg(false, XZR, SCR2, SCR2));
                                         cf_inverted = false;
@@ -1800,22 +1807,27 @@ impl Arm64Backend {
                                 }
                                 continue;
                             }
-                            // 1-instruction immediate shift folding via UBFM / SBFM when flags are dead.
-                            if !set_flags && matches!(op, AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar) {
+                            // 1-instruction immediate shift folding via UBFM / SBFM (and ANDS XZR for live N/Z).
+                            if matches!(op, AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar) {
                                 let bits = if is64 { 64u32 } else { 32u32 };
                                 let s = (imm as u32) & (bits - 1);
-                                if s == 0 {
+                                if s != 0 {
+                                    let ins = match op {
+                                        AluBinOp::Shl => ubfm(is64, d, d, bits - s, bits - 1 - s),
+                                        AluBinOp::Shr => ubfm(is64, d, d, s, bits - 1),
+                                        AluBinOp::Sar => sbfm(is64, d, d, s, bits - 1),
+                                        _ => unreachable!(),
+                                    };
+                                    em.imm_shifts_emitted += 1;
+                                    em.emit(ins);
+                                    if set_flags {
+                                        em.emit(ands_reg(is64, XZR, d, d));
+                                        cf_inverted = false;
+                                    }
+                                    continue;
+                                } else if !set_flags {
                                     continue;
                                 }
-                                let ins = match op {
-                                    AluBinOp::Shl => ubfm(is64, d, d, bits - s, bits - 1 - s),
-                                    AluBinOp::Shr => ubfm(is64, d, d, s, bits - 1),
-                                    AluBinOp::Sar => sbfm(is64, d, d, s, bits - 1),
-                                    _ => unreachable!(),
-                                };
-                                em.imm_shifts_emitted += 1;
-                                em.emit(ins);
-                                continue;
                             }
                             if matches!(op, AluBinOp::And | AluBinOp::Or | AluBinOp::Xor)
                                 && (!set_flags || op == AluBinOp::And)
@@ -2700,6 +2712,126 @@ impl Arm64Backend {
                         }
                         em.emit(sub_reg(is64, true, XZR, XZR, SCR0));
                         cf_inverted = true;
+                    }
+                    IrInst::BitTestMod {
+                        dst,
+                        bit,
+                        width,
+                        op,
+                    } => {
+                        let is64 = width.is_64();
+                        let bits = width.bytes() * 8;
+                        let log2_bytes = width.bytes().trailing_zeros();
+                        let log2_bits = bits.trailing_zeros();
+                        let apply_mod = |em: &mut Emitter, target_r: u32, cur_r: u32, mask_r: u32| {
+                            match op {
+                                BitModOp::Set => em.emit(orr_reg(is64, target_r, cur_r, mask_r)),
+                                BitModOp::Reset => {
+                                    // BIC Rd, Rn, Rm = sf | 0x0A20_0000 | (Rm << 16) | (Rn << 5) | Rd
+                                    em.emit(
+                                        sf(is64)
+                                            | 0x0A20_0000
+                                            | (mask_r << 16)
+                                            | (cur_r << 5)
+                                            | target_r,
+                                    );
+                                }
+                                BitModOp::Complement => em.emit(eor_reg(is64, target_r, cur_r, mask_r)),
+                            }
+                        };
+                        match dst {
+                            Operand::Reg(d_idx) => {
+                                let d = d_idx as u32;
+                                if let Operand::Imm(k) = bit {
+                                    let m = (k as u32) & (bits - 1);
+                                    em.emit(ubfm(is64, SCR0, d, m, m));
+                                    let imm_mask = 1u64 << m;
+                                    if is64 {
+                                        em.emit_mov_imm64(SCR1, imm_mask);
+                                    } else {
+                                        em.emit_mov_imm32(SCR1, imm_mask as u32);
+                                    }
+                                } else {
+                                    let b = em.load_operand(SCR2, bit, width, MemOrder::Tso, caps);
+                                    if width == Width::B16 {
+                                        em.emit(ubfm(false, SCR2, b, 0, 3));
+                                        em.emit(0x1AC0_2400 | (SCR2 << 16) | (d << 5) | SCR0); // LSRV W
+                                        em.emit(0x1200_0000 | (SCR0 << 5) | SCR0); // AND W, #1
+                                        em.emit(movz(false, SCR1, 1, 0));
+                                        em.emit(0x1AC0_2000 | (SCR2 << 16) | (SCR1 << 5) | SCR1); // LSLV W
+                                    } else {
+                                        em.emit(sf(is64) | 0x1AC0_2400 | (b << 16) | (d << 5) | SCR0); // LSRV
+                                        em.emit(
+                                            sf(is64)
+                                                | ((is64 as u32) << 22)
+                                                | 0x1200_0000
+                                                | (SCR0 << 5)
+                                                | SCR0,
+                                        ); // AND SCR0, SCR0, #1
+                                        em.emit(movz(is64, SCR1, 1, 0));
+                                        em.emit(sf(is64) | 0x1AC0_2000 | (b << 16) | (SCR1 << 5) | SCR1); // LSLV
+                                    }
+                                }
+                                if width == Width::B16 {
+                                    apply_mod(&mut em, SCR1, d, SCR1);
+                                    em.emit(bfi(true, d, SCR1, 16));
+                                } else {
+                                    apply_mod(&mut em, d, d, SCR1);
+                                }
+                                em.emit(sub_reg(is64, true, XZR, XZR, SCR0));
+                                cf_inverted = true;
+                            }
+                            Operand::Mem(addr) => {
+                                em.emit_addr(SCR3, addr);
+                                if let Operand::Imm(k) = bit {
+                                    let m = (k as u32) & (bits - 1);
+                                    em.emit(ldr_uimm0(width, SCR2, SCR3));
+                                    em.emit(ubfm(is64, SCR0, SCR2, m, m));
+                                    let imm_mask = 1u64 << m;
+                                    if is64 {
+                                        em.emit_mov_imm64(SCR1, imm_mask);
+                                    } else {
+                                        em.emit_mov_imm32(SCR1, imm_mask as u32);
+                                    }
+                                    apply_mod(&mut em, SCR2, SCR2, SCR1);
+                                    em.emit(str_uimm0(width, SCR2, SCR3));
+                                } else if let Operand::Reg(b_idx) = bit {
+                                    let b = b_idx as u32;
+                                    // Signed bit index selects word offset = (bit >> log2_bits) << log2_bytes.
+                                    if !is64 {
+                                        em.emit(sbfm(true, SCR0, b, 0, bits - 1));
+                                        em.emit(sbfm(true, SCR0, SCR0, log2_bits, 63));
+                                    } else {
+                                        em.emit(sbfm(true, SCR0, b, log2_bits, 63));
+                                    }
+                                    em.emit(add_reg_lsl(true, SCR3, SCR3, SCR0, log2_bytes));
+                                    em.emit(ldr_uimm0(width, SCR2, SCR3));
+                                    if width == Width::B16 {
+                                        em.emit(0x1200_0C00 | (b << 5) | SCR1); // AND W17, Wb, #0xF
+                                        em.emit(movz(false, SCR0, 1, 0));
+                                        em.emit(0x1AC0_2000 | (SCR1 << 16) | (SCR0 << 5) | SCR1); // LSLV W17, W16, W17
+                                        em.emit(ands_reg(false, XZR, SCR2, SCR1));
+                                        em.emit(cset(false, SCR0, 1 /* NE */));
+                                    } else {
+                                        em.emit(sf(is64) | 0x1AC0_2400 | (b << 16) | (SCR2 << 5) | SCR0); // LSRV
+                                        em.emit(
+                                            sf(is64)
+                                                | ((is64 as u32) << 22)
+                                                | 0x1200_0000
+                                                | (SCR0 << 5)
+                                                | SCR0,
+                                        );
+                                        em.emit(movz(is64, SCR1, 1, 0));
+                                        em.emit(sf(is64) | 0x1AC0_2000 | (b << 16) | (SCR1 << 5) | SCR1); // LSLV
+                                    }
+                                    apply_mod(&mut em, SCR2, SCR2, SCR1);
+                                    em.emit(str_uimm0(width, SCR2, SCR3));
+                                }
+                                em.emit(sub_reg(is64, true, XZR, XZR, SCR0));
+                                cf_inverted = true;
+                            }
+                            Operand::Imm(_) => {}
+                        }
                     }
                     IrInst::Adc {
                         dst,
@@ -5678,7 +5810,12 @@ impl Emitter {
             AluBinOp::Sar => asrv_reg(is64, d, l, r),
         };
         self.emit(ins);
-        if set_flags && matches!(op, AluBinOp::Or | AluBinOp::Xor) {
+        if set_flags
+            && matches!(
+                op,
+                AluBinOp::Or | AluBinOp::Xor | AluBinOp::Shl | AluBinOp::Shr | AluBinOp::Sar
+            )
+        {
             self.emit(ands_reg(is64, XZR, d, d));
         }
     }
@@ -6307,6 +6444,10 @@ fn inst_written_gpr_mask(inst: &IrInst) -> u16 {
         | IrInst::Rotate { dst, .. }
         | IrInst::Rotate3 { dst, .. }
         | IrInst::Madd { dst, .. } => bit(dst),
+        IrInst::BitTestMod {
+            dst: Operand::Reg(d),
+            ..
+        } => bit(d),
         IrInst::Xchg { a, b, .. } => bit(a) | bit(b),
         IrInst::SignExtendA { .. } => bit(REG_RDX),
         IrInst::Push { .. } => bit(REG_RSP),

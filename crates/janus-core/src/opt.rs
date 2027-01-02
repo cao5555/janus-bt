@@ -502,6 +502,7 @@ fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
         | IrInst::Sbb { .. }
         | IrInst::Bswap { .. }
         | IrInst::BitTest { .. }
+        | IrInst::BitTestMod { .. }
         | IrInst::BitScan { .. }
         | IrInst::Rotate { .. }
         | IrInst::Rotate3 { .. }
@@ -2733,6 +2734,7 @@ fn compute_flags_live_in(region: &IrRegion) -> Vec<bool> {
                     | IrInst::Test { .. }
                     | IrInst::TestMem { .. }
                     | IrInst::BitTest { .. }
+                    | IrInst::BitTestMod { .. }
                     | IrInst::XmmCmp { .. }
                     | IrInst::AtomicCmpXchg { .. }
                     | IrInst::AtomicXadd { .. }
@@ -2802,6 +2804,7 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                 | IrInst::Test { .. }
                 | IrInst::TestMem { .. }
                 | IrInst::BitTest { .. }
+                | IrInst::BitTestMod { .. }
                 | IrInst::XmmCmp { .. }
                 | IrInst::AtomicCmpXchg { .. }
                 | IrInst::AtomicXadd { .. }

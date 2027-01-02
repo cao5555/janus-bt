@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Write;
 use std::ptr;
+use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -557,6 +558,552 @@ pub fn thunk_arm64_abort(st: &mut CpuState) {
     st.rip = SENTINEL_RETURN_VA;
 }
 
+// --- BSD String, Mem, Ctype, Sscanf & Darwin Sync/Once Thunks (`reimsgo` readiness) ---
+
+pub fn thunk_arm64_strlcpy(st: &mut CpuState) {
+    let dst = st.arm64_reg(0) as *mut u8;
+    let src = st.arm64_reg(1) as *const u8;
+    let dstsize = st.arm64_reg(2) as usize;
+    if src.is_null() {
+        st.set_arm64_reg(0, 0);
+        return;
+    }
+    let mut slen = 0usize;
+    unsafe {
+        while *src.add(slen) != 0 {
+            slen += 1;
+        }
+        if !dst.is_null() && dstsize > 0 {
+            let copy_len = slen.min(dstsize - 1);
+            if copy_len > 0 {
+                ptr::copy_nonoverlapping(src, dst, copy_len);
+            }
+            *dst.add(copy_len) = 0;
+        }
+    }
+    st.set_arm64_reg(0, slen as u64);
+}
+
+pub fn thunk_arm64_strlcat(st: &mut CpuState) {
+    let dst = st.arm64_reg(0) as *mut u8;
+    let src = st.arm64_reg(1) as *const u8;
+    let dstsize = st.arm64_reg(2) as usize;
+    if src.is_null() {
+        st.set_arm64_reg(0, 0);
+        return;
+    }
+    unsafe {
+        let mut slen = 0usize;
+        while *src.add(slen) != 0 {
+            slen += 1;
+        }
+        if dst.is_null() || dstsize == 0 {
+            st.set_arm64_reg(0, slen as u64);
+            return;
+        }
+        let mut dlen = 0usize;
+        while dlen < dstsize && *dst.add(dlen) != 0 {
+            dlen += 1;
+        }
+        if dlen == dstsize {
+            st.set_arm64_reg(0, (dstsize + slen) as u64);
+            return;
+        }
+        let copy_len = slen.min(dstsize - dlen - 1);
+        if copy_len > 0 {
+            ptr::copy_nonoverlapping(src, dst.add(dlen), copy_len);
+        }
+        *dst.add(dlen + copy_len) = 0;
+        st.set_arm64_reg(0, (dlen + slen) as u64);
+    }
+}
+
+pub fn thunk_arm64_memmem(st: &mut CpuState) {
+    let big = st.arm64_reg(0) as *const u8;
+    let big_len = st.arm64_reg(1) as usize;
+    let little = st.arm64_reg(2) as *const u8;
+    let little_len = st.arm64_reg(3) as usize;
+    let mut found = 0u64;
+    if little_len == 0 {
+        found = big as u64;
+    } else if !big.is_null() && !little.is_null() && little_len <= big_len {
+        unsafe {
+            let hs = std::slice::from_raw_parts(big, big_len);
+            let ns = std::slice::from_raw_parts(little, little_len);
+            if let Some(pos) = hs.windows(little_len).position(|w| w == ns) {
+                found = big.add(pos) as u64;
+            }
+        }
+    }
+    st.set_arm64_reg(0, found);
+}
+
+pub fn thunk_arm64_tolower(st: &mut CpuState) {
+    let c = st.arm64_reg(0) as i32;
+    let out = if (b'A' as i32..=b'Z' as i32).contains(&c) {
+        c + 32
+    } else {
+        c
+    };
+    st.set_arm64_reg(0, out as i64 as u64);
+}
+
+pub fn thunk_arm64_toupper(st: &mut CpuState) {
+    let c = st.arm64_reg(0) as i32;
+    let out = if (b'a' as i32..=b'z' as i32).contains(&c) {
+        c - 32
+    } else {
+        c
+    };
+    st.set_arm64_reg(0, out as i64 as u64);
+}
+
+#[inline]
+fn is_c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+#[derive(Clone, Copy)]
+enum Arm64ScanLen {
+    Default,
+    Half,
+    HalfHalf,
+    Long,
+    LongLong,
+}
+
+fn scan_f64_token(slice: &[u8]) -> Option<(f64, usize)> {
+    let mut i = 0usize;
+    let start = i;
+    if i < slice.len() && matches!(slice[i], b'+' | b'-') {
+        i += 1;
+    }
+    let after_sign = i;
+    let rem = &slice[after_sign..];
+    if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"inf") {
+        let len = if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"infinity") {
+            after_sign + 8
+        } else {
+            after_sign + 3
+        };
+        let neg = slice[start] == b'-';
+        return Some((if neg { f64::NEG_INFINITY } else { f64::INFINITY }, len));
+    }
+    if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"nan") {
+        return Some((f64::NAN, after_sign + 3));
+    }
+    let mut digits = false;
+    while i < slice.len() && slice[i].is_ascii_digit() {
+        digits = true;
+        i += 1;
+    }
+    if i < slice.len() && slice[i] == b'.' {
+        i += 1;
+        while i < slice.len() && slice[i].is_ascii_digit() {
+            digits = true;
+            i += 1;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    if i < slice.len() && matches!(slice[i], b'e' | b'E') {
+        let epos = i;
+        i += 1;
+        if i < slice.len() && matches!(slice[i], b'+' | b'-') {
+            i += 1;
+        }
+        let mut edig = false;
+        while i < slice.len() && slice[i].is_ascii_digit() {
+            edig = true;
+            i += 1;
+        }
+        if !edig {
+            i = epos;
+        }
+    }
+    let val = std::str::from_utf8(&slice[start..i]).ok()?.parse::<f64>().ok()?;
+    Some((val, i))
+}
+
+fn scan_int_token(slice: &[u8], base_in: u32) -> Option<(u64, usize)> {
+    let mut i = 0usize;
+    let mut neg = false;
+    if i < slice.len() {
+        match slice[i] {
+            b'-' => {
+                neg = true;
+                i += 1;
+            }
+            b'+' => i += 1,
+            _ => {}
+        }
+    }
+    let mut base = base_in;
+    if base == 0 {
+        if i < slice.len() && slice[i] == b'0' {
+            if i + 2 < slice.len()
+                && matches!(slice[i + 1], b'x' | b'X')
+                && slice[i + 2].is_ascii_hexdigit()
+            {
+                base = 16;
+                i += 2;
+            } else {
+                base = 8;
+            }
+        } else {
+            base = 10;
+        }
+    } else if base == 16
+        && i + 2 < slice.len()
+        && slice[i] == b'0'
+        && matches!(slice[i + 1], b'x' | b'X')
+        && slice[i + 2].is_ascii_hexdigit()
+    {
+        i += 2;
+    }
+    let mut val = 0u64;
+    let mut any = false;
+    while i < slice.len() {
+        let ch = slice[i];
+        let d = match ch {
+            b'0'..=b'9' => (ch - b'0') as u32,
+            b'a'..=b'z' => (ch - b'a' + 10) as u32,
+            b'A'..=b'Z' => (ch - b'A' + 10) as u32,
+            _ => break,
+        };
+        if d >= base {
+            break;
+        }
+        any = true;
+        val = val.wrapping_mul(base as u64).wrapping_add(d as u64);
+        i += 1;
+    }
+    if !any {
+        return None;
+    }
+    Some((if neg { val.wrapping_neg() } else { val }, i))
+}
+
+unsafe fn arm64_cstr_bytes<'a>(p: *const u8) -> &'a [u8] {
+    if p.is_null() {
+        return &[];
+    }
+    let mut n = 0usize;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    std::slice::from_raw_parts(p, n)
+}
+
+unsafe fn arm64_write_scanned_int(dst: u64, val: u64, len_mod: Arm64ScanLen) {
+    if dst == 0 {
+        return;
+    }
+    match len_mod {
+        Arm64ScanLen::HalfHalf => ptr::write_unaligned(dst as *mut u8, val as u8),
+        Arm64ScanLen::Half => ptr::write_unaligned(dst as *mut u16, val as u16),
+        Arm64ScanLen::Default => ptr::write_unaligned(dst as *mut u32, val as u32),
+        Arm64ScanLen::Long | Arm64ScanLen::LongLong => ptr::write_unaligned(dst as *mut u64, val),
+    }
+}
+
+/// Darwin ARM64 `sscanf(str=X0, fmt=X1, ...)` thunk.
+/// Note: Darwin ARM64 passes variadic args on the guest stack (`[SP + 8*k]`).
+pub fn thunk_arm64_sscanf(st: &mut CpuState) {
+    let str_ptr = st.arm64_reg(0) as *const u8;
+    let fmt_ptr = st.arm64_reg(1) as *const u8;
+    if str_ptr.is_null() || fmt_ptr.is_null() {
+        st.set_arm64_reg(0, (-1i32) as i64 as u64);
+        return;
+    }
+    let input = unsafe { arm64_cstr_bytes(str_ptr) };
+    let fmt = unsafe { arm64_cstr_bytes(fmt_ptr) };
+    let sp = st.arm64_reg(31);
+    let mut va_idx = 0usize;
+    let next_va = |va_idx: &mut usize| -> u64 {
+        let idx = *va_idx;
+        *va_idx += 1;
+        if sp == 0 {
+            return 0;
+        }
+        unsafe { ((sp + (idx as u64) * 8) as *const u64).read_unaligned() }
+    };
+
+    let mut in_pos = 0usize;
+    let mut fmt_pos = 0usize;
+    let mut matched: i32 = 0;
+    let mut input_failure = false;
+
+    while fmt_pos < fmt.len() {
+        if is_c_space(fmt[fmt_pos]) {
+            while fmt_pos < fmt.len() && is_c_space(fmt[fmt_pos]) {
+                fmt_pos += 1;
+            }
+            while in_pos < input.len() && is_c_space(input[in_pos]) {
+                in_pos += 1;
+            }
+            continue;
+        }
+        if fmt[fmt_pos] != b'%' {
+            if in_pos < input.len() && input[in_pos] == fmt[fmt_pos] {
+                in_pos += 1;
+                fmt_pos += 1;
+                continue;
+            }
+            if in_pos >= input.len() {
+                input_failure = true;
+            }
+            break;
+        }
+        fmt_pos += 1;
+        if fmt_pos >= fmt.len() {
+            break;
+        }
+        if fmt[fmt_pos] == b'%' {
+            while in_pos < input.len() && is_c_space(input[in_pos]) {
+                in_pos += 1;
+            }
+            if in_pos < input.len() && input[in_pos] == b'%' {
+                in_pos += 1;
+                fmt_pos += 1;
+                continue;
+            }
+            if in_pos >= input.len() {
+                input_failure = true;
+            }
+            break;
+        }
+        let suppress = if fmt[fmt_pos] == b'*' {
+            fmt_pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut width_val = 0usize;
+        let mut has_width = false;
+        while fmt_pos < fmt.len() && fmt[fmt_pos].is_ascii_digit() {
+            has_width = true;
+            width_val = width_val
+                .saturating_mul(10)
+                .saturating_add((fmt[fmt_pos] - b'0') as usize);
+            fmt_pos += 1;
+        }
+        let max_width = if has_width && width_val > 0 {
+            Some(width_val)
+        } else {
+            None
+        };
+        let mut len_mod = Arm64ScanLen::Default;
+        if fmt_pos < fmt.len() {
+            match fmt[fmt_pos] {
+                b'h' => {
+                    fmt_pos += 1;
+                    if fmt_pos < fmt.len() && fmt[fmt_pos] == b'h' {
+                        fmt_pos += 1;
+                        len_mod = Arm64ScanLen::HalfHalf;
+                    } else {
+                        len_mod = Arm64ScanLen::Half;
+                    }
+                }
+                b'l' => {
+                    fmt_pos += 1;
+                    if fmt_pos < fmt.len() && fmt[fmt_pos] == b'l' {
+                        fmt_pos += 1;
+                        len_mod = Arm64ScanLen::LongLong;
+                    } else {
+                        len_mod = Arm64ScanLen::Long;
+                    }
+                }
+                b'z' => {
+                    fmt_pos += 1;
+                    len_mod = Arm64ScanLen::Long;
+                }
+                _ => {}
+            }
+        }
+        if fmt_pos >= fmt.len() {
+            break;
+        }
+        let spec = fmt[fmt_pos];
+        fmt_pos += 1;
+        if spec == b'n' {
+            if !suppress {
+                let dst = next_va(&mut va_idx);
+                unsafe { arm64_write_scanned_int(dst, in_pos as u64, len_mod) };
+            }
+            continue;
+        }
+        if spec != b'c' {
+            while in_pos < input.len() && is_c_space(input[in_pos]) {
+                in_pos += 1;
+            }
+        }
+        if in_pos >= input.len() {
+            input_failure = true;
+            break;
+        }
+        let limit = match max_width {
+            Some(w) => in_pos.saturating_add(w).min(input.len()),
+            None => input.len(),
+        };
+        let slice = &input[in_pos..limit];
+        match spec {
+            b'g' | b'G' | b'f' | b'F' | b'e' | b'E' => {
+                let Some((val, consumed)) = scan_f64_token(slice) else {
+                    break;
+                };
+                in_pos += consumed;
+                if !suppress {
+                    let dst = next_va(&mut va_idx);
+                    if dst != 0 {
+                        unsafe {
+                            if matches!(len_mod, Arm64ScanLen::Long | Arm64ScanLen::LongLong) {
+                                ptr::write_unaligned(dst as *mut f64, val);
+                            } else {
+                                ptr::write_unaligned(dst as *mut f32, val as f32);
+                            }
+                        }
+                    }
+                    matched += 1;
+                }
+            }
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
+                let base = match spec {
+                    b'd' | b'u' => 10,
+                    b'x' | b'X' => 16,
+                    b'o' => 8,
+                    _ => 0,
+                };
+                let Some((val, consumed)) = scan_int_token(slice, base) else {
+                    break;
+                };
+                in_pos += consumed;
+                if !suppress {
+                    let dst = next_va(&mut va_idx);
+                    unsafe { arm64_write_scanned_int(dst, val, len_mod) };
+                    matched += 1;
+                }
+            }
+            b's' => {
+                let mut n = 0usize;
+                while n < slice.len() && !is_c_space(slice[n]) {
+                    n += 1;
+                }
+                if n == 0 {
+                    break;
+                }
+                if !suppress {
+                    let dst = next_va(&mut va_idx) as *mut u8;
+                    if !dst.is_null() {
+                        unsafe {
+                            ptr::copy_nonoverlapping(slice.as_ptr(), dst, n);
+                            *dst.add(n) = 0;
+                        }
+                    }
+                    matched += 1;
+                }
+                in_pos += n;
+            }
+            b'c' => {
+                let want = max_width.unwrap_or(1);
+                let take = want.min(input.len() - in_pos);
+                if take == 0 {
+                    input_failure = true;
+                    break;
+                }
+                if !suppress {
+                    let dst = next_va(&mut va_idx) as *mut u8;
+                    if !dst.is_null() {
+                        unsafe {
+                            ptr::copy_nonoverlapping(input.as_ptr().add(in_pos), dst, take);
+                        }
+                    }
+                    matched += 1;
+                }
+                in_pos += take;
+            }
+            _ => break,
+        }
+    }
+
+    let ret = if matched == 0 && input_failure {
+        (-1i32) as i64 as u64
+    } else {
+        matched as i64 as u64
+    };
+    st.set_arm64_reg(0, ret);
+}
+
+pub fn thunk_arm64_ret0(st: &mut CpuState) {
+    st.set_arm64_reg(0, 0);
+}
+
+pub fn thunk_arm64_pthread_self(st: &mut CpuState) {
+    st.set_arm64_reg(0, 1);
+}
+
+/// Darwin `os_unfair_lock_trylock(lock=X0) -> bool`:
+/// Atomically transitions `0 -> 1` (locked); returns `1` on acquisition, `0` if already locked.
+pub fn thunk_arm64_os_unfair_lock_trylock(st: &mut CpuState) {
+    let p = st.arm64_reg(0) as *const std::sync::atomic::AtomicU32;
+    if p.is_null() {
+        st.set_arm64_reg(0, 0);
+        return;
+    }
+    let acquired = unsafe {
+        (*p).compare_exchange(0, 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+            .is_ok()
+    };
+    st.set_arm64_reg(0, acquired as u64);
+}
+
+/// Darwin `os_unfair_lock_lock(lock=X0)`: single-process cooperative spin-acquire.
+pub fn thunk_arm64_os_unfair_lock_lock(st: &mut CpuState) {
+    let p = st.arm64_reg(0) as *const std::sync::atomic::AtomicU32;
+    if p.is_null() {
+        return;
+    }
+    unsafe {
+        while (*p)
+            .compare_exchange_weak(0, 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Darwin `os_unfair_lock_unlock(lock=X0)`.
+pub fn thunk_arm64_os_unfair_lock_unlock(st: &mut CpuState) {
+    let p = st.arm64_reg(0) as *const std::sync::atomic::AtomicU32;
+    if !p.is_null() {
+        unsafe { (*p).store(0, AtomicOrdering::Release) };
+    }
+}
+
+/// Darwin `dispatch_once_f(predicate=X0, context=X1, function=X2)`:
+/// Atomic once-predicate fast path: if `*predicate == -1` (already initialized), returns
+/// immediately; otherwise atomically transitions `0 -> -1` for single-threaded bootstrap.
+/// (Full callback execution requires engine re-entry beyond stateless `NativeThunkFn`.)
+pub fn thunk_arm64_dispatch_once_f(st: &mut CpuState) {
+    let pred = st.arm64_reg(0) as *const AtomicI64;
+    if pred.is_null() {
+        return;
+    }
+    let cur = unsafe { (*pred).load(AtomicOrdering::Acquire) };
+    if cur == -1 {
+        return;
+    }
+    let _ = unsafe { (*pred).compare_exchange(0, -1, AtomicOrdering::AcqRel, AtomicOrdering::Acquire) };
+}
+
+/// Safe fast-path check for Darwin `dispatch_once(predicate=X0, block=X1)`:
+/// When `*predicate == -1` (already initialized), returns immediately.
+pub fn thunk_arm64_dispatch_once(st: &mut CpuState) {
+    thunk_arm64_dispatch_once_f(st);
+}
+
 // --- Lookup & Auto-Binding Registry ---
 
 const DARWIN_ARM64_THUNKS: &[(&str, NativeThunkFn)] = &[
@@ -586,6 +1133,12 @@ const DARWIN_ARM64_THUNKS: &[(&str, NativeThunkFn)] = &[
     ("__strncat_chk", thunk_arm64_strncat),
     ("strdup", thunk_arm64_strdup),
     ("strndup", thunk_arm64_strndup),
+    ("strlcpy", thunk_arm64_strlcpy),
+    ("strlcat", thunk_arm64_strlcat),
+    ("memmem", thunk_arm64_memmem),
+    ("tolower", thunk_arm64_tolower),
+    ("toupper", thunk_arm64_toupper),
+    ("sscanf", thunk_arm64_sscanf),
     ("malloc", thunk_arm64_malloc),
     ("calloc", thunk_arm64_calloc),
     ("realloc", thunk_arm64_realloc),
@@ -605,6 +1158,18 @@ const DARWIN_ARM64_THUNKS: &[(&str, NativeThunkFn)] = &[
     ("_exit", thunk_arm64_exit),
     ("abort", thunk_arm64_abort),
     ("__stack_chk_fail", thunk_arm64_abort),
+    ("pthread_self", thunk_arm64_pthread_self),
+    ("pthread_mutex_init", thunk_arm64_ret0),
+    ("pthread_mutex_destroy", thunk_arm64_ret0),
+    ("pthread_mutex_lock", thunk_arm64_ret0),
+    ("pthread_mutex_trylock", thunk_arm64_ret0),
+    ("pthread_mutex_unlock", thunk_arm64_ret0),
+    ("sched_yield", thunk_arm64_ret0),
+    ("os_unfair_lock_lock", thunk_arm64_os_unfair_lock_lock),
+    ("os_unfair_lock_trylock", thunk_arm64_os_unfair_lock_trylock),
+    ("os_unfair_lock_unlock", thunk_arm64_os_unfair_lock_unlock),
+    ("dispatch_once", thunk_arm64_dispatch_once),
+    ("dispatch_once_f", thunk_arm64_dispatch_once_f),
 ];
 
 /// Look up a built-in Darwin ARM64 thunk by symbol name (accepts both `_foo` and `foo`).
@@ -865,5 +1430,154 @@ mod tests {
         assert_eq!(st.arm64_reg(0), 7);
         assert_eq!(st.exit_reason, EXIT_HALT);
         assert_eq!(st.rip, SENTINEL_RETURN_VA);
+    }
+
+    #[test]
+    fn test_phase71_darwin_bsd_ctype_sscanf_and_sync_thunks() {
+        let mut st = CpuState::default();
+
+        // strlcpy (normal + truncation)
+        let mut dst = [0xCCu8; 8];
+        st.set_arm64_reg(0, dst.as_mut_ptr() as u64);
+        st.set_arm64_reg(1, b"hello\0".as_ptr() as u64);
+        st.set_arm64_reg(2, dst.len() as u64);
+        thunk_arm64_strlcpy(&mut st);
+        assert_eq!(st.arm64_reg(0), 5);
+        assert_eq!(&dst[..6], b"hello\0");
+
+        st.set_arm64_reg(0, dst.as_mut_ptr() as u64);
+        st.set_arm64_reg(1, b"0123456789\0".as_ptr() as u64);
+        st.set_arm64_reg(2, 5);
+        thunk_arm64_strlcpy(&mut st);
+        assert_eq!(st.arm64_reg(0), 10);
+        assert_eq!(&dst[..5], b"0123\0");
+
+        // strlcat (normal + truncation + dstsize == dlen)
+        let mut cbuf = [0u8; 10];
+        cbuf[..3].copy_from_slice(b"hi\0");
+        st.set_arm64_reg(0, cbuf.as_mut_ptr() as u64);
+        st.set_arm64_reg(1, b" there!\0".as_ptr() as u64);
+        st.set_arm64_reg(2, cbuf.len() as u64);
+        thunk_arm64_strlcat(&mut st);
+        assert_eq!(st.arm64_reg(0), 9);
+        assert_eq!(&cbuf[..10], b"hi there!\0");
+
+        st.set_arm64_reg(0, cbuf.as_mut_ptr() as u64);
+        st.set_arm64_reg(1, b" there!\0".as_ptr() as u64);
+        st.set_arm64_reg(2, 6);
+        thunk_arm64_strlcat(&mut st);
+        assert_eq!(st.arm64_reg(0), 13); // dstsize (6) + slen (7)
+
+        // memmem (found, missing, empty needle)
+        let big = b"\x00ab\x00cd\x01ef";
+        let needle = b"\x00cd\x01";
+        st.set_arm64_reg(0, big.as_ptr() as u64);
+        st.set_arm64_reg(1, big.len() as u64);
+        st.set_arm64_reg(2, needle.as_ptr() as u64);
+        st.set_arm64_reg(3, needle.len() as u64);
+        thunk_arm64_memmem(&mut st);
+        assert_eq!(st.arm64_reg(0), unsafe { big.as_ptr().add(3) } as u64);
+
+        st.set_arm64_reg(0, big.as_ptr() as u64);
+        st.set_arm64_reg(1, big.len() as u64);
+        st.set_arm64_reg(2, b"zzz".as_ptr() as u64);
+        st.set_arm64_reg(3, 3);
+        thunk_arm64_memmem(&mut st);
+        assert_eq!(st.arm64_reg(0), 0);
+
+        st.set_arm64_reg(0, big.as_ptr() as u64);
+        st.set_arm64_reg(1, big.len() as u64);
+        st.set_arm64_reg(3, 0);
+        thunk_arm64_memmem(&mut st);
+        assert_eq!(st.arm64_reg(0), big.as_ptr() as u64);
+
+        // tolower / toupper
+        for (inp, lo, hi) in [
+            (b'A' as i32, b'a' as i32, b'A' as i32),
+            (b'z' as i32, b'z' as i32, b'Z' as i32),
+            (b'7' as i32, b'7' as i32, b'7' as i32),
+            (-1i32, -1i32, -1i32),
+        ] {
+            st.set_arm64_reg(0, inp as i64 as u64);
+            thunk_arm64_tolower(&mut st);
+            assert_eq!(st.arm64_reg(0) as i32, lo);
+            st.set_arm64_reg(0, inp as i64 as u64);
+            thunk_arm64_toupper(&mut st);
+            assert_eq!(st.arm64_reg(0) as i32, hi);
+        }
+
+        // sscanf (Darwin ARM64 variadic args on guest stack [SP + 8*k])
+        let mut parsed_d = 0.0f64;
+        let mut parsed_i = 0i32;
+        let mut parsed_u = 0u32;
+        let mut parsed_s = [0u8; 16];
+        let vargs: [u64; 4] = [
+            (&mut parsed_d as *mut f64) as u64,
+            (&mut parsed_i as *mut i32) as u64,
+            (&mut parsed_u as *mut u32) as u64,
+            parsed_s.as_mut_ptr() as u64,
+        ];
+        st.set_arm64_reg(0, b"  -3.141592653589793 -42 0x2a ok!\0".as_ptr() as u64);
+        st.set_arm64_reg(1, b"%lg %d %x %2s\0".as_ptr() as u64);
+        st.set_arm64_reg(31, vargs.as_ptr() as u64);
+        thunk_arm64_sscanf(&mut st);
+        assert_eq!(st.arm64_reg(0) as i32, 4);
+        assert_eq!(parsed_d.to_bits(), (-3.141592653589793f64).to_bits());
+        assert_eq!(parsed_i, -42);
+        assert_eq!(parsed_u, 0x2a);
+        assert_eq!(&parsed_s[..3], b"ok\0");
+
+        // os_unfair_lock trylock/lock/unlock
+        let lock = std::sync::atomic::AtomicU32::new(0);
+        st.set_arm64_reg(0, (&lock as *const std::sync::atomic::AtomicU32) as u64);
+        thunk_arm64_os_unfair_lock_trylock(&mut st);
+        assert_eq!(st.arm64_reg(0), 1);
+        st.set_arm64_reg(0, (&lock as *const std::sync::atomic::AtomicU32) as u64);
+        thunk_arm64_os_unfair_lock_trylock(&mut st);
+        assert_eq!(st.arm64_reg(0), 0);
+        st.set_arm64_reg(0, (&lock as *const std::sync::atomic::AtomicU32) as u64);
+        thunk_arm64_os_unfair_lock_unlock(&mut st);
+        assert_eq!(lock.load(AtomicOrdering::Relaxed), 0);
+        st.set_arm64_reg(0, (&lock as *const std::sync::atomic::AtomicU32) as u64);
+        thunk_arm64_os_unfair_lock_lock(&mut st);
+        assert_eq!(lock.load(AtomicOrdering::Relaxed), 1);
+        st.set_arm64_reg(0, (&lock as *const std::sync::atomic::AtomicU32) as u64);
+        thunk_arm64_os_unfair_lock_unlock(&mut st);
+
+        // dispatch_once / dispatch_once_f
+        let pred = AtomicI64::new(0);
+        st.set_arm64_reg(0, (&pred as *const AtomicI64) as u64);
+        st.set_arm64_reg(1, 0);
+        thunk_arm64_dispatch_once(&mut st);
+        assert_eq!(pred.load(AtomicOrdering::Relaxed), -1);
+        thunk_arm64_dispatch_once_f(&mut st);
+        assert_eq!(pred.load(AtomicOrdering::Relaxed), -1);
+
+        // Lookup checks
+        for sym in [
+            "_strlcpy",
+            "_strlcat",
+            "_memmem",
+            "_tolower",
+            "_toupper",
+            "_sscanf",
+            "_bcmp",
+            "_bzero",
+            "_strndup",
+            "_mach_absolute_time",
+            "_os_unfair_lock_lock",
+            "_os_unfair_lock_trylock",
+            "_os_unfair_lock_unlock",
+            "_pthread_mutex_init",
+            "_pthread_mutex_lock",
+            "_pthread_mutex_trylock",
+            "_pthread_mutex_unlock",
+            "_pthread_mutex_destroy",
+            "_dispatch_once",
+            "_dispatch_once_f",
+        ] {
+            assert!(lookup_darwin_arm64_thunk(sym).is_some(), "missing {sym}");
+        }
+        assert!(darwin_arm64_thunk_count() >= 60);
     }
 }
