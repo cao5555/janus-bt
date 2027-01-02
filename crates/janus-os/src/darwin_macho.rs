@@ -546,8 +546,13 @@ pub fn run_macho_arm64(mapped: &MappedMachO, config: EngineConfig) -> Result<u64
     #[cfg(target_arch = "x86_64")]
     {
         let mut rt = X86_64Runtime::new(config, X86HostAbi::host_default())?;
+        rt.enable_inline_thunks = true;
         janus_thunk::darwin_arm64::bind_darwin_stubs_to_x64_runtime(&mapped_stubs, &mut rt);
+        rt.seed_arm64_thunk_trampolines_in_ibc();
         rt.run_arm64_native(mapped.image(), mapped.guest_base, &mut arm_st)?;
+        if arm_st.exit_reason == janus_core::state::EXIT_HALT {
+            return Err("guest called exit / abort / __stack_chk_fail".to_string());
+        }
         Ok(arm_st.arm64_reg(0))
     }
 
@@ -1059,5 +1064,152 @@ mod tests {
         let rc = run_macho_arm64(&mapped, EngineConfig::default())
             .expect("synthetic run_macho_arm64 failed");
         assert_eq!(rc, 42);
+    }
+
+    fn build_synthetic_macho64_with_darwin_stubs() -> Vec<u8> {
+        // Layout inside 4096B __TEXT (vmaddr=0x1_0000_0000):
+        //   0x000: mach_header_64 (32B, 4 load commands: LC_SEGMENT_64+1sect, LC_MAIN, LC_SYMTAB, LC_DYSYMTAB)
+        //   0x200: __text entry (calls _malloc, _memcpy, _strlcpy, _strlen, _free via __stubs -> returns 42)
+        //   0x300: __stubs (5 x 12B = 60B)
+        //   0x400: "Hello, Mach-O!\0"
+        //   0x600: nlist_64[5] (80B)
+        //   0x680: strtab
+        //   0x700: indirectsymtab[5] (20B)
+        let mut buf = vec![0u8; 4096];
+        let seg_cmdsize = 72u32 + 80u32; // LC_SEGMENT_64 + 1 section_64 (__stubs)
+        let sizeofcmds = seg_cmdsize + 24 + 24 + 80;
+
+        // mach_header_64
+        buf[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        buf[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+        buf[8..12].copy_from_slice(&0u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&4u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&sizeofcmds.to_le_bytes());
+
+        // Cmd 1: LC_SEGMENT_64 (__TEXT) @ 32
+        let mut off = 32usize;
+        buf[off..off + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&seg_cmdsize.to_le_bytes());
+        buf[off + 8..off + 14].copy_from_slice(b"__TEXT");
+        buf[off + 24..off + 32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        buf[off + 32..off + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[off + 40..off + 48].copy_from_slice(&0u64.to_le_bytes());
+        buf[off + 48..off + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[off + 64..off + 68].copy_from_slice(&1u32.to_le_bytes()); // nsects = 1
+
+        // Section 0: __TEXT,__stubs @ 0x300, size=60 (5 * 12B), reserved1=0, reserved2=12
+        let so = off + 72;
+        buf[so..so + 7].copy_from_slice(b"__stubs");
+        buf[so + 16..so + 22].copy_from_slice(b"__TEXT");
+        buf[so + 32..so + 40].copy_from_slice(&0x1_0000_0300u64.to_le_bytes());
+        buf[so + 40..so + 48].copy_from_slice(&60u64.to_le_bytes());
+        buf[so + 48..so + 52].copy_from_slice(&0x300u32.to_le_bytes());
+        buf[so + 64..so + 68].copy_from_slice(&S_SYMBOL_STUBS.to_le_bytes());
+        buf[so + 68..so + 72].copy_from_slice(&0u32.to_le_bytes()); // reserved1 (indirect sym index)
+        buf[so + 72..so + 76].copy_from_slice(&12u32.to_le_bytes()); // reserved2 (stub stride)
+        off += seg_cmdsize as usize;
+
+        // Cmd 2: LC_MAIN @ entryoff = 0x200
+        buf[off..off + 4].copy_from_slice(&LC_MAIN.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&24u32.to_le_bytes());
+        buf[off + 8..off + 16].copy_from_slice(&0x200u64.to_le_bytes());
+        off += 24;
+
+        // Build strtab & nlist_64 for _malloc, _memcpy, _strlcpy, _strlen, _free
+        let names = ["_malloc", "_memcpy", "_strlcpy", "_strlen", "_free"];
+        let mut strtab = vec![0u8];
+        let symoff = 0x600usize;
+        let stroff = 0x680usize;
+        for (i, name) in names.iter().enumerate() {
+            let strx = strtab.len() as u32;
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+            let no = symoff + i * 16;
+            buf[no..no + 4].copy_from_slice(&strx.to_le_bytes());
+            buf[no + 4] = 0x01; // N_EXT | N_UNDF
+        }
+        buf[stroff..stroff + strtab.len()].copy_from_slice(&strtab);
+
+        // Indirect symbol table @ 0x700 -> [0, 1, 2, 3, 4]
+        let indoff = 0x700usize;
+        for i in 0..5u32 {
+            let io = indoff + (i as usize) * 4;
+            buf[io..io + 4].copy_from_slice(&i.to_le_bytes());
+        }
+
+        // Cmd 3: LC_SYMTAB
+        buf[off..off + 4].copy_from_slice(&LC_SYMTAB.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&24u32.to_le_bytes());
+        buf[off + 8..off + 12].copy_from_slice(&(symoff as u32).to_le_bytes());
+        buf[off + 12..off + 16].copy_from_slice(&5u32.to_le_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&(stroff as u32).to_le_bytes());
+        buf[off + 20..off + 24].copy_from_slice(&(strtab.len() as u32).to_le_bytes());
+        off += 24;
+
+        // Cmd 4: LC_DYSYMTAB (80B)
+        buf[off..off + 4].copy_from_slice(&LC_DYSYMTAB.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&80u32.to_le_bytes());
+        buf[off + 56..off + 60].copy_from_slice(&(indoff as u32).to_le_bytes());
+        buf[off + 60..off + 64].copy_from_slice(&5u32.to_le_bytes());
+
+        // Entry function @ 0x200 (assembled with llvm-mc):
+        //   buf1 = malloc(64); memcpy(buf1, "Hello, Mach-O!", 15);
+        //   buf2 = malloc(64); n1 = strlcpy(buf2, buf1, 64); n2 = strlen(buf2);
+        //   free(buf2); free(buf1); return n1 + n2 + 14;  // 14 + 14 + 14 = 42
+        // Note: `buf1` and `buf2` live in callee-saved x19/x20/x21 across thunk calls.
+        let entry: [u32; 25] = [
+            0xA9BE_7BFD, // stp x29, x30, [sp, #-32]!
+            0x9100_03FD, // mov x29, sp
+            0xD280_0800, // mov x0, #64
+            0x9400_003D, // bl _malloc (0x300)
+            0xAA00_03F3, // mov x19, x0
+            0x1000_0F61, // adr x1, msg (0x400)
+            0xD280_01E2, // mov x2, #15
+            0x9400_003C, // bl _memcpy (0x30C)
+            0xD280_0800, // mov x0, #64
+            0x9400_0037, // bl _malloc (0x300)
+            0xAA00_03F4, // mov x20, x0
+            0xAA13_03E1, // mov x1, x19
+            0xD280_0802, // mov x2, #64
+            0x9400_0039, // bl _strlcpy (0x318)
+            0xAA00_03F5, // mov x21, x0
+            0xAA14_03E0, // mov x0, x20
+            0x9400_0039, // bl _strlen (0x324)
+            0x8B00_02B5, // add x21, x21, x0
+            0xAA14_03E0, // mov x0, x20
+            0x9400_0039, // bl _free (0x330)
+            0xAA13_03E0, // mov x0, x19
+            0x9400_0037, // bl _free (0x330)
+            0x9100_3AA0, // add x0, x21, #14
+            0xA8C2_7BFD, // ldp x29, x30, [sp], #32
+            0xD65F_03C0, // ret
+        ];
+        for (i, w) in entry.iter().enumerate() {
+            buf[0x200 + i * 4..0x200 + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Stub bodies @ 0x300 (never executed; intercepted by Darwin thunks)
+        for i in 0..5usize {
+            let s = 0x300 + i * 12;
+            buf[s..s + 4].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+            buf[s + 4..s + 8].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+            buf[s + 8..s + 12].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+        }
+        let msg = b"Hello, Mach-O!\0";
+        buf[0x400..0x400 + msg.len()].copy_from_slice(msg);
+        buf
+    }
+
+    #[test]
+    fn test_run_macho_arm64_with_darwin_thunks_cross_os() {
+        let raw = build_synthetic_macho64_with_darwin_stubs();
+        let mapped = MappedMachO::from_bytes(&raw).expect("map synthetic Mach-O with stubs");
+        let stubs = mapped.mapped_stubs();
+        assert_eq!(stubs.len(), 5, "expected 5 parsed __stubs entries");
+        for name in ["_malloc", "_memcpy", "_strlcpy", "_strlen", "_free"] {
+            assert!(stubs.contains_key(name), "missing stub {name}");
+        }
+        let rc = run_macho_arm64(&mapped, EngineConfig::default())
+            .expect("run_macho_arm64 with Darwin thunks failed");
+        assert_eq!(rc, 42, "expected 14 (strlcpy) + 14 (strlen) + 14 = 42");
     }
 }

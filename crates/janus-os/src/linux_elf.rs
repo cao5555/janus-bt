@@ -15,6 +15,14 @@ const ELFCLASS64: u8 = 2;
 const EM_386: u16 = 3;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
+const PT_TLS: u32 = 7;
+
+#[derive(Debug, Clone)]
+pub struct ElfTls {
+    pub memsz: u64,
+    pub align: u64,
+    pub data: Vec<u8>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ElfSegment {
@@ -54,6 +62,7 @@ pub struct LoadedElf {
     pub symbols: Vec<ElfSymbol>,
     pub relocs: Vec<ElfReloc>,
     pub plt_ranges: Vec<(u64, u64)>,
+    pub tls: Option<ElfTls>,
 }
 
 /// Contiguous guest memory image buffer preferring a deterministic base VA (`0x3_0000_0000`)
@@ -164,8 +173,10 @@ pub struct MappedElf {
     pub guest_base: u64,
     pub image: MappedGuestBuf,
     pub stack: Vec<u8>,
+    pub tls_block: Vec<u8>,
     pub initial_rsp: u64,
     pub initial_rip: u64,
+    pub initial_fs_base: u64,
     pub import_stubs: Vec<(String, u64)>,
     pub relocs_applied: usize,
 }
@@ -318,13 +329,40 @@ impl MappedElf {
         }
         let initial_rsp = stack.as_ptr() as u64 + sp_off as u64;
         let initial_rip = guest_base + (elf.entry_va - min_va);
+        let (tls_block, initial_fs_base) = if let Some(tls) = &elf.tls {
+            if elf.arch == GuestArch::X86_64 && tls.memsz > 0 {
+                // x86_64 Variant-II TLS: .tdata/.tbss live at [tcb - tls_size, tcb),
+                // and *(u64*)tcb == tcb (self-pointer for %fs:0).
+                let align = (tls.align as usize).max(16).next_power_of_two();
+                let memsz = tls.memsz as usize;
+                let tls_size = (memsz + align - 1) & !(align - 1);
+                let mut buf = vec![0u8; tls_size + 64 + align];
+                let base = buf.as_ptr() as usize;
+                let min_tcb = base + tls_size;
+                let tcb_addr = (min_tcb + align - 1) & !(align - 1);
+                let tcb_off = tcb_addr - base;
+                let copy_len = tls.data.len().min(memsz);
+                if copy_len > 0 {
+                    let start = tcb_off - tls_size;
+                    buf[start..start + copy_len].copy_from_slice(&tls.data[..copy_len]);
+                }
+                buf[tcb_off..tcb_off + 8].copy_from_slice(&(tcb_addr as u64).to_le_bytes());
+                (buf, tcb_addr as u64)
+            } else {
+                (Vec::new(), 0)
+            }
+        } else {
+            (Vec::new(), 0)
+        };
         Ok(Self {
             elf,
             guest_base,
             image,
             stack,
+            tls_block,
             initial_rsp,
             initial_rip,
+            initial_fs_base,
             import_stubs,
             relocs_applied,
         })
@@ -377,12 +415,33 @@ fn parse_elf64(data: &[u8]) -> Result<LoadedElf, String> {
     let phnum = u16::from_le_bytes(data[56..58].try_into().unwrap()) as usize;
 
     let mut segments = Vec::new();
+    let mut tls: Option<ElfTls> = None;
     for i in 0..phnum {
         let off = phoff + i * phentsize;
         if off + 56 > data.len() {
             break;
         }
         let p_type = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        if p_type == PT_TLS {
+            let p_offset = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap()) as usize;
+            let p_filesz = u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap()) as usize;
+            let p_memsz = u64::from_le_bytes(data[off + 40..off + 48].try_into().unwrap());
+            let p_align = u64::from_le_bytes(data[off + 48..off + 56].try_into().unwrap()).max(1);
+            if p_filesz > 0 && p_offset.checked_add(p_filesz).is_none_or(|e| e > data.len()) {
+                return Err("ELF64 PT_TLS out of bounds".to_string());
+            }
+            let tls_data = if p_filesz > 0 {
+                data[p_offset..p_offset + p_filesz].to_vec()
+            } else {
+                Vec::new()
+            };
+            tls = Some(ElfTls {
+                memsz: p_memsz,
+                align: p_align,
+                data: tls_data,
+            });
+            continue;
+        }
         if p_type != PT_LOAD {
             continue;
         }
@@ -406,7 +465,7 @@ fn parse_elf64(data: &[u8]) -> Result<LoadedElf, String> {
     let symbols = parse_elf64_symbols(data);
     let relocs = parse_elf64_relocs(data);
     let plt_ranges = parse_elf64_plt_ranges(data);
-    build_loaded(GuestArch::X86_64, entry_va, segments, symbols, relocs, plt_ranges)
+    build_loaded(GuestArch::X86_64, entry_va, segments, symbols, relocs, plt_ranges, tls)
 }
 
 fn parse_elf64_plt_ranges(data: &[u8]) -> Vec<(u64, u64)> {
@@ -729,7 +788,7 @@ fn parse_elf32(data: &[u8]) -> Result<LoadedElf, String> {
         });
     }
     let symbols = parse_elf32_symbols(data);
-    build_loaded(GuestArch::I386, entry_va, segments, symbols, Vec::new(), Vec::new())
+    build_loaded(GuestArch::I386, entry_va, segments, symbols, Vec::new(), Vec::new(), None)
 }
 
 fn build_loaded(
@@ -739,6 +798,7 @@ fn build_loaded(
     symbols: Vec<ElfSymbol>,
     relocs: Vec<ElfReloc>,
     plt_ranges: Vec<(u64, u64)>,
+    tls: Option<ElfTls>,
 ) -> Result<LoadedElf, String> {
     if segments.is_empty() {
         return Err("ELF has no PT_LOAD segments".to_string());
@@ -756,6 +816,7 @@ fn build_loaded(
         symbols,
         relocs,
         plt_ranges,
+        tls,
     })
 }
 
@@ -1722,5 +1783,60 @@ mod tests {
         let syms = mapped.all_thunk_symbols();
         assert!(syms.iter().any(|(n, va)| n == "malloc" && *va == malloc_data_ptr));
         assert!(syms.iter().any(|(n, va)| n == "free" && *va == free_data_ptr));
+    }
+
+    #[test]
+    fn initializes_x86_64_variant2_pt_tls_and_fs_base() {
+        // ELF64 with 2 program headers: PT_LOAD (code) + PT_TLS (8B .tdata + 24B .tbss = 32B, align=16)
+        let tdata = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let payload = [0xC3u8; 8];
+        let code_off = 64 + 56 * 2;
+        let tdata_off = code_off + payload.len();
+        let mut buf = vec![0u8; tdata_off + tdata.len()];
+        buf[0..4].copy_from_slice(ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        // PH 0: PT_LOAD
+        let ph0 = 64;
+        buf[ph0..ph0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[ph0 + 8..ph0 + 16].copy_from_slice(&(code_off as u64).to_le_bytes());
+        buf[ph0 + 16..ph0 + 24].copy_from_slice(&0x400000u64.to_le_bytes());
+        buf[ph0 + 32..ph0 + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf[ph0 + 40..ph0 + 48].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        // PH 1: PT_TLS (filesz=8, memsz=32, align=16)
+        let ph1 = 64 + 56;
+        buf[ph1..ph1 + 4].copy_from_slice(&PT_TLS.to_le_bytes());
+        buf[ph1 + 8..ph1 + 16].copy_from_slice(&(tdata_off as u64).to_le_bytes());
+        buf[ph1 + 32..ph1 + 40].copy_from_slice(&(tdata.len() as u64).to_le_bytes());
+        buf[ph1 + 40..ph1 + 48].copy_from_slice(&32u64.to_le_bytes());
+        buf[ph1 + 48..ph1 + 56].copy_from_slice(&16u64.to_le_bytes());
+        buf[code_off..code_off + payload.len()].copy_from_slice(&payload);
+        buf[tdata_off..tdata_off + tdata.len()].copy_from_slice(&tdata);
+
+        let mapped = MappedElf::from_bytes(&buf).expect("map elf with PT_TLS");
+        let tls = mapped.elf.tls.as_ref().expect("PT_TLS parsed");
+        assert_eq!(tls.memsz, 32);
+        assert_eq!(tls.align, 16);
+        assert_eq!(tls.data, tdata);
+
+        let tcb = mapped.initial_fs_base;
+        assert_ne!(tcb, 0);
+        assert_eq!(tcb & 15, 0, "TCB must be 16-byte aligned");
+        unsafe {
+            // Self-pointer at %fs:0
+            assert_eq!((tcb as *const u64).read(), tcb);
+            // .tdata at tcb - 32
+            let got_tdata = std::slice::from_raw_parts((tcb - 32) as *const u8, 8);
+            assert_eq!(got_tdata, &tdata);
+            // .tbss at tcb - 24 .. tcb is zeroed
+            let got_tbss = std::slice::from_raw_parts((tcb - 24) as *const u8, 24);
+            assert!(got_tbss.iter().all(|&b| b == 0));
+        }
     }
 }

@@ -741,6 +741,11 @@ pub enum IrInst {
         dst: u8,
         bytes: u8,
     },
+    /// Byte shift left of 128-bit XMM register (x86_64 `PSLLDQ`).
+    XmmShiftBytesLeft {
+        dst: u8,
+        bytes: u8,
+    },
     /// Packed 16× unsigned byte maximum (x86_64 `PMAXUB`, ARM64 `UMAX.16B`).
     XmmUmaxB {
         dst: u8,
@@ -765,6 +770,63 @@ pub enum IrInst {
         dst: u8,
         src: XmmSrc,
         high_unsigned: bool,
+    },
+    /// Signed 16-bit multiply-add adjacent pairs into 32-bit lanes (`PMADDWD`).
+    XmmPmaddwd {
+        dst: u8,
+        src: XmmSrc,
+    },
+    /// Signed saturating pack of i32 lanes into i16 lanes (`PACKSSDW`).
+    XmmPackSsDw {
+        dst: u8,
+        src: XmmSrc,
+    },
+    /// Signed high 16-bit multiply (`PMULHW`).
+    XmmPmulhw {
+        dst: u8,
+        src: XmmSrc,
+    },
+    /// Insert 16-bit lane from GPR or memory into XMM (`PINSRW`).
+    XmmPinsrw {
+        dst: u8,
+        src: Operand,
+        imm8: u8,
+    },
+    /// Extract 16-bit lane from XMM to GPR, zero-extended (`PEXTRW`).
+    XmmPextrw {
+        dst_gpr: u8,
+        src_xmm: u8,
+        imm8: u8,
+    },
+    /// Shuffle single-precision FP lanes from `dst` (low 2) and `src` (high 2) (`SHUFPS`).
+    XmmShufps {
+        dst: u8,
+        src: XmmSrc,
+        imm8: u8,
+    },
+    /// Truncating packed f32 -> signed i32 conversion (`CVTTPS2DQ`).
+    XmmCvttps2dq {
+        dst: u8,
+        src: XmmSrc,
+    },
+    /// Packed FP min/max with exact x86 NaN/±0.0 semantics (`MAXPS`/`MINPS`/`MAXPD`/`MINPD`).
+    XmmFpMinMaxP {
+        dst: u8,
+        src: XmmSrc,
+        elem: SimdElem,
+        is_max: bool,
+    },
+    /// Memory-destination `SETcc m8`.
+    SetCcMem {
+        cc: CondCode,
+        dst_mem: MemAddr,
+    },
+    /// Memory-destination `ROL`/`ROR` supporting B8/B16/B32/B64.
+    RotateMem {
+        dst_mem: MemAddr,
+        count: Operand,
+        width: Width,
+        left: bool,
     },
     XmmPshufw {
         dst: u8,

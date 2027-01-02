@@ -574,8 +574,13 @@ impl X86Frontend {
                 }
 
                 if let Some(cc) = setcc_to_cc(m) {
-                    let dst = reg_index(inst.op_register(0))?;
-                    insts.push(IrInst::SetCc { cc, dst });
+                    if inst.op_kind(0) == OpKind::Memory {
+                        let dst_mem = extract_mem_addr(inst)?;
+                        insts.push(IrInst::SetCcMem { cc, dst_mem });
+                    } else {
+                        let dst = reg_index(inst.op_register(0))?;
+                        insts.push(IrInst::SetCc { cc, dst });
+                    }
                     va = next_va;
                     if let Some(&next_bb) = va_to_id.get(&va) {
                         term = Terminator::Branch { target: next_bb };
@@ -1058,15 +1063,27 @@ impl X86Frontend {
                         });
                     }
                     Mnemonic::Rol | Mnemonic::Ror => {
-                        let dst = reg_index(inst.op_register(0))?;
-                        let width = reg_width(inst.op_register(0));
-                        let count = extract_operand(inst, 1, width)?;
-                        insts.push(IrInst::Rotate {
-                            dst,
-                            count,
-                            width,
-                            left: m == Mnemonic::Rol,
-                        });
+                        if inst.op_kind(0) == OpKind::Memory {
+                            let width = mem_width(inst);
+                            let dst_mem = extract_mem_addr(inst)?;
+                            let count = extract_operand(inst, 1, width)?;
+                            insts.push(IrInst::RotateMem {
+                                dst_mem,
+                                count,
+                                width,
+                                left: m == Mnemonic::Rol,
+                            });
+                        } else {
+                            let dst = reg_index(inst.op_register(0))?;
+                            let width = reg_width(inst.op_register(0));
+                            let count = extract_operand(inst, 1, width)?;
+                            insts.push(IrInst::Rotate {
+                                dst,
+                                count,
+                                width,
+                                left: m == Mnemonic::Rol,
+                            });
+                        }
                     }
                     // --- SSE / SSE2 scalar FP & 128-bit SIMD ---
                     Mnemonic::Movsd if inst.op_kind(0) == OpKind::MemoryESDI => {
@@ -1212,6 +1229,16 @@ impl X86Frontend {
                             return Err(format!("unsupported non-immediate Psrldq at 0x{va:x}"));
                         }
                     }
+                    Mnemonic::Pslldq => {
+                        if inst.op_kind(1) == OpKind::Immediate8 {
+                            insts.push(IrInst::XmmShiftBytesLeft {
+                                dst: xmm_index(inst.op_register(0))?,
+                                bytes: inst.immediate8(),
+                            });
+                        } else {
+                            return Err(format!("unsupported non-immediate Pslldq at 0x{va:x}"));
+                        }
+                    }
                     Mnemonic::Pmaxub => insts.push(IrInst::XmmUmaxB {
                         dst: xmm_index(inst.op_register(0))?,
                         src: extract_xmm_src(inst, 1)?,
@@ -1292,6 +1319,60 @@ impl X86Frontend {
                         dst: xmm_index(inst.op_register(0))?,
                         src: extract_xmm_src(inst, 1)?,
                         high_unsigned: true,
+                    }),
+                    Mnemonic::Pmulhw => insts.push(IrInst::XmmPmulhw {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                    }),
+                    Mnemonic::Pmaddwd => insts.push(IrInst::XmmPmaddwd {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                    }),
+                    Mnemonic::Packssdw => insts.push(IrInst::XmmPackSsDw {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                    }),
+                    Mnemonic::Pinsrw => insts.push(IrInst::XmmPinsrw {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_operand_or_mem(inst, 1, Width::B16)?,
+                        imm8: inst.immediate8(),
+                    }),
+                    Mnemonic::Pextrw => {
+                        if inst.op_kind(0) == OpKind::Memory {
+                            insts.push(IrInst::XmmStoreLaneMem {
+                                addr: extract_mem_addr(inst)?,
+                                src: xmm_index(inst.op_register(1))?,
+                                lane: inst.immediate8() & 7,
+                                elem: SimdElem::I16,
+                            });
+                        } else {
+                            insts.push(IrInst::XmmPextrw {
+                                dst_gpr: reg_index(inst.op_register(0))?,
+                                src_xmm: xmm_index(inst.op_register(1))?,
+                                imm8: inst.immediate8(),
+                            });
+                        }
+                    }
+                    Mnemonic::Shufps => insts.push(IrInst::XmmShufps {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                        imm8: inst.immediate8(),
+                    }),
+                    Mnemonic::Cvttps2dq => insts.push(IrInst::XmmCvttps2dq {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                    }),
+                    Mnemonic::Maxps => insts.push(IrInst::XmmFpMinMaxP {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                        elem: SimdElem::F32,
+                        is_max: true,
+                    }),
+                    Mnemonic::Minps => insts.push(IrInst::XmmFpMinMaxP {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                        elem: SimdElem::F32,
+                        is_max: false,
                     }),
                     Mnemonic::Pshuflw => insts.push(IrInst::XmmPshufw {
                         dst: xmm_index(inst.op_register(0))?,

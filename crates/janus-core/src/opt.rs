@@ -461,7 +461,7 @@ fn unary_perm_table(inst: &IrInst) -> Option<(u8, u8, [u8; 16])> {
 }
 
 /// Returns `(read_mask, write_mask, full128_overwrite_mask, is_barrier)` over guest XMM0..15.
-fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
+pub(crate) fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
     let xb = |r: u8| if r < 16 { 1u16 << r } else { 0 };
     let xsrc_r = |s: XmmSrc| match s {
         XmmSrc::Reg(r) => xb(r),
@@ -492,6 +492,8 @@ fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
         | IrInst::TestMem { .. }
         | IrInst::CMov { .. }
         | IrInst::SetCc { .. }
+        | IrInst::SetCcMem { .. }
+        | IrInst::RotateMem { .. }
         | IrInst::Push { .. }
         | IrInst::Pop { .. }
         | IrInst::Xchg { .. }
@@ -531,6 +533,11 @@ fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
         }
         IrInst::XmmStore { src, .. } => (xb(src), 0, 0, false),
         IrInst::XmmFpBin { dst, src, .. } => (xb(dst) | xsrc_r(src), xb(dst), 0, false),
+        IrInst::XmmBit {
+            op: SimdBitOp::Xor,
+            dst,
+            src: XmmSrc::Reg(s),
+        } if dst == s => (0, xb(dst), xb(dst), false),
         IrInst::XmmIntBin { dst, src, .. }
         | IrInst::XmmBit { dst, src, .. }
         | IrInst::XmmCmpEq { dst, src, .. }
@@ -539,8 +546,16 @@ fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
         | IrInst::XmmUnpack { dst, src, .. }
         | IrInst::XmmPackUsWb { dst, src }
         | IrInst::XmmMulW { dst, src, .. }
+        | IrInst::XmmPmaddwd { dst, src }
+        | IrInst::XmmPackSsDw { dst, src }
+        | IrInst::XmmPmulhw { dst, src }
+        | IrInst::XmmShufps { dst, src, .. }
+        | IrInst::XmmFpMinMaxP { dst, src, .. }
         | IrInst::XmmUmaxB { dst, src }
         | IrInst::XmmMulUdq { dst, src } => (xb(dst) | xsrc_r(src), xb(dst), 0, false),
+        IrInst::XmmPinsrw { dst, .. } => (xb(dst), xb(dst), 0, false),
+        IrInst::XmmPextrw { src_xmm, .. } => (xb(src_xmm), 0, 0, false),
+        IrInst::XmmCvttps2dq { dst, src } => (xsrc_r(src), xb(dst), xb(dst), false),
         IrInst::XmmSqrt { dst, src, elem } => {
             if matches!(elem, SimdElem::F32 | SimdElem::F64) {
                 (xsrc_r(src), xb(dst), xb(dst), false)
@@ -564,7 +579,9 @@ fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
             (xb(lhs) | xb(rhs), xb(dst), if packed { xb(dst) } else { 0 }, false)
         }
         IrInst::XmmCmp { lhs, rhs, .. } => (xb(lhs) | xsrc_r(rhs), 0, 0, false),
-        IrInst::XmmShiftImm { dst, .. } | IrInst::XmmShiftBytesRight { dst, .. } => {
+        IrInst::XmmShiftImm { dst, .. }
+        | IrInst::XmmShiftBytesRight { dst, .. }
+        | IrInst::XmmShiftBytesLeft { dst, .. } => {
             (xb(dst), xb(dst), 0, false)
         }
         IrInst::XmmShiftReg { dst, count, .. } => {
@@ -1824,6 +1841,12 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::XmmPackUsWb { src, .. }
         | IrInst::XmmShiftReg { count: src, .. }
         | IrInst::XmmMulW { src, .. }
+        | IrInst::XmmPmaddwd { src, .. }
+        | IrInst::XmmPackSsDw { src, .. }
+        | IrInst::XmmPmulhw { src, .. }
+        | IrInst::XmmShufps { src, .. }
+        | IrInst::XmmCvttps2dq { src, .. }
+        | IrInst::XmmFpMinMaxP { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
         | IrInst::XmmCvtI32ToF64 { src, .. }
@@ -1872,6 +1895,7 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::XmmTbl { .. }
         | IrInst::XmmShiftImm { .. }
         | IrInst::XmmShiftBytesRight { .. }
+        | IrInst::XmmShiftBytesLeft { .. }
         | IrInst::XmmPackF64 { .. }
         | IrInst::XmmExtractF64Hi { .. }
         | IrInst::XmmPairAddF64 { .. }
@@ -1940,6 +1964,12 @@ fn shift_inst_mem_addrs(inst: &IrInst, ivs: &[(u8, u64)]) -> Option<IrInst> {
         | IrInst::XmmPackUsWb { src, .. }
         | IrInst::XmmShiftReg { count: src, .. }
         | IrInst::XmmMulW { src, .. }
+        | IrInst::XmmPmaddwd { src, .. }
+        | IrInst::XmmPackSsDw { src, .. }
+        | IrInst::XmmPmulhw { src, .. }
+        | IrInst::XmmShufps { src, .. }
+        | IrInst::XmmCvttps2dq { src, .. }
+        | IrInst::XmmFpMinMaxP { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
         | IrInst::XmmCvtI32ToF64 { src, .. }
@@ -2547,6 +2577,12 @@ fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
         | IrInst::XmmPackUsWb { src, .. }
         | IrInst::XmmShiftReg { count: src, .. }
         | IrInst::XmmMulW { src, .. }
+        | IrInst::XmmPmaddwd { src, .. }
+        | IrInst::XmmPackSsDw { src, .. }
+        | IrInst::XmmPmulhw { src, .. }
+        | IrInst::XmmShufps { src, .. }
+        | IrInst::XmmCvttps2dq { src, .. }
+        | IrInst::XmmFpMinMaxP { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
         | IrInst::XmmCvtI32ToF64 { src, .. }
@@ -2564,6 +2600,7 @@ fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
         | IrInst::XmmConst { .. }
         | IrInst::XmmShiftImm { .. }
         | IrInst::XmmShiftBytesRight { .. }
+        | IrInst::XmmShiftBytesLeft { .. }
         | IrInst::XmmPermBytes { .. }
         | IrInst::XmmPackF64 { .. }
         | IrInst::XmmExtractF64Hi { .. }
@@ -2727,6 +2764,8 @@ fn compute_flags_live_in(region: &IrRegion) -> Vec<bool> {
                 match inst {
                     IrInst::CMov { .. }
                     | IrInst::SetCc { .. }
+        | IrInst::SetCcMem { .. }
+        | IrInst::RotateMem { .. }
                     | IrInst::CondSelect { .. }
                     | IrInst::CondCmp { .. } => out = true,
                     IrInst::Cmp { .. }
@@ -2795,6 +2834,8 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             match inst {
                 IrInst::CMov { .. }
                 | IrInst::SetCc { .. }
+        | IrInst::SetCcMem { .. }
+        | IrInst::RotateMem { .. }
                 | IrInst::CondSelect { .. }
                 | IrInst::CondCmp { .. } => {
                     live = true;

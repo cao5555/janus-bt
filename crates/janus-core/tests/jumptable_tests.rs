@@ -1551,3 +1551,516 @@ fn test_phase71_shift_live_flags_exact() {
         assert_eq!(st.regs[REG_RAX as usize], exp_zf, "shrq {cl}, {rdi:#x} setz");
     }
 }
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_phase72_fast_pshufd_patterns_execute_exact() {
+    use janus_core::runtime::{EngineConfig, ExecutionEngine};
+    use janus_core::state::CpuState;
+
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let lanes: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+    let pack = |l: [u32; 4]| -> [u64; 2] {
+        [
+            (l[0] as u64) | ((l[1] as u64) << 32),
+            (l[2] as u64) | ((l[3] as u64) << 32),
+        ]
+    };
+    let ref_shuf = |imm: u8| -> [u64; 2] {
+        pack([
+            lanes[(imm & 3) as usize],
+            lanes[((imm >> 2) & 3) as usize],
+            lanes[((imm >> 4) & 3) as usize],
+            lanes[((imm >> 6) & 3) as usize],
+        ])
+    };
+    let masks: [u8; 12] = [
+        0xF5, 0xA0, 0xB1, 0x50, 0xFA, 0x88, 0xDD, 0x31, 0x4E, 0x00, 0xFF, 0xE4,
+    ];
+    for imm in masks {
+        // Out-of-place: pshufd $imm, %xmm1, %xmm0; ret
+        let code_oop: [u8; 6] = [0x66, 0x0F, 0x70, 0xC1, imm, 0xC3];
+        let reg_oop = eng
+            .compile_region(
+                &code_oop,
+                code_oop.as_ptr() as u64,
+                code_oop.as_ptr() as u64,
+                GuestArch::X86_64,
+            )
+            .expect("compile pshufd oop");
+        let mut st_oop = CpuState::new(code_oop.as_ptr() as u64, false);
+        st_oop.xmm[1] = pack(lanes);
+        st_oop.xmm[0] = [0xDEAD_BEEF_DEAD_BEEF; 2];
+        reg_oop.execute_once(&mut st_oop);
+        assert_eq!(
+            st_oop.xmm[0],
+            ref_shuf(imm),
+            "pshufd oop imm=0x{imm:02x}"
+        );
+
+        // In-place: pshufd $imm, %xmm0, %xmm0; ret
+        let code_ip: [u8; 6] = [0x66, 0x0F, 0x70, 0xC0, imm, 0xC3];
+        let reg_ip = eng
+            .compile_region(
+                &code_ip,
+                code_ip.as_ptr() as u64,
+                code_ip.as_ptr() as u64,
+                GuestArch::X86_64,
+            )
+            .expect("compile pshufd inplace");
+        let mut st_ip = CpuState::new(code_ip.as_ptr() as u64, false);
+        st_ip.xmm[0] = pack(lanes);
+        reg_ip.execute_once(&mut st_ip);
+        assert_eq!(
+            st_ip.xmm[0],
+            ref_shuf(imm),
+            "pshufd inplace imm=0x{imm:02x}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_phase72_xxh3_umlal_and_umull_fusion_exact() {
+    use janus_core::backend::arm64::Arm64Backend;
+    use janus_core::backend::CompileOpts;
+    use janus_core::caps::TargetCaps;
+    use janus_core::runtime::{EngineConfig, ExecutionEngine};
+    use janus_core::state::CpuState;
+
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    let pack = |l: [u32; 4]| -> [u64; 2] {
+        [
+            (l[0] as u64) | ((l[1] as u64) << 32),
+            (l[2] as u64) | ((l[3] as u64) << 32),
+        ]
+    };
+    let s_lanes: [u32; 4] = [0x1234_5678, 0x9ABC_DEF0, 0xFEDC_BA98, 0x7654_3211];
+    let p0 = (s_lanes[0] as u64) * (s_lanes[1] as u64);
+    let p1 = (s_lanes[2] as u64) * (s_lanes[3] as u64);
+    let init_acc = [100u64, 200u64];
+    let data = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64];
+
+    // 1. Interleaved XXH3 pattern (emits fused NEON UMLAL!):
+    //   pshufd  $0xf5, %xmm1, %xmm2   (66 0F 70 D1 F5)
+    //   pmuludq %xmm1, %xmm2          (66 0F F4 D1)
+    //   pshufd  $0x4e, %xmm3, %xmm3   (66 0F 70 DB 4E)
+    //   paddq   %xmm3, %xmm0          (66 0F D4 C3)
+    //   paddq   %xmm2, %xmm0          (66 0F D4 C2)
+    //   pxor    %xmm2, %xmm2          (66 0F EF D2)   <- kills xmm2!
+    //   ret                           (C3)
+    let code_umlal: [u8; 27] = [
+        0x66, 0x0F, 0x70, 0xD1, 0xF5,
+        0x66, 0x0F, 0xF4, 0xD1,
+        0x66, 0x0F, 0x70, 0xDB, 0x4E,
+        0x66, 0x0F, 0xD4, 0xC3,
+        0x66, 0x0F, 0xD4, 0xC2,
+        0x66, 0x0F, 0xEF, 0xD2,
+        0xC3,
+    ];
+    let (ir, _, _) = X86Frontend
+        .lift_region_with_targets(&code_umlal, 0x1000, 0x1000, GuestArch::X86_64, false)
+        .expect("lift umlal");
+    let compiled = Arm64Backend
+        .compile_with_opts(
+            &ir,
+            CompileOpts {
+                caps: TargetCaps::detect_host(),
+                count_ibc_hits: false,
+                enable_sched: false,
+                enable_pic: false,
+                reloc_range: None,
+            },
+        )
+        .expect("compile umlal");
+    let has_umlal = compiled
+        .code
+        .chunks_exact(4)
+        .any(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0xFFE0_FC00) == 0x2EA0_8000);
+    assert!(has_umlal, "expected fused NEON UMLAL in interleaved XXH3 sequence");
+
+    let reg_umlal = eng
+        .compile_region(
+            &code_umlal,
+            code_umlal.as_ptr() as u64,
+            code_umlal.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("jit umlal");
+    let mut st = CpuState::new(code_umlal.as_ptr() as u64, false);
+    st.xmm[0] = init_acc;
+    st.xmm[1] = pack(s_lanes);
+    st.xmm[2] = [0xAAAA_BBBB_CCCC_DDDD; 2];
+    st.xmm[3] = data;
+    reg_umlal.execute_once(&mut st);
+    assert_eq!(st.xmm[0], [
+        init_acc[0].wrapping_add(data[1]).wrapping_add(p0),
+        init_acc[1].wrapping_add(data[0]).wrapping_add(p1),
+    ]);
+    assert_eq!(st.xmm[2], [0, 0]);
+
+    // 2. UMLAL with `acc == s` (`paddq %xmm2, %xmm0` where `s = xmm0`):
+    //   pshufd  $0x31, %xmm0, %xmm2   (66 0F 70 D0 31)
+    //   pmuludq %xmm0, %xmm2          (66 0F F4 D0)
+    //   paddq   %xmm2, %xmm0          (66 0F D4 C2)
+    //   pxor    %xmm2, %xmm2          (66 0F EF D2)
+    //   ret                           (C3)
+    let code_acc_eq_s: [u8; 18] = [
+        0x66, 0x0F, 0x70, 0xD0, 0x31,
+        0x66, 0x0F, 0xF4, 0xD0,
+        0x66, 0x0F, 0xD4, 0xC2,
+        0x66, 0x0F, 0xEF, 0xD2,
+        0xC3,
+    ];
+    let reg_acc_eq_s = eng
+        .compile_region(
+            &code_acc_eq_s,
+            code_acc_eq_s.as_ptr() as u64,
+            code_acc_eq_s.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("jit umlal acc==s");
+    let mut st2 = CpuState::new(code_acc_eq_s.as_ptr() as u64, false);
+    st2.xmm[0] = pack(s_lanes);
+    reg_acc_eq_s.execute_once(&mut st2);
+    assert_eq!(st2.xmm[0], [
+        pack(s_lanes)[0].wrapping_add(p0),
+        pack(s_lanes)[1].wrapping_add(p1),
+    ]);
+
+    // 3. UMULL fallback when `tmp` (`xmm2`) is live after `paddq`:
+    let code_umull: [u8; 14] = [
+        0x66, 0x0F, 0x70, 0xD1, 0xF5,
+        0x66, 0x0F, 0xF4, 0xD1,
+        0x66, 0x0F, 0xD4, 0xC2,
+        0xC3,
+    ];
+    let reg_umull = eng
+        .compile_region(
+            &code_umull,
+            code_umull.as_ptr() as u64,
+            code_umull.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("jit umull fallback");
+    let mut st3 = CpuState::new(code_umull.as_ptr() as u64, false);
+    st3.xmm[0] = init_acc;
+    st3.xmm[1] = pack(s_lanes);
+    reg_umull.execute_once(&mut st3);
+    assert_eq!(st3.xmm[0], [init_acc[0].wrapping_add(p0), init_acc[1].wrapping_add(p1)]);
+    assert_eq!(st3.xmm[2], [p0, p1], "live xmm2 product must be preserved");
+
+    // 4. `acc == tmp` (`paddq %xmm2, %xmm2`) must NOT fuse into UMLAL:
+    let code_self_add: [u8; 18] = [
+        0x66, 0x0F, 0x70, 0xD1, 0xF5,
+        0x66, 0x0F, 0xF4, 0xD1,
+        0x66, 0x0F, 0xD4, 0xD2, // paddq %xmm2, %xmm2
+        0xC3, 0x90, 0x90, 0x90, 0x90,
+    ];
+    let reg_sa = eng
+        .compile_region(
+            &code_self_add,
+            code_self_add.as_ptr() as u64,
+            code_self_add.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("jit paddq self");
+    let mut st4 = CpuState::new(code_self_add.as_ptr() as u64, false);
+    st4.xmm[1] = pack(s_lanes);
+    reg_sa.execute_once(&mut st4);
+    assert_eq!(st4.xmm[2], [p0.wrapping_mul(2), p1.wrapping_mul(2)]);
+
+    // 5. Standalone `pmuludq %xmm0, %xmm0` (`d == s` 1-UZP1 fast path):
+    let code_sq: [u8; 5] = [0x66, 0x0F, 0xF4, 0xC0, 0xC3];
+    let reg_sq = eng
+        .compile_region(
+            &code_sq,
+            code_sq.as_ptr() as u64,
+            code_sq.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("jit pmuludq self");
+    let mut st5 = CpuState::new(code_sq.as_ptr() as u64, false);
+    st5.xmm[0] = pack(s_lanes);
+    reg_sq.execute_once(&mut st5);
+    assert_eq!(
+        st5.xmm[0],
+        [
+            (s_lanes[0] as u64) * (s_lanes[0] as u64),
+            (s_lanes[2] as u64) * (s_lanes[2] as u64),
+        ]
+    );
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_phase72_stb_image_mem_ops_and_sse2_exec_exact() {
+    use janus_core::runtime::{EngineConfig, ExecutionEngine};
+    use janus_core::state::{CpuState, REG_RAX, REG_RCX, REG_RDI, REG_RDX, REG_RSI};
+
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+
+    // 1. `rolw $8, (%rax,%rcx,2)` (exact `stbi__pnm_load` byte-swap) & `rorb $3, (%rdi)` & `sete (%rdx)`
+    let code_rolw: [u8; 6] = [0x66, 0xC1, 0x04, 0x48, 0x08, 0xC3];
+    let reg_rolw = eng
+        .compile_region(
+            &code_rolw,
+            code_rolw.as_ptr() as u64,
+            code_rolw.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile rolw mem");
+    let mut halfs = [0x1234u16, 0xABCD, 0x00FF, 0x8001];
+    let mut st = CpuState::new(code_rolw.as_ptr() as u64, false);
+    st.regs[REG_RAX as usize] = halfs.as_mut_ptr() as u64;
+    st.regs[REG_RCX as usize] = 1;
+    reg_rolw.execute_once(&mut st);
+    assert_eq!(halfs[1], 0xCDAB);
+    assert_eq!(halfs[0], 0x1234);
+
+    // `cmpq %rsi, %rdi; sete (%rdx); ret`
+    let code_setem: [u8; 7] = [0x48, 0x39, 0xF7, 0x0F, 0x94, 0x02, 0xC3];
+    let reg_setem = eng
+        .compile_region(
+            &code_setem,
+            code_setem.as_ptr() as u64,
+            code_setem.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile sete mem");
+    let mut flag_byte = 0xAAu8;
+    for (a, b, exp) in [(7u64, 7u64, 1u8), (7, 8, 0)] {
+        let mut stm = CpuState::new(code_setem.as_ptr() as u64, false);
+        stm.regs[REG_RDI as usize] = a;
+        stm.regs[REG_RSI as usize] = b;
+        stm.regs[REG_RDX as usize] = &mut flag_byte as *mut u8 as u64;
+        reg_setem.execute_once(&mut stm);
+        assert_eq!(flag_byte, exp, "sete mem ({a}, {b})");
+    }
+
+    // `rorb $3, (%rdi); ret`
+    let code_rorb: [u8; 4] = [0xC0, 0x0F, 0x03, 0xC3];
+    let reg_rorb = eng
+        .compile_region(
+            &code_rorb,
+            code_rorb.as_ptr() as u64,
+            code_rorb.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile rorb mem");
+    let mut bval = 0xA5u8;
+    let mut stb = CpuState::new(code_rorb.as_ptr() as u64, false);
+    stb.regs[REG_RDI as usize] = &mut bval as *mut u8 as u64;
+    reg_rorb.execute_once(&mut stb);
+    assert_eq!(bval, 0xA5u8.rotate_right(3));
+
+    // Register `rolw $8, %ax; ret` (exact `stbi__zhuffman_decode` bit_reverse16 op; must preserve upper 48 bits!)
+    let code_rolw_reg: [u8; 5] = [0x66, 0xC1, 0xC0, 0x08, 0xC3];
+    let reg_rolw_reg = eng
+        .compile_region(
+            &code_rolw_reg,
+            code_rolw_reg.as_ptr() as u64,
+            code_rolw_reg.as_ptr() as u64,
+            GuestArch::X86_64,
+        )
+        .expect("compile rolw reg");
+    let mut strw = CpuState::new(code_rolw_reg.as_ptr() as u64, false);
+    strw.regs[REG_RAX as usize] = 0xDEAD_BEEF_1234_ABCDu64;
+    reg_rolw_reg.execute_once(&mut strw);
+    assert_eq!(strw.regs[REG_RAX as usize], 0xDEAD_BEEF_1234_CDABu64, "rolw reg");
+
+    // Helper for packing/unpacking 8xi16 and 4xi32/f32
+    let pack_i16 = |a: [i16; 8]| -> [u64; 2] {
+        let mut lo = 0u64;
+        let mut hi = 0u64;
+        for i in 0..4 {
+            lo |= (a[i] as u16 as u64) << (i * 16);
+            hi |= (a[i + 4] as u16 as u64) << (i * 16);
+        }
+        [lo, hi]
+    };
+    let unpack_i16 = |v: [u64; 2]| -> [i16; 8] {
+        let mut out = [0i16; 8];
+        for i in 0..4 {
+            out[i] = ((v[0] >> (i * 16)) as u16) as i16;
+            out[i + 4] = ((v[1] >> (i * 16)) as u16) as i16;
+        }
+        out
+    };
+    let pack_i32 = |a: [i32; 4]| -> [u64; 2] {
+        [
+            (a[0] as u32 as u64) | ((a[1] as u32 as u64) << 32),
+            (a[2] as u32 as u64) | ((a[3] as u32 as u64) << 32),
+        ]
+    };
+    let unpack_i32 = |v: [u64; 2]| -> [i32; 4] {
+        [
+            v[0] as u32 as i32,
+            (v[0] >> 32) as u32 as i32,
+            v[1] as u32 as i32,
+            (v[1] >> 32) as u32 as i32,
+        ]
+    };
+
+    // 2. `pmaddwd %xmm1, %xmm0; ret` (66 0F F5 C1 C3)
+    let code_pmadd: [u8; 5] = [0x66, 0x0F, 0xF5, 0xC1, 0xC3];
+    let reg_pmadd = eng
+        .compile_region(&code_pmadd, code_pmadd.as_ptr() as u64, code_pmadd.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile pmaddwd");
+    let a16: [i16; 8] = [10, -20, 300, -400, 1000, 2000, -32768, -32768];
+    let b16: [i16; 8] = [3, 4, -5, 6, 7, -8, -32768, -32768];
+    let mut stp = CpuState::new(code_pmadd.as_ptr() as u64, false);
+    stp.xmm[0] = pack_i16(a16);
+    stp.xmm[1] = pack_i16(b16);
+    reg_pmadd.execute_once(&mut stp);
+    let exp_pmadd = [
+        (a16[0] as i32 * b16[0] as i32).wrapping_add(a16[1] as i32 * b16[1] as i32),
+        (a16[2] as i32 * b16[2] as i32).wrapping_add(a16[3] as i32 * b16[3] as i32),
+        (a16[4] as i32 * b16[4] as i32).wrapping_add(a16[5] as i32 * b16[5] as i32),
+        (a16[6] as i32 * b16[6] as i32).wrapping_add(a16[7] as i32 * b16[7] as i32),
+    ];
+    assert_eq!(unpack_i32(stp.xmm[0]), exp_pmadd, "pmaddwd");
+
+    // 3. `packssdw %xmm1, %xmm0; ret` (66 0F 6B C1 C3)
+    let code_pack: [u8; 5] = [0x66, 0x0F, 0x6B, 0xC1, 0xC3];
+    let reg_pack = eng
+        .compile_region(&code_pack, code_pack.as_ptr() as u64, code_pack.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile packssdw");
+    let mut stpk = CpuState::new(code_pack.as_ptr() as u64, false);
+    stpk.xmm[0] = pack_i32([100_000, -100_000, 42, -7]);
+    stpk.xmm[1] = pack_i32([32767, -32768, 32768, -32769]);
+    reg_pack.execute_once(&mut stpk);
+    assert_eq!(
+        unpack_i16(stpk.xmm[0]),
+        [32767, -32768, 42, -7, 32767, -32768, 32767, -32768],
+        "packssdw"
+    );
+
+    // 4. `pmulhw %xmm1, %xmm0; ret` (66 0F E5 C1 C3)
+    let code_pmulhw: [u8; 5] = [0x66, 0x0F, 0xE5, 0xC1, 0xC3];
+    let reg_pmulhw = eng
+        .compile_region(&code_pmulhw, code_pmulhw.as_ptr() as u64, code_pmulhw.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile pmulhw");
+    let mut stmh = CpuState::new(code_pmulhw.as_ptr() as u64, false);
+    stmh.xmm[0] = pack_i16(a16);
+    stmh.xmm[1] = pack_i16(b16);
+    reg_pmulhw.execute_once(&mut stmh);
+    let mut exp_hw = [0i16; 8];
+    for i in 0..8 {
+        exp_hw[i] = ((a16[i] as i32 * b16[i] as i32) >> 16) as i16;
+    }
+    assert_eq!(unpack_i16(stmh.xmm[0]), exp_hw, "pmulhw");
+
+    // 5. `pinsrw $5, %edi, %xmm0; pextrw $5, %xmm0, %eax; ret`
+    let code_pe: [u8; 11] = [
+        0x66, 0x0F, 0xC4, 0xC7, 0x05,
+        0x66, 0x0F, 0xC5, 0xC0, 0x05,
+        0xC3,
+    ];
+    let reg_pe = eng
+        .compile_region(&code_pe, code_pe.as_ptr() as u64, code_pe.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile pinsrw/pextrw");
+    let mut stpe = CpuState::new(code_pe.as_ptr() as u64, false);
+    stpe.xmm[0] = [0; 2];
+    stpe.regs[REG_RDI as usize] = 0xDEAD_BEEF_0000_BEEFu64;
+    stpe.regs[REG_RAX as usize] = 0xFFFF_FFFF_FFFF_FFFFu64;
+    reg_pe.execute_once(&mut stpe);
+    assert_eq!(unpack_i16(stpe.xmm[0])[5], 0xBEEFu16 as i16, "pinsrw lane 5");
+    assert_eq!(stpe.regs[REG_RAX as usize], 0xBEEF, "pextrw zext");
+
+    // 6. `shufps $0x93, %xmm1, %xmm0; ret` (0F C6 C1 93 C3)
+    let code_shufps: [u8; 5] = [0x0F, 0xC6, 0xC1, 0x93, 0xC3];
+    let reg_shufps = eng
+        .compile_region(&code_shufps, code_shufps.as_ptr() as u64, code_shufps.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile shufps");
+    let mut stsh = CpuState::new(code_shufps.as_ptr() as u64, false);
+    stsh.xmm[0] = pack_i32([10, 20, 30, 40]);
+    stsh.xmm[1] = pack_i32([100, 200, 300, 400]);
+    reg_shufps.execute_once(&mut stsh);
+    // 0x93 = 0b10_01_00_11 -> [d[3], d[0], s[1], s[2]] = [40, 10, 200, 300]
+    assert_eq!(unpack_i32(stsh.xmm[0]), [40, 10, 200, 300], "shufps");
+
+    // 7. `maxps`, `minps`, `cvttps2dq`:
+    let pack_f32 = |a: [f32; 4]| -> [u64; 2] {
+        [
+            (a[0].to_bits() as u64) | ((a[1].to_bits() as u64) << 32),
+            (a[2].to_bits() as u64) | ((a[3].to_bits() as u64) << 32),
+        ]
+    };
+    let code_mm: [u8; 4] = [0x0F, 0x5F, 0xC1, 0xC3]; // maxps %xmm1, %xmm0
+    let reg_max = eng
+        .compile_region(&code_mm, code_mm.as_ptr() as u64, code_mm.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile maxps");
+    let mut stmx = CpuState::new(code_mm.as_ptr() as u64, false);
+    stmx.xmm[0] = pack_f32([1.5, -2.5, 0.0, f32::NAN]);
+    stmx.xmm[1] = pack_f32([-3.0, 4.2, -0.0, 9.9]);
+    reg_max.execute_once(&mut stmx);
+    let max_bits = [
+        stmx.xmm[0][0] as u32,
+        (stmx.xmm[0][0] >> 32) as u32,
+        stmx.xmm[0][1] as u32,
+        (stmx.xmm[0][1] >> 32) as u32,
+    ];
+    assert_eq!(
+        max_bits,
+        [
+            1.5f32.to_bits(),
+            4.2f32.to_bits(),
+            (-0.0f32).to_bits(), // +0.0 vs -0.0 -> returns SRC (-0.0)
+            9.9f32.to_bits(),    // NaN vs 9.9 -> returns SRC (9.9)
+        ],
+        "maxps NaN/signed-zero"
+    );
+
+    let code_min: [u8; 4] = [0x0F, 0x5D, 0xC1, 0xC3]; // minps %xmm1, %xmm0
+    let reg_min = eng
+        .compile_region(&code_min, code_min.as_ptr() as u64, code_min.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile minps");
+    let mut stmn = CpuState::new(code_min.as_ptr() as u64, false);
+    stmn.xmm[0] = pack_f32([1.5, -2.5, 0.0, f32::NAN]);
+    stmn.xmm[1] = pack_f32([-3.0, 4.2, -0.0, 9.9]);
+    reg_min.execute_once(&mut stmn);
+    let min_bits = [
+        stmn.xmm[0][0] as u32,
+        (stmn.xmm[0][0] >> 32) as u32,
+        stmn.xmm[0][1] as u32,
+        (stmn.xmm[0][1] >> 32) as u32,
+    ];
+    assert_eq!(
+        min_bits,
+        [
+            (-3.0f32).to_bits(),
+            (-2.5f32).to_bits(),
+            (-0.0f32).to_bits(),
+            9.9f32.to_bits(),
+        ],
+        "minps NaN/signed-zero"
+    );
+
+    let code_cvt: [u8; 5] = [0xF3, 0x0F, 0x5B, 0xC1, 0xC3]; // cvttps2dq %xmm1, %xmm0
+    let reg_cvt = eng
+        .compile_region(&code_cvt, code_cvt.as_ptr() as u64, code_cvt.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile cvttps2dq");
+    let mut stcv = CpuState::new(code_cvt.as_ptr() as u64, false);
+    stcv.xmm[1] = pack_f32([3.9, -4.9, 0.0, 255.7]);
+    reg_cvt.execute_once(&mut stcv);
+    assert_eq!(unpack_i32(stcv.xmm[0]), [3, -4, 0, 255], "cvttps2dq");
+
+    // 8. `pslldq $2, %xmm0; ret` (66 0F 73 F8 02 C3) and `$16` zeroing
+    for (sh, exp) in [
+        (0u8, 0x100F_0E0D_0C0B_0A09_0807_0605_0403_0201u128),
+        (2, 0x0E0D_0C0B_0A09_0807_0605_0403_0201_0000u128),
+        (8, 0x0807_0605_0403_0201_0000_0000_0000_0000u128),
+        (16, 0u128),
+    ] {
+        let code_sl: [u8; 6] = [0x66, 0x0F, 0x73, 0xF8, sh, 0xC3];
+        let reg_sl = eng
+            .compile_region(&code_sl, code_sl.as_ptr() as u64, code_sl.as_ptr() as u64, GuestArch::X86_64)
+            .expect("compile pslldq");
+        let mut stsl = CpuState::new(code_sl.as_ptr() as u64, false);
+        stsl.xmm[0] = [0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09];
+        reg_sl.execute_once(&mut stsl);
+        let got = (stsl.xmm[0][0] as u128) | ((stsl.xmm[0][1] as u128) << 64);
+        assert_eq!(got, exp, "pslldq ${sh}");
+    }
+}

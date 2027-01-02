@@ -896,6 +896,7 @@ fn cmd_run(args: &[String]) {
 
     let mut state = CpuState::new(mapped.initial_rip, mapped.elf.arch == GuestArch::I386);
     state.regs[REG_RSP as usize] = mapped.initial_rsp;
+    state.fs_base = mapped.initial_fs_base;
     let mut handler = LinuxSyscallHandler::new();
     let t0 = Instant::now();
     eng.run_with_syscalls(

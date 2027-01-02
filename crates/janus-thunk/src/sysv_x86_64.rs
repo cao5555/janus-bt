@@ -407,6 +407,49 @@ pub fn thunk_x64_fmod(st: &mut CpuState) {
     set_xmm0_f64(st, xmm_f64(st, 0) % xmm_f64(st, 1));
 }
 
+/// Exact IEEE-754 `x * 2^exp` without platform `libm` dependency.
+fn exact_ldexp_f64(mut x: f64, mut exp: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() || exp == 0 {
+        return x;
+    }
+    // Scale in chunks within normal exponent range so subnormals and overflow round per IEEE-754.
+    const MAX_STEP: i32 = 1022;
+    const MIN_STEP: i32 = -1022;
+    let step_hi = f64::from_bits(((MAX_STEP + 1023) as u64) << 52);
+    let step_lo = f64::from_bits(((MIN_STEP + 1023) as u64) << 52);
+    while exp > MAX_STEP {
+        x *= step_hi;
+        if !x.is_finite() {
+            return x;
+        }
+        exp -= MAX_STEP;
+    }
+    while exp < MIN_STEP {
+        x *= step_lo;
+        if x == 0.0 {
+            return x;
+        }
+        exp -= MIN_STEP;
+    }
+    x * f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+fn exact_ldexp_f32(x: f32, exp: i32) -> f32 {
+    exact_ldexp_f64(x as f64, exp) as f32
+}
+
+pub fn thunk_x64_ldexp(st: &mut CpuState) {
+    let x = xmm_f64(st, 0);
+    let exp = arg_u64(st, REG_RDI) as i32;
+    set_xmm0_f64(st, exact_ldexp_f64(x, exp));
+}
+
+pub fn thunk_x64_ldexpf(st: &mut CpuState) {
+    let x = xmm_f32(st, 0);
+    let exp = arg_u64(st, REG_RDI) as i32;
+    set_xmm0_f32(st, exact_ldexp_f32(x, exp));
+}
+
 // --- Allocator Thunks (4) ---
 
 pub fn thunk_x64_malloc(st: &mut CpuState) {
@@ -1863,6 +1906,8 @@ const SYSV_X86_64_THUNKS: &[(&str, NativeThunkFn)] = &[
     ("floor", thunk_x64_floor),
     ("ceil", thunk_x64_ceil),
     ("fmod", thunk_x64_fmod),
+    ("ldexp", thunk_x64_ldexp),
+    ("ldexpf", thunk_x64_ldexpf),
     ("malloc", thunk_x64_malloc),
     ("calloc", thunk_x64_calloc),
     ("realloc", thunk_x64_realloc),
@@ -2412,7 +2457,7 @@ mod tests {
 
     #[test]
     fn test_sysv_x64_mem_and_string_thunks() {
-        assert_eq!(sysv_x86_64_thunk_count(), 79);
+        assert_eq!(sysv_x86_64_thunk_count(), 81);
         assert!(lookup_sysv_x86_64_thunk("memcpy@GLIBC_2.14").is_some());
         assert!(lookup_sysv_x86_64_thunk("pow@@GLIBC_2.29").is_some());
         assert!(lookup_sysv_x86_64_thunk("_strlen").is_some());
@@ -2929,5 +2974,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_phase72_ldexp_and_ldexpf() {
+        let mut st = CpuState::default();
+        assert!(lookup_sysv_x86_64_thunk("ldexp").is_some());
+        assert!(lookup_sysv_x86_64_thunk("ldexpf").is_some());
+        assert!(lookup_sysv_x86_64_thunk("ldexp@GLIBC_2.2.5").is_some());
+
+        // Normal, negative, zero, subnormal, overflow, underflow, NaN, inf
+        let cases_f64: &[(f64, i32, f64)] = &[
+            (1.5, 3, 12.0),
+            (-2.25, -2, -0.5625),
+            (0.0, 100, 0.0),
+            (-0.0, -50, -0.0),
+            (1.0, -1023, f64::from_bits(1u64 << 51)), // subnormal 2^-1023
+            (1.0, -1074, f64::from_bits(1)),           // min positive subnormal 2^-1074
+            (1.0, -1075, 0.0),                         // underflow to +0.0
+            (1.0, 1024, f64::INFINITY),                // overflow to +inf
+            (-1.0, 5000, f64::NEG_INFINITY),           // huge overflow to -inf
+            (1.0, -5000, 0.0),                         // huge underflow to +0.0
+            (f64::INFINITY, -10, f64::INFINITY),
+            (f64::NEG_INFINITY, 10, f64::NEG_INFINITY),
+        ];
+        for &(x, exp, expected) in cases_f64 {
+            st.xmm[0][0] = x.to_bits();
+            st.regs[REG_RDI as usize] = exp as i64 as u64;
+            thunk_x64_ldexp(&mut st);
+            assert_eq!(
+                xmm_f64(&st, 0).to_bits(),
+                expected.to_bits(),
+                "ldexp({x}, {exp}) mismatch"
+            );
+        }
+        st.xmm[0][0] = f64::NAN.to_bits();
+        st.regs[REG_RDI as usize] = 4;
+        thunk_x64_ldexp(&mut st);
+        assert!(xmm_f64(&st, 0).is_nan());
+
+        // ldexpf
+        st.xmm[0][0] = 3.0f32.to_bits() as u64;
+        st.regs[REG_RDI as usize] = 4;
+        thunk_x64_ldexpf(&mut st);
+        assert_eq!(xmm_f32(&st, 0).to_bits(), 48.0f32.to_bits());
+
+        st.xmm[0][0] = 1.0f32.to_bits() as u64;
+        st.regs[REG_RDI as usize] = (-149i32) as i64 as u64;
+        thunk_x64_ldexpf(&mut st);
+        assert_eq!(xmm_f32(&st, 0).to_bits(), f32::from_bits(1).to_bits());
+
+        st.xmm[0][0] = 1.0f32.to_bits() as u64;
+        st.regs[REG_RDI as usize] = 128;
+        thunk_x64_ldexpf(&mut st);
+        assert_eq!(xmm_f32(&st, 0), f32::INFINITY);
     }
 }

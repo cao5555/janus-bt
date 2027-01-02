@@ -769,7 +769,7 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             e.xmm_write |= xmm_bit(dst);
             e.pipe = Pipe::Fp;
         }
-        IrInst::XmmShiftBytesRight { dst, .. } => {
+        IrInst::XmmShiftBytesRight { dst, .. } | IrInst::XmmShiftBytesLeft { dst, .. } => {
             e.xmm_read |= xmm_bit(dst);
             e.xmm_write |= xmm_bit(dst);
             e.pipe = Pipe::Fp;
@@ -895,10 +895,53 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             apply_xmm_src_read(&mut e, src, 16, 3);
             e.xmm_write |= xmm_bit(dst);
         }
-        IrInst::XmmMulW { dst, src, .. } => {
+        IrInst::XmmMulW { dst, src, .. }
+        | IrInst::XmmPmaddwd { dst, src }
+        | IrInst::XmmPackSsDw { dst, src }
+        | IrInst::XmmPmulhw { dst, src }
+        | IrInst::XmmShufps { dst, src, .. }
+        | IrInst::XmmFpMinMaxP { dst, src, .. } => {
             e.xmm_read |= xmm_bit(dst);
             apply_xmm_src_read(&mut e, src, 16, 4);
             e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::XmmCvttps2dq { dst, src } => {
+            apply_xmm_src_read(&mut e, src, 16, 4);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::XmmPinsrw { dst, src, .. } => {
+            e.xmm_read |= xmm_bit(dst);
+            apply_op_read(&mut e, src, Width::B16);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::XmmPextrw {
+            dst_gpr, src_xmm, ..
+        } => {
+            e.xmm_read |= xmm_bit(src_xmm);
+            e.gpr_write |= gpr_bit(dst_gpr);
+            e.latency = 2;
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::SetCcMem { dst_mem, .. } => {
+            e.flags_read = true;
+            e.mem_write = true;
+            e.gpr_read |= addr_gpr_reads(dst_mem);
+            e.latency = e.latency.max(2);
+        }
+        IrInst::RotateMem {
+            dst_mem,
+            count,
+            width,
+            ..
+        } => {
+            e.gpr_read |= addr_gpr_reads(dst_mem);
+            apply_op_read(&mut e, count, width);
+            e.mem_read = true;
+            e.mem_write = true;
+            e.latency = e.latency.max(3);
         }
         IrInst::XmmPshufw { dst, src, .. } => {
             apply_xmm_src_read(&mut e, src, 16, 3);
@@ -1056,6 +1099,7 @@ fn x86_lowering_clobbers_flags(inst: &IrInst) -> bool {
         | IrInst::XmmShiftImm { .. }
         | IrInst::XmmShiftReg { count: XmmSrc::Reg(_), .. }
         | IrInst::XmmShiftBytesRight { .. }
+        | IrInst::XmmShiftBytesLeft { .. }
         | IrInst::XmmUmaxB { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmMulUdq { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmSqrtP { src: XmmSrc::Reg(_), .. }
