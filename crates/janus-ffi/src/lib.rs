@@ -103,3 +103,38 @@ pub unsafe extern "C" fn janus_run_macho_arm64_file(
     };
     janus_run_macho_arm64_bytes(bytes.as_ptr(), bytes.len(), out_exit_code)
 }
+
+/// Execute translated ARM64 code natively inside `JanusX64Runtime` on x86_64 hosts.
+///
+/// Returns:
+/// - `0`  on success
+/// - `-1` on invalid arguments
+/// - `-2` on execution failure
+/// - `-3` on non-`x86_64` hosts (native x86_64 execution unavailable)
+#[no_mangle]
+pub unsafe extern "C" fn janus_x64_runtime_run_arm64_native(
+    rt: *mut janus_core::runtime::X86_64Runtime,
+    guest_code: *const u8,
+    guest_len: usize,
+    base_va: u64,
+    state: *mut janus_core::state::CpuState,
+) -> i32 {
+    if rt.is_null() || guest_code.is_null() || guest_len == 0 || state.is_null() {
+        return -1;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let rt_ref = &mut *rt;
+        let st_ref = &mut *state;
+        let code = slice::from_raw_parts(guest_code, guest_len);
+        match rt_ref.run_arm64_native(code, base_va, st_ref) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (rt, guest_code, guest_len, base_va, state);
+        -3
+    }
+}

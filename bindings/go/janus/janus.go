@@ -230,6 +230,31 @@ func (r *X64Runtime) Stats() (RuntimeStats, error) {
 	}, nil
 }
 
+// RunArm64Native executes translated ARM64 code natively inside X86_64Runtime on x86_64 hosts.
+// Returns an error with rc=-3 on non-x86_64 hosts.
+func (r *X64Runtime) RunArm64Native(guest []byte, baseVA uint64, st *CpuState) error {
+	if r == nil || r.ptr == nil {
+		return fmt.Errorf("janus: runtime is closed")
+	}
+	if st == nil || st.ptr == nil {
+		return fmt.Errorf("janus: state is closed")
+	}
+	if len(guest) == 0 {
+		return fmt.Errorf("janus: empty guest buffer")
+	}
+	rc := C.janus_x64_runtime_run_arm64_native(
+		r.ptr,
+		(*C.uint8_t)(unsafe.Pointer(&guest[0])),
+		C.size_t(len(guest)),
+		C.uint64_t(baseVA),
+		st.ptr,
+	)
+	if rc != 0 {
+		return fmt.Errorf("janus_x64_runtime_run_arm64_native failed: rc=%d", int(rc))
+	}
+	return nil
+}
+
 func PatchX64PicSlot(slotPtr unsafe.Pointer, guestVA uint64, targetBody unsafe.Pointer) error {
 	rc := C.janus_patch_x64_pic_slot(
 		(*C.uint8_t)(slotPtr),
@@ -251,6 +276,9 @@ func PatchX64PicSkipSlot(slotPtr unsafe.Pointer) error {
 }
 
 func RunMachOArm64Bytes(data []byte) (uint64, error) {
+	if len(data) == 0 {
+		return 0, fmt.Errorf("janus: empty Mach-O buffer")
+	}
 	var exitCode C.uint64_t
 	rc := C.janus_run_macho_arm64_bytes(
 		(*C.uint8_t)(unsafe.Pointer(&data[0])),

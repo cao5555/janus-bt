@@ -900,7 +900,8 @@ fn effects_of(inst: &IrInst) -> InstEffects {
         | IrInst::XmmPackSsDw { dst, src }
         | IrInst::XmmPmulhw { dst, src }
         | IrInst::XmmShufps { dst, src, .. }
-        | IrInst::XmmFpMinMaxP { dst, src, .. } => {
+        | IrInst::XmmFpMinMaxP { dst, src, .. }
+        | IrInst::XmmCmpScalar { dst, src, .. } => {
             e.xmm_read |= xmm_bit(dst);
             apply_xmm_src_read(&mut e, src, 16, 4);
             e.xmm_write |= xmm_bit(dst);
@@ -961,6 +962,20 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             e.xmm_read |= xmm_bit(src_xmm);
             e.gpr_write |= gpr_bit(dst_gpr);
             e.latency = 4;
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::CvtIntMemToFp {
+            dst_xmm,
+            src_mem,
+            int_width,
+            ..
+        } => {
+            e.gpr_read |= addr_gpr_reads(src_mem);
+            e.mem_read = true;
+            e.mem_slot = simple_slot(src_mem, int_width.bytes() as u8);
+            e.xmm_read |= xmm_bit(dst_xmm);
+            e.xmm_write |= xmm_bit(dst_xmm);
+            e.latency = 8;
             e.pipe = Pipe::Fp;
         }
         IrInst::CvtFpMemToInt {
@@ -1108,6 +1123,7 @@ fn x86_lowering_clobbers_flags(inst: &IrInst) -> bool {
         | IrInst::CvtIntToFp { .. }
         | IrInst::CvtFpToInt { .. }
         | IrInst::CvtFpMemToInt { .. }
+        | IrInst::CvtIntMemToFp { .. }
         | IrInst::CvtFpToFp { .. }
         | IrInst::GprToXmm { .. }
         | IrInst::XmmToGpr { .. }

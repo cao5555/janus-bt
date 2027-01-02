@@ -816,6 +816,13 @@ pub enum IrInst {
         elem: SimdElem,
         is_max: bool,
     },
+    /// Scalar FP compare writing all-1s/0s mask into low lane, preserving upper lanes (`CMPSD`/`CMPSS`).
+    XmmCmpScalar {
+        dst: u8,
+        src: XmmSrc,
+        elem: SimdElem,
+        pred: u8,
+    },
     /// Memory-destination `SETcc m8`.
     SetCcMem {
         cc: CondCode,
@@ -848,6 +855,13 @@ pub enum IrInst {
     },
     CvtFpMemToInt {
         dst_gpr: u8,
+        src_mem: MemAddr,
+        int_width: Width,
+        fp_elem: SimdElem,
+    },
+    /// Convert signed integer in memory to scalar FP register (`CVTSI2SD`/`CVTSI2SS xmm, m32/m64`).
+    CvtIntMemToFp {
+        dst_xmm: u8,
         src_mem: MemAddr,
         int_width: Width,
         fp_elem: SimdElem,

@@ -551,6 +551,7 @@ pub(crate) fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
         | IrInst::XmmPmulhw { dst, src }
         | IrInst::XmmShufps { dst, src, .. }
         | IrInst::XmmFpMinMaxP { dst, src, .. }
+        | IrInst::XmmCmpScalar { dst, src, .. }
         | IrInst::XmmUmaxB { dst, src }
         | IrInst::XmmMulUdq { dst, src } => (xb(dst) | xsrc_r(src), xb(dst), 0, false),
         IrInst::XmmPinsrw { dst, .. } => (xb(dst), xb(dst), 0, false),
@@ -593,6 +594,7 @@ pub(crate) fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
         }
         IrInst::GprToXmm { dst_xmm, .. } => (0, xb(dst_xmm), xb(dst_xmm), false),
         IrInst::CvtIntToFp { dst_xmm, .. } => (xb(dst_xmm), xb(dst_xmm), 0, false),
+        IrInst::CvtIntMemToFp { dst_xmm, .. } => (xb(dst_xmm), xb(dst_xmm), 0, false),
         IrInst::CvtFpToInt { src_xmm, .. } => (xb(src_xmm), 0, 0, false),
         IrInst::CvtFpToFp {
             dst_xmm, src_xmm, ..
@@ -1847,6 +1849,7 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::XmmShufps { src, .. }
         | IrInst::XmmCvttps2dq { src, .. }
         | IrInst::XmmFpMinMaxP { src, .. }
+        | IrInst::XmmCmpScalar { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
         | IrInst::XmmCvtI32ToF64 { src, .. }
@@ -1854,6 +1857,9 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::XmmMulUdq { src, .. }
         | IrInst::XmmSqrtP { src, .. } => Some(xmm_safe(src)),
         IrInst::XmmCmp { rhs, .. } => Some(xmm_safe(rhs)),
+        IrInst::CvtIntMemToFp { src_mem, .. } => {
+            Some(src_mem.base == Some(r) || src_mem.index == Some(r))
+        }
         IrInst::XmmInsertLaneMem { addr, .. } => Some(addr.base == Some(r) || addr.index == Some(r)),
         IrInst::XmmDupGpr { src, .. }
         | IrInst::GprToXmm { src_gpr: src, .. }
@@ -1970,6 +1976,7 @@ fn shift_inst_mem_addrs(inst: &IrInst, ivs: &[(u8, u64)]) -> Option<IrInst> {
         | IrInst::XmmShufps { src, .. }
         | IrInst::XmmCvttps2dq { src, .. }
         | IrInst::XmmFpMinMaxP { src, .. }
+        | IrInst::XmmCmpScalar { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
         | IrInst::XmmCvtI32ToF64 { src, .. }
@@ -2583,6 +2590,7 @@ fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
         | IrInst::XmmShufps { src, .. }
         | IrInst::XmmCvttps2dq { src, .. }
         | IrInst::XmmFpMinMaxP { src, .. }
+        | IrInst::XmmCmpScalar { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
         | IrInst::XmmCvtI32ToF64 { src, .. }

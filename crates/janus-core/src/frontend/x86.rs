@@ -98,7 +98,7 @@ impl X86Frontend {
         let mut tbl_via_call_in: BTreeMap<u64, u16> = BTreeMap::new();
         tbl_via_call_in.insert(entry_va, 0);
         let mut processed: BTreeSet<u64> = BTreeSet::new();
-        let mut bound_hints: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
+        let mut bound_hints: BTreeMap<u64, (u8, Width, usize)> = BTreeMap::new();
         let mut switch_tables: BTreeMap<u64, SwitchMeta> = BTreeMap::new();
         let mut fallback_jump_targets: Vec<u64> = Vec::new();
 
@@ -143,8 +143,9 @@ impl X86Frontend {
             processed.insert(bb_start);
             switch_tables.remove(&bb_start);
             let mut va = bb_start;
-            let mut prev_cmp: Option<(u8, bool, u64)> = None;
-            let mut local_and_bound: Option<(u8, bool, usize)> = None;
+            let mut prev_cmp: Option<(u8, Width, u64)> = None;
+            let mut local_and_bound: Option<(u8, Width, usize)> = None;
+            let mut last_local_and_bound: Option<(u8, Width, usize)> = None;
             let mut tbl_bases: [Option<u64>; 16] =
                 known_tbl_bases_in.get(&bb_start).copied().unwrap_or([None; 16]);
             let mut tbl_bases_via_call: u16 = tbl_via_call_in.get(&bb_start).copied().unwrap_or(0);
@@ -166,7 +167,7 @@ impl X86Frontend {
                     let target = inst.near_branch_target();
                     if target >= base_va && target < end_va {
                         if bitness == 64 && matches!(mnemonic, Mnemonic::Jb | Mnemonic::Jbe) {
-                            if let Some((idx_reg, idx_is_32, imm)) = prev_cmp {
+                            if let Some((idx_reg, bound_w, imm)) = prev_cmp {
                                 let count = if mnemonic == Mnemonic::Jbe {
                                     imm.saturating_add(1)
                                 } else {
@@ -174,7 +175,7 @@ impl X86Frontend {
                                 };
                                 if (2..=1024).contains(&count) {
                                     bound_hints
-                                        .insert(target, (idx_reg, idx_is_32, count as usize));
+                                        .insert(target, (idx_reg, bound_w, count as usize));
                                 }
                             }
                         }
@@ -182,7 +183,7 @@ impl X86Frontend {
                     }
                     if next_va >= base_va && next_va < end_va {
                         if bitness == 64 && matches!(mnemonic, Mnemonic::Ja | Mnemonic::Jae) {
-                            if let Some((idx_reg, idx_is_32, imm)) = prev_cmp {
+                            if let Some((idx_reg, bound_w, imm)) = prev_cmp {
                                 let count = if mnemonic == Mnemonic::Ja {
                                     imm.saturating_add(1)
                                 } else {
@@ -190,7 +191,7 @@ impl X86Frontend {
                                 };
                                 if (2..=1024).contains(&count) {
                                     bound_hints
-                                        .insert(next_va, (idx_reg, idx_is_32, count as usize));
+                                        .insert(next_va, (idx_reg, bound_w, count as usize));
                                 }
                             }
                         }
@@ -208,8 +209,13 @@ impl X86Frontend {
                                 .get(&bb_start)
                                 .copied()
                                 .map(|b| (b, false))
-                                .or_else(|| local_and_bound.map(|b| (b, true)));
-                            if let Some(((idx_reg, idx_is_32, count), bound_is_local)) = bound {
+                                .or_else(|| {
+                                    // `movsxd idx, [base + idx*4]; add idx, base; jmp *idx` overwrites
+                                    // `idx` right before `jmp`; allow `try_match_pic_switch_table` to
+                                    // validate the exact `and -> movsxd` window strictly.
+                                    last_local_and_bound.map(|b| (b, true))
+                                });
+                            if let Some(((idx_reg, bound_w, count), bound_is_local)) = bound {
                                 if let Some(m) = try_match_pic_switch_table(
                                     &bb_insts,
                                     code,
@@ -217,7 +223,7 @@ impl X86Frontend {
                                     end_va,
                                     va,
                                     idx_reg,
-                                    idx_is_32,
+                                    bound_w,
                                     count,
                                     bound_is_local,
                                     Some(&tbl_bases),
@@ -237,7 +243,7 @@ impl X86Frontend {
                                             bb_start,
                                             SwitchMeta {
                                                 idx_reg,
-                                                idx_is_32,
+                                                idx_is_32: bound_w != Width::B64,
                                                 base_reg: m.base_reg,
                                                 tmp_reg: m.tmp_reg,
                                                 movsxd_va: m.movsxd_va,
@@ -339,9 +345,13 @@ impl X86Frontend {
                         {
                             let r = inst.op_register(0);
                             let rw = reg_width(r);
-                            let imm = inst.immediate(1);
-                            if matches!(rw, Width::B32 | Width::B64) && imm <= 1023 {
-                                reg_index(r).ok().map(|idx| (idx, rw == Width::B32, imm))
+                            let imm = match rw {
+                                Width::B8 => inst.immediate(1) & 0xFF,
+                                Width::B16 => inst.immediate(1) & 0xFFFF,
+                                _ => inst.immediate(1),
+                            };
+                            if imm <= 1023 {
+                                reg_index(r).ok().map(|idx| (idx, rw, imm))
                             } else {
                                 None
                             }
@@ -377,7 +387,8 @@ impl X86Frontend {
                                 && count.is_power_of_two()
                             {
                                 if let Ok(idx) = reg_index(r) {
-                                    local_and_bound = Some((idx, rw == Width::B32, count as usize));
+                                    local_and_bound = Some((idx, rw, count as usize));
+                                    last_local_and_bound = Some((idx, rw, count as usize));
                                 }
                             } else if let Some((lidx, _, _)) = local_and_bound {
                                 if reg_index(r).ok() == Some(lidx) {
@@ -1519,22 +1530,60 @@ impl X86Frontend {
                     Mnemonic::Pand | Mnemonic::Andps | Mnemonic::Andpd => {
                         lift_xmm_bit(inst, SimdBitOp::And, &mut insts)?
                     }
-                    Mnemonic::Pandn => lift_xmm_bit(inst, SimdBitOp::AndNot, &mut insts)?,
+                    Mnemonic::Pandn | Mnemonic::Andnpd | Mnemonic::Andnps => {
+                        lift_xmm_bit(inst, SimdBitOp::AndNot, &mut insts)?
+                    }
+                    Mnemonic::Cmpsd => insts.push(IrInst::XmmCmpScalar {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                        elem: SimdElem::F64,
+                        pred: inst.immediate8() & 7,
+                    }),
+                    Mnemonic::Cmpss => insts.push(IrInst::XmmCmpScalar {
+                        dst: xmm_index(inst.op_register(0))?,
+                        src: extract_xmm_src(inst, 1)?,
+                        elem: SimdElem::F32,
+                        pred: inst.immediate8() & 7,
+                    }),
                     Mnemonic::Por | Mnemonic::Orps | Mnemonic::Orpd => {
                         lift_xmm_bit(inst, SimdBitOp::Or, &mut insts)?
                     }
-                    Mnemonic::Cvtsi2sd => insts.push(IrInst::CvtIntToFp {
-                        dst_xmm: xmm_index(inst.op_register(0))?,
-                        src_gpr: reg_index(inst.op_register(1))?,
-                        int_width: reg_width(inst.op_register(1)),
-                        fp_elem: SimdElem::F64,
-                    }),
-                    Mnemonic::Cvtsi2ss => insts.push(IrInst::CvtIntToFp {
-                        dst_xmm: xmm_index(inst.op_register(0))?,
-                        src_gpr: reg_index(inst.op_register(1))?,
-                        int_width: reg_width(inst.op_register(1)),
-                        fp_elem: SimdElem::F32,
-                    }),
+                    Mnemonic::Cvtsi2sd => {
+                        let dst_xmm = xmm_index(inst.op_register(0))?;
+                        if inst.op_kind(1) == OpKind::Memory {
+                            insts.push(IrInst::CvtIntMemToFp {
+                                dst_xmm,
+                                src_mem: extract_mem_addr(inst)?,
+                                int_width: mem_width(inst),
+                                fp_elem: SimdElem::F64,
+                            });
+                        } else {
+                            insts.push(IrInst::CvtIntToFp {
+                                dst_xmm,
+                                src_gpr: reg_index(inst.op_register(1))?,
+                                int_width: reg_width(inst.op_register(1)),
+                                fp_elem: SimdElem::F64,
+                            });
+                        }
+                    }
+                    Mnemonic::Cvtsi2ss => {
+                        let dst_xmm = xmm_index(inst.op_register(0))?;
+                        if inst.op_kind(1) == OpKind::Memory {
+                            insts.push(IrInst::CvtIntMemToFp {
+                                dst_xmm,
+                                src_mem: extract_mem_addr(inst)?,
+                                int_width: mem_width(inst),
+                                fp_elem: SimdElem::F32,
+                            });
+                        } else {
+                            insts.push(IrInst::CvtIntToFp {
+                                dst_xmm,
+                                src_gpr: reg_index(inst.op_register(1))?,
+                                int_width: reg_width(inst.op_register(1)),
+                                fp_elem: SimdElem::F32,
+                            });
+                        }
+                    }
                     Mnemonic::Cvttsd2si => {
                         let dst_gpr = reg_index(inst.op_register(0))?;
                         let int_width = reg_width(inst.op_register(0));
@@ -2170,6 +2219,27 @@ fn x86_inst_gpr_reads_writes(inst: &Instruction) -> Option<(u16, u16, bool)> {
             }
             Some((r_mask, w_mask, false))
         }
+        Mnemonic::Imul => {
+            if inst.op_kind(0) != OpKind::Register {
+                return None;
+            }
+            let d_idx = reg_index(inst.op_register(0)).ok()?;
+            let mut r_mask = 0u16;
+            let w_mask = 1u16 << d_idx;
+            if inst.op_count() == 2 {
+                r_mask |= w_mask;
+            }
+            match inst.op_kind(1) {
+                OpKind::Register => {
+                    r_mask |= 1u16 << reg_index(inst.op_register(1)).ok()?;
+                }
+                OpKind::Memory => {
+                    r_mask |= mem_gpr_read_mask(inst)?;
+                }
+                _ => return None,
+            }
+            Some((r_mask, w_mask, false))
+        }
         Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Neg | Mnemonic::Not => {
             let mut r_mask = 0u16;
             let mut w_mask = 0u16;
@@ -2297,12 +2367,11 @@ fn try_match_pic_switch_table(
     end_va: u64,
     jmp_va: u64,
     idx_reg: u8,
-    idx_is_32: bool,
+    bound_w: Width,
     count: usize,
     bound_is_local: bool,
     hoisted_tbl_bases: Option<&[Option<u64>; 16]>,
 ) -> Option<PicSwitchMatch> {
-    let _ = idx_is_32;
     let non_nops: Vec<(u64, Instruction)> = bb_insts
         .iter()
         .copied()
@@ -2464,12 +2533,28 @@ fn try_match_pic_switch_table(
         }
         idx_check_start = found_and?;
     }
+    let mut eff_idx_w = bound_w;
     for (_, inst) in &non_nops[idx_check_start..movsxd_idx] {
+        // Allow same-register zero-extension widening (e.g. `movzbl %r10b, %r10d` after `cmpb $5, %r10b`).
+        if inst.mnemonic() == Mnemonic::Movzx
+            && inst.op_kind(0) == OpKind::Register
+            && inst.op_kind(1) == OpKind::Register
+            && reg_index(inst.op_register(0)).ok() == Some(idx_reg)
+            && reg_index(inst.op_register(1)).ok() == Some(idx_reg)
+            && reg_width(inst.op_register(1)) == eff_idx_w
+            && reg_width(inst.op_register(0)).bytes() > eff_idx_w.bytes()
+        {
+            eff_idx_w = reg_width(inst.op_register(0));
+            continue;
+        }
         if x86_inst_gpr_reads_writes(inst)
             .is_none_or(|(_, w, _)| (w & (1u16 << idx_reg)) != 0)
         {
             return None;
         }
+    }
+    if !matches!(eff_idx_w, Width::B32 | Width::B64) {
+        return None;
     }
 
     // 5. Validate all jump-table entries in `code`.
@@ -2494,7 +2579,8 @@ fn try_match_pic_switch_table(
 
     // 6. Determine whether intervening instructions between `movsxd` and `jmp` can be safely
     //    hoisted before `Terminator::SwitchTable`.
-    let mut can_lower_switch = !add_writes_base && base_reg != tmp_reg;
+    let mut can_lower_switch =
+        !add_writes_base && base_reg != tmp_reg && matches!(bound_w, Width::B32 | Width::B64);
     if can_lower_switch {
         for (idx, (_, inst)) in non_nops.iter().enumerate() {
             if idx <= movsxd_idx || idx == add_idx || idx == jmp_idx {

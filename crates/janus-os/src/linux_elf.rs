@@ -220,6 +220,8 @@ impl MappedElf {
                         guest_base
                             .wrapping_add(r.sym_vaddr.wrapping_sub(min_va))
                             .wrapping_add(r.addend as u64)
+                    } else if matches!(r.sym_name.as_str(), "stdin" | "_IO_2_1_stdin_") {
+                        0x7FFF_B200_0000_0000u64.wrapping_add(r.addend as u64)
                     } else if matches!(r.sym_name.as_str(), "stdout" | "_IO_2_1_stdout_") {
                         0x7FFF_B200_0000_0001u64.wrapping_add(r.addend as u64)
                     } else if matches!(r.sym_name.as_str(), "stderr" | "_IO_2_1_stderr_") {
@@ -245,6 +247,8 @@ impl MappedElf {
                 R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => {
                     let val = if r.sym_vaddr != 0 {
                         guest_base.wrapping_add(r.sym_vaddr.wrapping_sub(min_va))
+                    } else if matches!(r.sym_name.as_str(), "stdin" | "_IO_2_1_stdin_") {
+                        0x7FFF_B200_0000_0000u64
                     } else if matches!(r.sym_name.as_str(), "stdout" | "_IO_2_1_stdout_") {
                         0x7FFF_B200_0000_0001u64
                     } else if matches!(r.sym_name.as_str(), "stderr" | "_IO_2_1_stderr_") {

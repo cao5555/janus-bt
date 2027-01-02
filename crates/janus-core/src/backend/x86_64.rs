@@ -556,6 +556,7 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
                 | IrInst::XmmShufps { dst, src, .. }
                 | IrInst::XmmCvttps2dq { dst, src }
                 | IrInst::XmmFpMinMaxP { dst, src, .. }
+                | IrInst::XmmCmpScalar { dst, src, .. }
                 | IrInst::XmmSqrtP { dst, src, .. } => {
                     ug(dst, &mut xmm_uses, &mut xmm_score, w);
                     tally_xsrc(src, &mut gpr_uses, &mut gpr_score, &mut xmm_uses, &mut xmm_score, w);
@@ -614,6 +615,10 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
                 }
                 IrInst::CvtFpMemToInt { dst_gpr, src_mem, .. } => {
                     ug(dst_gpr, &mut gpr_uses, &mut gpr_score, w);
+                    tally_addr(src_mem, &mut gpr_uses, &mut gpr_score, w);
+                }
+                IrInst::CvtIntMemToFp { dst_xmm, src_mem, .. } => {
+                    ug(dst_xmm, &mut xmm_uses, &mut xmm_score, w);
                     tally_addr(src_mem, &mut gpr_uses, &mut gpr_score, w);
                 }
                 _ => {}
@@ -2692,6 +2697,25 @@ impl X64Emitter {
                     self.store_xmm(dst, d_hx, SimdElem::Bits128);
                 }
             }
+            IrInst::XmmCmpScalar {
+                dst,
+                src,
+                elem,
+                pred,
+            } => {
+                let d_hx = self.load_xmm(XSCR0, dst, SimdElem::Bits128);
+                let s_hx = self.load_xmm_src(XSCR1, src, elem);
+                let prefix = if matches!(elem, SimdElem::F64) {
+                    Some(0xF2)
+                } else {
+                    Some(0xF3)
+                };
+                self.sse_rr(prefix, 0xC2, d_hx, s_hx);
+                self.emit_u8(pred & 7);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
             IrInst::XmmSqrtP { dst, src, elem } => {
                 let d_hx = self.pinned_xmm(dst).unwrap_or(XSCR0);
                 let s_hx = self.load_xmm_src(XSCR1, src, SimdElem::Bits128);
@@ -3584,6 +3608,26 @@ impl X64Emitter {
                 self.emit_bytes(&[0x0F, 0x2C, modrm(3, d_hr, s_hx)]);
                 if self.pinned_gpr(dst_gpr).is_none() {
                     self.store_guest_gpr(dst_gpr, d_hr, int_width);
+                }
+            }
+            IrInst::CvtIntMemToFp {
+                dst_xmm,
+                src_mem,
+                int_width,
+                fp_elem,
+            } => {
+                self.emit_load_addr(int_width, RAX, src_mem);
+                let d_hx = self.load_xmm(XSCR0, dst_xmm, SimdElem::Bits128);
+                let prefix = if matches!(fp_elem, SimdElem::F64) {
+                    0xF2
+                } else {
+                    0xF3
+                };
+                self.emit_u8(prefix);
+                self.rex(int_width.is_64(), d_hx, RAX, false);
+                self.emit_bytes(&[0x0F, 0x2A, modrm(3, d_hx, RAX)]);
+                if self.pinned_xmm(dst_xmm).is_none() {
+                    self.store_xmm(dst_xmm, d_hx, SimdElem::Bits128);
                 }
             }
             IrInst::CvtFpMemToInt {

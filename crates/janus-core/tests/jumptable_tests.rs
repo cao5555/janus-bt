@@ -2064,3 +2064,150 @@ fn test_phase72_stb_image_mem_ops_and_sse2_exec_exact() {
         assert_eq!(got, exp, "pslldq ${sh}");
     }
 }
+
+#[test]
+fn test_phase73_narrow_cmpb_movzbl_self_idx_pic_switch_discovers_all_targets() {
+    // Pattern from `stbi__create_png_image_raw` (`0x17c00..0x17c69`):
+    //   cmpb   $5, %r10b               (41 80 FA 05)
+    //   ja     default                 (77 rel8)
+    //   movzbl %r10b, %r10d            (45 0F B6 D2)  <- widens B8 -> B32 on same reg!
+    //   leaq   tbl(%rip), %rax         (48 8D 05 disp32)
+    //   movslq (%rax,%r10,4), %r10     (4E 63 14 90)  <- tmp == idx == r10!
+    //   addq   %rax, %r10              (49 01 C2)
+    //   jmpq   *%r10                   (41 FF E2)
+    let mut code = Vec::with_capacity(256);
+    code.extend_from_slice(&[
+        0x41, 0x80, 0xFA, 0x05, // cmpb $5, %r10b
+        0x77, 0x00, // ja default (patch at [5])
+        0x45, 0x0F, 0xB6, 0xD2, // movzbl %r10b, %r10d
+        0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, // leaq tbl(%rip), %rax (patch at [13..17], next_ip=17)
+        0x4E, 0x63, 0x14, 0x90, // movslq (%rax,%r10,4), %r10
+        0x49, 0x01, 0xC2, // addq %rax, %r10
+        0x41, 0xFF, 0xE2, // jmpq *%r10
+    ]);
+    let mut case_offs = Vec::new();
+    for val in [10u32, 20, 30, 40, 50, 60] {
+        case_offs.push(code.len());
+        code.push(0xB8);
+        code.extend_from_slice(&val.to_le_bytes());
+        code.push(0xC3);
+    }
+    let default_off = code.len();
+    code.push(0xB8);
+    code.extend_from_slice(&99u32.to_le_bytes());
+    code.push(0xC3);
+
+    let tbl_off = code.len();
+    for &co in &case_offs {
+        let rel = (co as i32) - (tbl_off as i32);
+        code.extend_from_slice(&rel.to_le_bytes());
+    }
+    code[5] = (default_off - 6) as u8;
+    let lea_disp = (tbl_off as i32) - 17;
+    code[13..17].copy_from_slice(&lea_disp.to_le_bytes());
+    let base_va = code.as_ptr() as u64;
+
+    let (ir, _, extra) = X86Frontend
+        .lift_region_with_targets(&code, base_va, base_va, GuestArch::X86_64, false)
+        .expect("lift narrow cmpb+movzbl switch");
+    assert!(
+        !ir.blocks
+            .iter()
+            .any(|b| matches!(b.term, Terminator::SwitchTable { .. })),
+        "narrow bound with tmp==idx must fall back cleanly to IndirectBranch"
+    );
+    let mut expected: Vec<u64> = case_offs.iter().map(|&o| base_va + o as u64).collect();
+    expected.sort_unstable();
+    assert_eq!(extra, expected, "must discover all 6 target VAs from cmpb+movzbl jump table");
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_phase73_andnpd_and_cmpsd_all_predicates_exec_exact() {
+    use janus_core::runtime::{EngineConfig, ExecutionEngine};
+    use janus_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSI};
+
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+
+    // 1. `andnpd %xmm1, %xmm0; ret` (66 0F 55 C1 C3): (~dst) & src
+    let code_andnpd: [u8; 5] = [0x66, 0x0F, 0x55, 0xC1, 0xC3];
+    let reg_a = eng
+        .compile_region(&code_andnpd, code_andnpd.as_ptr() as u64, code_andnpd.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile andnpd");
+    let mut sta = CpuState::new(code_andnpd.as_ptr() as u64, false);
+    sta.xmm[0] = [0xFF00_F0F0_AAAA_5555, 0x1234_5678_9ABC_DEF0];
+    sta.xmm[1] = [0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_0000_FFFF_0000];
+    reg_a.execute_once(&mut sta);
+    assert_eq!(sta.xmm[0], [!0xFF00_F0F0_AAAA_5555u64, (!0x1234_5678_9ABC_DEF0u64) & 0xFFFF_0000_FFFF_0000]);
+
+    // 2. All 8 `cmpsd` predicates (0..=7) + upper-64b & EFLAGS preservation!
+    let hi_sentinel = 0xCAFE_BABE_1234_5678u64;
+    let pairs: [(f64, f64); 6] = [
+        (1.0, 2.0),
+        (2.0, 2.0),
+        (3.0, 2.0),
+        (0.0, -0.0),
+        (f64::NAN, 2.0),
+        (2.0, f64::NAN),
+    ];
+    for pred in 0..8u8 {
+        // cmpq %rsi, %rdi; cmpsd $pred, %xmm1, %xmm0; setg %al; ret
+        let code: [u8; 12] = [
+            0x48, 0x39, 0xF7,
+            0xF2, 0x0F, 0xC2, 0xC1, pred,
+            0x0F, 0x9F, 0xC0,
+            0xC3,
+        ];
+        let reg = eng
+            .compile_region(&code, code.as_ptr() as u64, code.as_ptr() as u64, GuestArch::X86_64)
+            .expect("compile cmpsd");
+        for &(a, b) in &pairs {
+            let exp_bool = match pred {
+                0 => a == b,
+                1 => a < b,
+                2 => a <= b,
+                3 => a.is_nan() || b.is_nan(),
+                4 => !(a == b),
+                5 => !(a < b),
+                6 => !(a <= b),
+                7 => !a.is_nan() && !b.is_nan(),
+                _ => unreachable!(),
+            };
+            let exp_lo = if exp_bool { u64::MAX } else { 0u64 };
+            let mut st = CpuState::new(code.as_ptr() as u64, false);
+            st.regs[REG_RDI as usize] = 10;
+            st.regs[REG_RSI as usize] = 3;
+            st.xmm[0] = [a.to_bits(), hi_sentinel];
+            st.xmm[1] = [b.to_bits(), 0xDEAD_BEEF_DEAD_BEEFu64];
+            reg.execute_once(&mut st);
+            assert_eq!(st.xmm[0][0], exp_lo, "cmpsd pred={pred} ({a}, {b})");
+            assert_eq!(st.xmm[0][1], hi_sentinel, "cmpsd pred={pred} clobbered hi64");
+            assert_eq!(st.regs[REG_RAX as usize] & 0xFF, 1, "cmpsd pred={pred} clobbered EFLAGS");
+        }
+    }
+
+    // 3. `cmpss $1, %xmm1, %xmm0; ret` (F3 0F C2 C1 01 C3): preserves upper 96 bits!
+    let code_cmpss: [u8; 6] = [0xF3, 0x0F, 0xC2, 0xC1, 0x01, 0xC3];
+    let reg_ss = eng
+        .compile_region(&code_cmpss, code_cmpss.as_ptr() as u64, code_cmpss.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile cmpss");
+    let mut sts = CpuState::new(code_cmpss.as_ptr() as u64, false);
+    sts.xmm[0] = [((1.0f32.to_bits() as u64) | (0xABCD_1234u64 << 32)), hi_sentinel];
+    sts.xmm[1] = [2.0f32.to_bits() as u64, 0];
+    reg_ss.execute_once(&mut sts);
+    assert_eq!(sts.xmm[0][0], 0xABCD_1234_FFFF_FFFFu64, "cmpss lt preserves bits 32..63");
+    assert_eq!(sts.xmm[0][1], hi_sentinel, "cmpss preserves hi64");
+
+    // 4. `cvtsi2sdq (%rdi), %xmm0; ret` (F2 48 0F 2A 07 C3) — preserves upper 64 bits!
+    let code_cvtm: [u8; 6] = [0xF2, 0x48, 0x0F, 0x2A, 0x07, 0xC3];
+    let reg_cvtm = eng
+        .compile_region(&code_cvtm, code_cvtm.as_ptr() as u64, code_cvtm.as_ptr() as u64, GuestArch::X86_64)
+        .expect("compile cvtsi2sdq mem");
+    let iv: i64 = -1234567;
+    let mut stcm = CpuState::new(code_cvtm.as_ptr() as u64, false);
+    stcm.regs[REG_RDI as usize] = &iv as *const i64 as u64;
+    stcm.xmm[0] = [0, hi_sentinel];
+    reg_cvtm.execute_once(&mut stcm);
+    assert_eq!(f64::from_bits(stcm.xmm[0][0]), -1234567.0);
+    assert_eq!(stcm.xmm[0][1], hi_sentinel);
+}

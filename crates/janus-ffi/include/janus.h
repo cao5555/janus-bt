@@ -121,6 +121,13 @@ int32_t janus_x64_runtime_handle_pic_miss(
 );
 JanusIbcEntry *janus_x64_runtime_ibc_ptr(JanusX64Runtime *rt);
 int32_t janus_x64_runtime_stats(const JanusX64Runtime *rt, JanusRuntimeStats *out_stats);
+int32_t janus_x64_runtime_run_arm64_native(
+    JanusX64Runtime *rt,
+    const uint8_t *guest_code,
+    size_t guest_len,
+    uint64_t base_va,
+    JanusCpuState *state
+);
 
 /* Darwin libSystem & SysV x86_64 thunk metadata + Mach-O runner (`janus-ffi`) */
 size_t janus_darwin_thunk_count(void);

@@ -4509,6 +4509,56 @@ impl Arm64Backend {
                         em.emit(0x6E60_1C00 | (s << 16) | (d << 5) | 16); // BSL V16.16B, Vd.16B, Vs.16B
                         em.emit(neon_orr_16b(d, 16, 16));
                     }
+                    IrInst::XmmCmpScalar {
+                        dst,
+                        src,
+                        elem,
+                        pred,
+                    } => {
+                        let d = dst as u32;
+                        let s = em.load_xmm_src(18, src, elem);
+                        let is_f64 = matches!(elem, SimdElem::F64);
+                        let (fcmeq, fcmgt, fcmge, ins0) = if is_f64 {
+                            (0x5E60_E400u32, 0x7EE0_E400u32, 0x7E60_E400u32, 0x6E08_0600u32)
+                        } else {
+                            (0x5E20_E400u32, 0x7EA0_E400u32, 0x7E20_E400u32, 0x6E04_0600u32)
+                        };
+                        match pred & 7 {
+                            0 => em.emit(fcmeq | (s << 16) | (d << 5) | 16), // EQ
+                            1 => em.emit(fcmgt | (d << 16) | (s << 5) | 16), // LT (s > d)
+                            2 => em.emit(fcmge | (d << 16) | (s << 5) | 16), // LE (s >= d)
+                            3 => {
+                                // UNORD: !(d == d && s == s)
+                                em.emit(fcmeq | (d << 16) | (d << 5) | 16);
+                                em.emit(fcmeq | (s << 16) | (s << 5) | 17);
+                                em.emit(0x0E31_1E10); // AND V16.8B, V16.8B, V17.8B
+                                em.emit(0x2E20_5A10); // NOT V16.8B, V16.8B
+                            }
+                            4 => {
+                                // NEQ: !(d == s)
+                                em.emit(fcmeq | (s << 16) | (d << 5) | 16);
+                                em.emit(0x2E20_5A10); // NOT V16.8B, V16.8B
+                            }
+                            5 => {
+                                // NLT: !(d < s)
+                                em.emit(fcmgt | (d << 16) | (s << 5) | 16);
+                                em.emit(0x2E20_5A10); // NOT V16.8B, V16.8B
+                            }
+                            6 => {
+                                // NLE: !(d <= s)
+                                em.emit(fcmge | (d << 16) | (s << 5) | 16);
+                                em.emit(0x2E20_5A10); // NOT V16.8B, V16.8B
+                            }
+                            _ => {
+                                // ORD: (d == d && s == s)
+                                em.emit(fcmeq | (d << 16) | (d << 5) | 16);
+                                em.emit(fcmeq | (s << 16) | (s << 5) | 17);
+                                em.emit(0x0E31_1E10); // AND V16.8B, V16.8B, V17.8B
+                            }
+                        }
+                        // Write only low scalar lane (zero NZCV clobber, preserves upper lanes!).
+                        em.emit(ins0 | d);
+                    }
                     IrInst::XmmPshufw {
                         dst,
                         src,
@@ -4551,6 +4601,18 @@ impl Arm64Backend {
                             dst_gpr as u32,
                             src_xmm as u32,
                         ));
+                    }
+                    IrInst::CvtIntMemToFp {
+                        dst_xmm,
+                        src_mem,
+                        int_width,
+                        fp_elem,
+                    } => {
+                        let s = em.load_operand(SCR0, Operand::Mem(src_mem), int_width, MemOrder::Tso, caps);
+                        let is_f64 = matches!(fp_elem, SimdElem::F64);
+                        em.emit(scvtf(int_width.is_64(), is_f64, 16, s));
+                        let ins0 = if is_f64 { 0x6E08_0600u32 } else { 0x6E04_0600u32 };
+                        em.emit(ins0 | (dst_xmm as u32));
                     }
                     IrInst::CvtFpMemToInt {
                         dst_gpr,

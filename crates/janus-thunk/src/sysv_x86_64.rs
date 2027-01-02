@@ -18,6 +18,7 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+pub const SYSV_FAKE_STDIN: u64 = 0x7FFF_B200_0000_0000;
 pub const SYSV_FAKE_STDOUT: u64 = 0x7FFF_B200_0000_0001;
 pub const SYSV_FAKE_STDERR: u64 = 0x7FFF_B200_0000_0002;
 pub const SYSV_IMPORT_STUB_BASE: u64 = 0x7FFF_B300_0000_0000;
@@ -448,6 +449,310 @@ pub fn thunk_x64_ldexpf(st: &mut CpuState) {
     let x = xmm_f32(st, 0);
     let exp = arg_u64(st, REG_RDI) as i32;
     set_xmm0_f32(st, exact_ldexp_f32(x, exp));
+}
+
+pub fn thunk_x64_frexp(st: &mut CpuState) {
+    let x = xmm_f64(st, 0);
+    let exp_ptr = arg_ptr(st, REG_RDI) as *mut i32;
+    let (m, e) = if x == 0.0 || !x.is_finite() {
+        (x, 0i32)
+    } else {
+        let bits = x.to_bits();
+        let sign = bits & (1u64 << 63);
+        let biased = ((bits >> 52) & 0x7FF) as i32;
+        if biased == 0 {
+            // Subnormal: scale up by 2^64 into normal range.
+            let scaled = x.abs() * f64::from_bits(((64 + 1023) as u64) << 52);
+            let sb = scaled.to_bits();
+            let sexp = ((sb >> 52) & 0x7FF) as i32;
+            let mant = f64::from_bits(sign | (sb & ((1u64 << 52) - 1)) | (1022u64 << 52));
+            (mant, sexp - 1022 - 64)
+        } else {
+            let mant = f64::from_bits(sign | (bits & ((1u64 << 52) - 1)) | (1022u64 << 52));
+            (mant, biased - 1022)
+        }
+    };
+    if !exp_ptr.is_null() {
+        unsafe { ptr::write_unaligned(exp_ptr, e) };
+    }
+    set_xmm0_f64(st, m);
+}
+
+pub fn thunk_x64_acos(st: &mut CpuState) {
+    set_xmm0_f64(st, xmm_f64(st, 0).acos());
+}
+
+pub fn thunk_x64_asin(st: &mut CpuState) {
+    set_xmm0_f64(st, xmm_f64(st, 0).asin());
+}
+
+pub fn thunk_x64_log10(st: &mut CpuState) {
+    set_xmm0_f64(st, xmm_f64(st, 0).log10());
+}
+
+// --- Locale, Errno, Time, String, Ctype, Stdio Stubs & setjmp/longjmp (Lua 5.4.7) ---
+
+thread_local! {
+    static GUEST_ERRNO: std::cell::UnsafeCell<i32> = const { std::cell::UnsafeCell::new(0) };
+}
+
+#[repr(C)]
+struct LinuxLconv {
+    decimal_point: *const u8,
+    thousands_sep: *const u8,
+    grouping: *const u8,
+    int_curr_symbol: *const u8,
+    currency_symbol: *const u8,
+    mon_decimal_point: *const u8,
+    mon_thousands_sep: *const u8,
+    mon_grouping: *const u8,
+    positive_sign: *const u8,
+    negative_sign: *const u8,
+    int_frac_digits: u8,
+    frac_digits: u8,
+    p_cs_precedes: u8,
+    p_sep_by_space: u8,
+    n_cs_precedes: u8,
+    n_sep_by_space: u8,
+    p_sign_posn: u8,
+    n_sign_posn: u8,
+    int_p_cs_precedes: u8,
+    int_p_sep_by_space: u8,
+    int_n_cs_precedes: u8,
+    int_n_sep_by_space: u8,
+    int_p_sign_posn: u8,
+    int_n_sign_posn: u8,
+}
+
+unsafe impl Send for LinuxLconv {}
+unsafe impl Sync for LinuxLconv {}
+
+static C_DOT: &[u8] = b".\0";
+static C_EMPTY: &[u8] = b"\0";
+static C_ERR_MSG: &[u8] = b"unknown error\0";
+static C_LCONV: OnceLock<LinuxLconv> = OnceLock::new();
+
+pub fn thunk_x64_errno_location(st: &mut CpuState) {
+    let ptr = GUEST_ERRNO.with(|c| c.get());
+    set_ret(st, ptr as u64);
+}
+
+pub fn thunk_x64_localeconv(st: &mut CpuState) {
+    let lc = C_LCONV.get_or_init(|| LinuxLconv {
+        decimal_point: C_DOT.as_ptr(),
+        thousands_sep: C_EMPTY.as_ptr(),
+        grouping: C_EMPTY.as_ptr(),
+        int_curr_symbol: C_EMPTY.as_ptr(),
+        currency_symbol: C_EMPTY.as_ptr(),
+        mon_decimal_point: C_EMPTY.as_ptr(),
+        mon_thousands_sep: C_EMPTY.as_ptr(),
+        mon_grouping: C_EMPTY.as_ptr(),
+        positive_sign: C_EMPTY.as_ptr(),
+        negative_sign: C_EMPTY.as_ptr(),
+        int_frac_digits: 127,
+        frac_digits: 127,
+        p_cs_precedes: 127,
+        p_sep_by_space: 127,
+        n_cs_precedes: 127,
+        n_sep_by_space: 127,
+        p_sign_posn: 127,
+        n_sign_posn: 127,
+        int_p_cs_precedes: 127,
+        int_p_sep_by_space: 127,
+        int_n_cs_precedes: 127,
+        int_n_sep_by_space: 127,
+        int_p_sign_posn: 127,
+        int_n_sign_posn: 127,
+    });
+    set_ret(st, (lc as *const LinuxLconv) as u64);
+}
+
+pub fn thunk_x64_strerror(st: &mut CpuState) {
+    let errnum = arg_u64(st, REG_RDI) as i32;
+    let msg: &'static [u8] = match errnum {
+        0 => b"Success\0",
+        1 => b"Operation not permitted\0",
+        2 => b"No such file or directory\0",
+        5 => b"Input/output error\0",
+        9 => b"Bad file descriptor\0",
+        12 => b"Cannot allocate memory\0",
+        13 => b"Permission denied\0",
+        22 => b"Invalid argument\0",
+        33 => b"Numerical argument out of domain\0",
+        34 => b"Numerical result out of range\0",
+        _ => C_ERR_MSG,
+    };
+    set_ret(st, msg.as_ptr() as u64);
+}
+
+pub fn thunk_x64_time(st: &mut CpuState) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let tloc = arg_ptr(st, REG_RDI) as *mut i64;
+    if !tloc.is_null() {
+        unsafe { ptr::write_unaligned(tloc, secs) };
+    }
+    set_ret(st, secs as u64);
+}
+
+pub fn thunk_x64_clock(st: &mut CpuState) {
+    // POSIX/glibc CLOCKS_PER_SEC == 1_000_000
+    let micros = monotonic_nanos() / 1_000;
+    set_ret(st, micros);
+}
+
+pub fn thunk_x64_strpbrk(st: &mut CpuState) {
+    let s = arg_ptr(st, REG_RDI) as *const u8;
+    let accept = arg_ptr(st, REG_RSI) as *const u8;
+    if s.is_null() || accept.is_null() {
+        set_ret(st, 0);
+        return;
+    }
+    unsafe {
+        let ab = read_cstr_bytes(accept);
+        let mut i = 0usize;
+        loop {
+            let c = *s.add(i);
+            if c == 0 {
+                set_ret(st, 0);
+                return;
+            }
+            if ab.contains(&c) {
+                set_ret(st, s.add(i) as u64);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+pub fn thunk_x64_strspn(st: &mut CpuState) {
+    let s = arg_ptr(st, REG_RDI) as *const u8;
+    let accept = arg_ptr(st, REG_RSI) as *const u8;
+    if s.is_null() || accept.is_null() {
+        set_ret(st, 0);
+        return;
+    }
+    unsafe {
+        let ab = read_cstr_bytes(accept);
+        let mut i = 0usize;
+        while {
+            let c = *s.add(i);
+            c != 0 && ab.contains(&c)
+        } {
+            i += 1;
+        }
+        set_ret(st, i as u64);
+    }
+}
+
+#[inline]
+fn ctype_ret(st: &mut CpuState, pred: bool) {
+    set_ret(st, pred as u64);
+}
+
+pub fn thunk_x64_isalnum(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    ctype_ret(st, (0..=255).contains(&c) && (c as u8).is_ascii_alphanumeric());
+}
+pub fn thunk_x64_isalpha(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    ctype_ret(st, (0..=255).contains(&c) && (c as u8).is_ascii_alphabetic());
+}
+pub fn thunk_x64_iscntrl(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    ctype_ret(st, (0..=255).contains(&c) && (c as u8).is_ascii_control());
+}
+pub fn thunk_x64_islower(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    ctype_ret(st, (0..=255).contains(&c) && (c as u8).is_ascii_lowercase());
+}
+pub fn thunk_x64_ispunct(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    ctype_ret(st, (0..=255).contains(&c) && (c as u8).is_ascii_punctuation());
+}
+pub fn thunk_x64_isgraph(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    ctype_ret(st, (0x21..=0x7E).contains(&c));
+}
+pub fn thunk_x64_isspace(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    ctype_ret(st, matches!(c, 0x20 | 0x09..=0x0D));
+}
+pub fn thunk_x64_isupper(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    ctype_ret(st, (0..=255).contains(&c) && (c as u8).is_ascii_uppercase());
+}
+pub fn thunk_x64_isxdigit(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    ctype_ret(st, (0..=255).contains(&c) && (c as u8).is_ascii_hexdigit());
+}
+
+// Minimal file stdio stubs (referenced by Lua lauxlib.c luaL_loadfilex).
+pub fn thunk_x64_ret_eof(st: &mut CpuState) {
+    set_ret(st, (-1i32) as i64 as u64);
+}
+pub fn thunk_x64_ret1(st: &mut CpuState) {
+    set_ret(st, 1);
+}
+
+/// SysV x86_64 `setjmp(jmp_buf env = RDI) -> 0`:
+/// Saves callee-saved GPRs `[RBX, RBP, R12, R13, R14, R15]`, caller `RSP = RSP+8`, and `ret_va = *(u64*)RSP`.
+pub fn thunk_x64_setjmp(st: &mut CpuState) {
+    let env = arg_ptr(st, REG_RDI) as *mut u64;
+    if !env.is_null() {
+        let rsp = st.regs[REG_RSP as usize];
+        let ret_va = if rsp != 0 {
+            unsafe { (rsp as *const u64).read_unaligned() }
+        } else {
+            0
+        };
+        unsafe {
+            ptr::write_unaligned(env.add(0), st.regs[janus_core::state::REG_RBX as usize]);
+            ptr::write_unaligned(env.add(1), st.regs[janus_core::state::REG_RBP as usize]);
+            ptr::write_unaligned(env.add(2), st.regs[janus_core::state::REG_R12 as usize]);
+            ptr::write_unaligned(env.add(3), st.regs[janus_core::state::REG_R13 as usize]);
+            ptr::write_unaligned(env.add(4), st.regs[janus_core::state::REG_R14 as usize]);
+            ptr::write_unaligned(env.add(5), st.regs[janus_core::state::REG_R15 as usize]);
+            ptr::write_unaligned(env.add(6), rsp.wrapping_add(8));
+            ptr::write_unaligned(env.add(7), ret_va);
+        }
+    }
+    set_ret(st, 0);
+}
+
+/// SysV x86_64 `longjmp(jmp_buf env = RDI, int val = ESI)`:
+/// Restores `[RBX, RBP, R12, R13, R14, R15]`, sets guest `RSP = env[6] - 8` with `*(u64*)RSP = env[7]`
+/// (so standard thunk epilogue pops `ret_va = env[7]`, fails shadow-RAS compare `SCR0 != X22`,
+/// and cleanly unwinds to the Rust runtime loop at `state.rip = env[7]`!), and sets `RAX = val?val:1`.
+pub fn thunk_x64_longjmp(st: &mut CpuState) {
+    let env = arg_ptr(st, REG_RDI) as *const u64;
+    let val = arg_u64(st, REG_RSI) as i32;
+    let ret = if val == 0 { 1i64 } else { val as i64 };
+    if !env.is_null() {
+        unsafe {
+            st.regs[janus_core::state::REG_RBX as usize] = ptr::read_unaligned(env.add(0));
+            st.regs[janus_core::state::REG_RBP as usize] = ptr::read_unaligned(env.add(1));
+            st.regs[janus_core::state::REG_R12 as usize] = ptr::read_unaligned(env.add(2));
+            st.regs[janus_core::state::REG_R13 as usize] = ptr::read_unaligned(env.add(3));
+            st.regs[janus_core::state::REG_R14 as usize] = ptr::read_unaligned(env.add(4));
+            st.regs[janus_core::state::REG_R15 as usize] = ptr::read_unaligned(env.add(5));
+            let caller_rsp = ptr::read_unaligned(env.add(6));
+            let ret_va = ptr::read_unaligned(env.add(7));
+            // Push ret_va at caller_rsp - 8 so BOTH the out-of-line runtime dispatch AND the
+            // inline ARM64 thunk trampoline pop ret_va cleanly and restore RSP == caller_rsp.
+            // (If the caller is inside a nested BL frame, SCR0 != X22 triggers slow_exit unwind!)
+            let new_rsp = caller_rsp.wrapping_sub(8);
+            if new_rsp != 0 {
+                ptr::write_unaligned(new_rsp as *mut u64, ret_va);
+            }
+            st.regs[REG_RSP as usize] = new_rsp;
+            st.rip = ret_va;
+        }
+    }
+    set_ret(st, ret as u64);
 }
 
 // --- Allocator Thunks (4) ---
@@ -1908,6 +2213,38 @@ const SYSV_X86_64_THUNKS: &[(&str, NativeThunkFn)] = &[
     ("fmod", thunk_x64_fmod),
     ("ldexp", thunk_x64_ldexp),
     ("ldexpf", thunk_x64_ldexpf),
+    ("frexp", thunk_x64_frexp),
+    ("acos", thunk_x64_acos),
+    ("asin", thunk_x64_asin),
+    ("log10", thunk_x64_log10),
+    ("__errno_location", thunk_x64_errno_location),
+    ("localeconv", thunk_x64_localeconv),
+    ("strerror", thunk_x64_strerror),
+    ("time", thunk_x64_time),
+    ("clock", thunk_x64_clock),
+    ("strpbrk", thunk_x64_strpbrk),
+    ("strspn", thunk_x64_strspn),
+    ("strcoll", thunk_x64_strcmp),
+    ("isalnum", thunk_x64_isalnum),
+    ("isalpha", thunk_x64_isalpha),
+    ("iscntrl", thunk_x64_iscntrl),
+    ("islower", thunk_x64_islower),
+    ("ispunct", thunk_x64_ispunct),
+    ("isgraph", thunk_x64_isgraph),
+    ("isspace", thunk_x64_isspace),
+    ("isupper", thunk_x64_isupper),
+    ("isxdigit", thunk_x64_isxdigit),
+    ("fopen", thunk_x64_ret0),
+    ("freopen", thunk_x64_ret0),
+    ("fclose", thunk_x64_ret_eof),
+    ("getc", thunk_x64_ret_eof),
+    ("fread", thunk_x64_ret0),
+    ("feof", thunk_x64_ret1),
+    ("ferror", thunk_x64_ret0),
+    ("setjmp", thunk_x64_setjmp),
+    ("_setjmp", thunk_x64_setjmp),
+    ("longjmp", thunk_x64_longjmp),
+    ("_longjmp", thunk_x64_longjmp),
     ("malloc", thunk_x64_malloc),
     ("calloc", thunk_x64_calloc),
     ("realloc", thunk_x64_realloc),
@@ -2457,7 +2794,7 @@ mod tests {
 
     #[test]
     fn test_sysv_x64_mem_and_string_thunks() {
-        assert_eq!(sysv_x86_64_thunk_count(), 81);
+        assert_eq!(sysv_x86_64_thunk_count(), 113);
         assert!(lookup_sysv_x86_64_thunk("memcpy@GLIBC_2.14").is_some());
         assert!(lookup_sysv_x86_64_thunk("pow@@GLIBC_2.29").is_some());
         assert!(lookup_sysv_x86_64_thunk("_strlen").is_some());
@@ -3028,5 +3365,153 @@ mod tests {
         st.regs[REG_RDI as usize] = 128;
         thunk_x64_ldexpf(&mut st);
         assert_eq!(xmm_f32(&st, 0), f32::INFINITY);
+    }
+
+    #[test]
+    fn test_phase73_lua_sysv_thunks_and_setjmp_longjmp() {
+        let mut st = CpuState::default();
+
+        // __errno_location & localeconv & strerror
+        thunk_x64_errno_location(&mut st);
+        let ep = st.regs[REG_RAX as usize] as *mut i32;
+        assert!(!ep.is_null());
+        unsafe { *ep = 22 };
+        thunk_x64_errno_location(&mut st);
+        assert_eq!(unsafe { *(st.regs[REG_RAX as usize] as *const i32) }, 22);
+
+        thunk_x64_localeconv(&mut st);
+        let lc = st.regs[REG_RAX as usize] as *const LinuxLconv;
+        assert!(!lc.is_null());
+        assert_eq!(unsafe { read_cstr_bytes((*lc).decimal_point) }, b".");
+        assert_eq!(unsafe { read_cstr_bytes((*lc).thousands_sep) }, b"");
+
+        st.regs[REG_RDI as usize] = 22;
+        thunk_x64_strerror(&mut st);
+        assert_eq!(
+            unsafe { read_cstr_bytes(st.regs[REG_RAX as usize] as *const u8) },
+            b"Invalid argument"
+        );
+
+        // time & clock
+        let mut tloc: i64 = 0;
+        st.regs[REG_RDI as usize] = (&mut tloc as *mut i64) as u64;
+        thunk_x64_time(&mut st);
+        assert!(tloc > 1_700_000_000);
+        assert_eq!(st.regs[REG_RAX as usize] as i64, tloc);
+
+        thunk_x64_clock(&mut st);
+        let c1 = st.regs[REG_RAX as usize];
+        thunk_x64_clock(&mut st);
+        assert!(st.regs[REG_RAX as usize] >= c1);
+
+        // strpbrk / strspn / strcoll
+        let hay = b"abc123def\0";
+        st.regs[REG_RDI as usize] = hay.as_ptr() as u64;
+        st.regs[REG_RSI as usize] = b"92\0".as_ptr() as u64;
+        thunk_x64_strpbrk(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], unsafe { hay.as_ptr().add(4) } as u64);
+
+        st.regs[REG_RDI as usize] = hay.as_ptr() as u64;
+        st.regs[REG_RSI as usize] = b"cba\0".as_ptr() as u64;
+        thunk_x64_strspn(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], 3);
+
+        assert_eq!(
+            lookup_sysv_x86_64_thunk("strcoll").unwrap() as usize,
+            thunk_x64_strcmp as *const () as usize
+        );
+
+        // ctype predicates
+        let check_ct = |f: NativeThunkFn, ch: u8, exp: bool| {
+            let mut s = CpuState::default();
+            s.regs[REG_RDI as usize] = ch as u64;
+            f(&mut s);
+            assert_eq!(s.regs[REG_RAX as usize], exp as u64);
+        };
+        check_ct(thunk_x64_isalnum, b'Z', true);
+        check_ct(thunk_x64_isalnum, b'_', false);
+        check_ct(thunk_x64_isalpha, b'a', true);
+        check_ct(thunk_x64_isalpha, b'5', false);
+        check_ct(thunk_x64_iscntrl, b'\n', true);
+        check_ct(thunk_x64_iscntrl, b' ', false);
+        check_ct(thunk_x64_islower, b'm', true);
+        check_ct(thunk_x64_islower, b'M', false);
+        check_ct(thunk_x64_ispunct, b'!', true);
+        check_ct(thunk_x64_ispunct, b'A', false);
+        check_ct(thunk_x64_isgraph, b'~', true);
+        check_ct(thunk_x64_isgraph, b' ', false);
+        check_ct(thunk_x64_isspace, b'\t', true);
+        check_ct(thunk_x64_isspace, b'x', false);
+        check_ct(thunk_x64_isupper, b'Q', true);
+        check_ct(thunk_x64_isupper, b'q', false);
+        check_ct(thunk_x64_isxdigit, b'f', true);
+        check_ct(thunk_x64_isxdigit, b'g', false);
+
+        // frexp / acos / asin / log10
+        let mut exp: i32 = 0;
+        st.xmm[0][0] = 6.0f64.to_bits();
+        st.regs[REG_RDI as usize] = (&mut exp as *mut i32) as u64;
+        thunk_x64_frexp(&mut st);
+        assert_eq!(xmm_f64(&st, 0).to_bits(), 0.75f64.to_bits());
+        assert_eq!(exp, 3);
+
+        st.xmm[0][0] = 0.0f64.to_bits();
+        thunk_x64_frexp(&mut st);
+        assert_eq!(xmm_f64(&st, 0), 0.0);
+        assert_eq!(exp, 0);
+
+        st.xmm[0][0] = 1.0f64.to_bits();
+        thunk_x64_acos(&mut st);
+        assert!((xmm_f64(&st, 0) - 0.0).abs() < 1e-12);
+        st.xmm[0][0] = 1.0f64.to_bits();
+        thunk_x64_asin(&mut st);
+        assert!((xmm_f64(&st, 0) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        st.xmm[0][0] = 1000.0f64.to_bits();
+        thunk_x64_log10(&mut st);
+        assert!((xmm_f64(&st, 0) - 3.0).abs() < 1e-12);
+
+        // setjmp / longjmp save & restore (including val == 0 -> 1)
+        let mut stack = [0u64; 16];
+        let ret_va = 0x0040_1234u64;
+        stack[10] = ret_va;
+        let sp_at_setjmp = unsafe { stack.as_ptr().add(10) } as u64;
+        let mut env = [0u64; 8];
+        let mut sj = CpuState::default();
+        sj.regs[janus_core::state::REG_RBX as usize] = 0x1111;
+        sj.regs[janus_core::state::REG_RBP as usize] = 0x2222;
+        sj.regs[janus_core::state::REG_R12 as usize] = 0x3333;
+        sj.regs[janus_core::state::REG_R13 as usize] = 0x4444;
+        sj.regs[janus_core::state::REG_R14 as usize] = 0x5555;
+        sj.regs[janus_core::state::REG_R15 as usize] = 0x6666;
+        sj.regs[REG_RSP as usize] = sp_at_setjmp;
+        sj.regs[REG_RDI as usize] = env.as_mut_ptr() as u64;
+        thunk_x64_setjmp(&mut sj);
+        assert_eq!(sj.regs[REG_RAX as usize], 0);
+
+        // Clobber regs and SP, then longjmp(env, 0) -> must return 1 & restore everything.
+        sj.regs[janus_core::state::REG_RBX as usize] = 0xDEAD;
+        sj.regs[janus_core::state::REG_R15 as usize] = 0xBEEF;
+        sj.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(2) } as u64;
+        sj.regs[REG_RDI as usize] = env.as_ptr() as u64;
+        sj.regs[REG_RSI as usize] = 0;
+        thunk_x64_longjmp(&mut sj);
+        assert_eq!(sj.regs[REG_RAX as usize], 1);
+        assert_eq!(sj.regs[janus_core::state::REG_RBX as usize], 0x1111);
+        assert_eq!(sj.regs[janus_core::state::REG_RBP as usize], 0x2222);
+        assert_eq!(sj.regs[janus_core::state::REG_R12 as usize], 0x3333);
+        assert_eq!(sj.regs[janus_core::state::REG_R13 as usize], 0x4444);
+        assert_eq!(sj.regs[janus_core::state::REG_R14 as usize], 0x5555);
+        assert_eq!(sj.regs[janus_core::state::REG_R15 as usize], 0x6666);
+        assert_eq!(sj.regs[REG_RSP as usize], sp_at_setjmp);
+        assert_eq!(unsafe { *(sp_at_setjmp as *const u64) }, ret_va);
+        assert_eq!(sj.rip, ret_va);
+
+        // Lookup checks for all stdio stubs and aliases
+        for sym in [
+            "fopen", "freopen", "fclose", "getc", "fread", "feof", "ferror",
+            "_setjmp", "_longjmp", "setjmp", "longjmp",
+        ] {
+            assert!(lookup_sysv_x86_64_thunk(sym).is_some(), "missing {sym}");
+        }
     }
 }
