@@ -1029,7 +1029,13 @@ impl X86Frontend {
                                 arithmetic,
                             });
                         } else {
-                            return Err(format!("unsupported non-immediate {m:?} at 0x{va:x}"));
+                            insts.push(IrInst::XmmShiftReg {
+                                dst: xmm_index(inst.op_register(0))?,
+                                count: extract_xmm_src(inst, 1)?,
+                                elem_size,
+                                left,
+                                arithmetic,
+                            });
                         }
                     }
                     Mnemonic::Packuswb => insts.push(IrInst::XmmPackUsWb {
@@ -1171,18 +1177,44 @@ impl X86Frontend {
                         int_width: reg_width(inst.op_register(1)),
                         fp_elem: SimdElem::F32,
                     }),
-                    Mnemonic::Cvttsd2si => insts.push(IrInst::CvtFpToInt {
-                        dst_gpr: reg_index(inst.op_register(0))?,
-                        src_xmm: xmm_index(inst.op_register(1))?,
-                        int_width: reg_width(inst.op_register(0)),
-                        fp_elem: SimdElem::F64,
-                    }),
-                    Mnemonic::Cvttss2si => insts.push(IrInst::CvtFpToInt {
-                        dst_gpr: reg_index(inst.op_register(0))?,
-                        src_xmm: xmm_index(inst.op_register(1))?,
-                        int_width: reg_width(inst.op_register(0)),
-                        fp_elem: SimdElem::F32,
-                    }),
+                    Mnemonic::Cvttsd2si => {
+                        let dst_gpr = reg_index(inst.op_register(0))?;
+                        let int_width = reg_width(inst.op_register(0));
+                        if inst.op_kind(1) == OpKind::Memory {
+                            insts.push(IrInst::CvtFpMemToInt {
+                                dst_gpr,
+                                src_mem: extract_mem_addr(inst)?,
+                                int_width,
+                                fp_elem: SimdElem::F64,
+                            });
+                        } else {
+                            insts.push(IrInst::CvtFpToInt {
+                                dst_gpr,
+                                src_xmm: xmm_index(inst.op_register(1))?,
+                                int_width,
+                                fp_elem: SimdElem::F64,
+                            });
+                        }
+                    }
+                    Mnemonic::Cvttss2si => {
+                        let dst_gpr = reg_index(inst.op_register(0))?;
+                        let int_width = reg_width(inst.op_register(0));
+                        if inst.op_kind(1) == OpKind::Memory {
+                            insts.push(IrInst::CvtFpMemToInt {
+                                dst_gpr,
+                                src_mem: extract_mem_addr(inst)?,
+                                int_width,
+                                fp_elem: SimdElem::F32,
+                            });
+                        } else {
+                            insts.push(IrInst::CvtFpToInt {
+                                dst_gpr,
+                                src_xmm: xmm_index(inst.op_register(1))?,
+                                int_width,
+                                fp_elem: SimdElem::F32,
+                            });
+                        }
+                    }
                     Mnemonic::Cvtsd2ss => insts.push(IrInst::CvtFpToFp {
                         dst_xmm: xmm_index(inst.op_register(0))?,
                         src_xmm: xmm_index(inst.op_register(1))?,

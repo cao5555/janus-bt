@@ -697,6 +697,14 @@ pub enum IrInst {
         left: bool,
         arithmetic: bool,
     },
+    /// SSE2 packed integer shift by register/memory 64-bit unsigned count (`PSLL/PSRL/PSRA W/D/Q xmm, xmm/m128`).
+    XmmShiftReg {
+        dst: u8,
+        count: XmmSrc,
+        elem_size: Width,
+        left: bool,
+        arithmetic: bool,
+    },
     /// Byte shift right of 128-bit XMM register (x86_64 `PSRLDQ`).
     XmmShiftBytesRight {
         dst: u8,
@@ -742,6 +750,12 @@ pub enum IrInst {
     CvtFpToInt {
         dst_gpr: u8,
         src_xmm: u8,
+        int_width: Width,
+        fp_elem: SimdElem,
+    },
+    CvtFpMemToInt {
+        dst_gpr: u8,
+        src_mem: MemAddr,
         int_width: Width,
         fp_elem: SimdElem,
     },

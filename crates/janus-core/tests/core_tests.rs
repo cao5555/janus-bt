@@ -4847,3 +4847,138 @@ fn test_phase68_noreturn_call_zero_padding_fallthrough() {
         .expect("noreturn call zero padding must not decode `00 ff` (add bh, bh)");
     assert_eq!(ir.blocks.len(), 1);
 }
+
+#[test]
+fn test_phase69_alumem_fast_path_and_return_dfe_and_16b_leaf_align() {
+    use janus_core::backend::arm64::Arm64Backend;
+    use janus_core::backend::CompileOpts;
+    use janus_core::caps::TargetCaps;
+    use janus_core::ir::{GuestArch, IrInst};
+    use janus_core::opt::optimize_region_full;
+    use janus_core::runtime::{EngineConfig, ExecutionEngine};
+    use janus_core::state::{CpuState, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
+
+    // 1. AluMem fast path: incl 196(%rdi) ; ret
+    let inc_mem = [0xFFu8, 0x87, 0xC4, 0x00, 0x00, 0x00, 0xC3];
+    let mut mem = [0u8; 256];
+    mem[196..200].copy_from_slice(&41u32.to_le_bytes());
+    let mut stack = [0u64; 8];
+    stack[4] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(0x10000, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(4) } as u64;
+    st.regs[REG_RDI as usize] = mem.as_mut_ptr() as u64;
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+    eng.call_guest_fn(&inc_mem, 0x10000, GuestArch::X86_64, &mut st)
+        .expect("incl 196(%rdi)");
+    assert_eq!(u32::from_le_bytes(mem[196..200].try_into().unwrap()), 42);
+
+    // 2. Return DFE: dead `xor %eax, %eax; ret` must have set_flags == false and 16B-aligned leaf_bl_offset.
+    let leaf_xor = [0x31u8, 0xC0, 0xC3];
+    let mut ir = eng
+        .lift(&leaf_xor, 0x20000, 0x20000, GuestArch::X86_64)
+        .expect("lift xor; ret");
+    let _ = optimize_region_full(&mut ir, true, true, false);
+    let saw_flag_free_xor = ir.blocks[0].insts.iter().any(|i| {
+        matches!(
+            i,
+            IrInst::Alu {
+                set_flags: false,
+                ..
+            }
+        )
+    });
+    assert!(saw_flag_free_xor, "dead flags before Return must be eliminated");
+    let compiled = Arm64Backend
+        .compile_with_opts(
+            &ir,
+            CompileOpts {
+                caps: TargetCaps::detect_host(),
+                count_ibc_hits: false,
+                enable_sched: true,
+                enable_pic: true,
+                reloc_range: None,
+            },
+        )
+        .expect("compile leaf xor");
+    let off = compiled.leaf_bl_offset.expect("expected leaf_bl_offset");
+    assert_eq!(off % 16, 0, "leaf_bl_offset must be 16-byte aligned, got {off}");
+
+    // 3. cvttsd2si 8(%rdi), %rax ; ret (memory operand FP->int conversion)
+    let cvt_code = [0xF2u8, 0x48, 0x0F, 0x2C, 0x47, 0x08, 0xC3];
+    let vals = [0.0f64, 42.9f64];
+    let mut stack = [0u64; 8];
+    stack[4] = SENTINEL_RETURN_VA;
+    let mut st = CpuState::new(0x30000, false);
+    st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(4) } as u64;
+    st.regs[REG_RDI as usize] = vals.as_ptr() as u64;
+    eng.call_guest_fn(&cvt_code, 0x30000, GuestArch::X86_64, &mut st)
+        .expect("cvttsd2si 8(%rdi), %rax");
+    assert_eq!(st.regs[janus_core::state::REG_RAX as usize] as i64, 42);
+}
+
+#[test]
+fn test_phase69_xmm_shift_reg_runtime() {
+    use janus_core::ir::GuestArch;
+    use janus_core::runtime::{EngineConfig, ExecutionEngine};
+    use janus_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSI, REG_RSP, SENTINEL_RETURN_VA};
+
+    // cmpq %rdi, %rsi ; psrlq %xmm1, %xmm0 ; sete %al ; movzbq %al, %rax ; ret
+    let psrlq_eflags = [
+        0x48u8, 0x39, 0xFE, // cmpq %rdi, %rsi
+        0x66, 0x0F, 0xD3, 0xC1, // psrlq %xmm1, %xmm0
+        0x0F, 0x94, 0xC0, // sete %al
+        0x48, 0x0F, 0xB6, 0xC0, // movzbq %al, %rax
+        0xC3, // ret
+    ];
+    let mut eng = ExecutionEngine::new(EngineConfig::default());
+
+    for (count, expect_lo, expect_hi, lhs, rhs, expect_eq) in [
+        (4u64, 0x1234_5678_9ABC_DEF0u64 >> 4, 0xFEDC_BA98_7654_3210u64 >> 4, 77u64, 77u64, 1u64),
+        (0u64, 0x1234_5678_9ABC_DEF0u64, 0xFEDC_BA98_7654_3210u64, 77u64, 78u64, 0u64),
+        (100u64, 0u64, 0u64, 99u64, 99u64, 1u64),
+    ] {
+        let mut stack = [0u64; 8];
+        stack[4] = SENTINEL_RETURN_VA;
+        let mut st = CpuState::new(0x40000, false);
+        st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(4) } as u64;
+        st.regs[REG_RDI as usize] = lhs;
+        st.regs[REG_RSI as usize] = rhs;
+        st.xmm[0] = [0x1234_5678_9ABC_DEF0u64, 0xFEDC_BA98_7654_3210u64];
+        st.xmm[1] = [count, 0];
+        eng.call_guest_fn(&psrlq_eflags, 0x40000, GuestArch::X86_64, &mut st)
+            .expect("psrlq xmm1, xmm0");
+        assert_eq!(st.xmm[0][0], expect_lo, "psrlq lo count={count}");
+        assert_eq!(st.xmm[0][1], expect_hi, "psrlq hi count={count}");
+        assert_eq!(st.regs[REG_RAX as usize], expect_eq, "eflags preserved count={count}");
+    }
+
+    // psrad %xmm1, %xmm0 ; ret (verify arithmetic sign-fill when count >= 32)
+    let psrad_code = [0x66u8, 0x0F, 0xE2, 0xC1, 0xC3];
+    let lanes_in: [i32; 4] = [-16, 16, i32::MIN, 0x7FFF_0000];
+    let mut in_bytes = [0u8; 16];
+    for (i, v) in lanes_in.iter().enumerate() {
+        in_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let in_xmm = [
+        u64::from_le_bytes(in_bytes[0..8].try_into().unwrap()),
+        u64::from_le_bytes(in_bytes[8..16].try_into().unwrap()),
+    ];
+
+    for (count, sh) in [(2u64, 2u32), (0u64, 0u32), (100u64, 31u32)] {
+        let mut stack = [0u64; 8];
+        stack[4] = SENTINEL_RETURN_VA;
+        let mut st = CpuState::new(0x50000, false);
+        st.regs[REG_RSP as usize] = unsafe { stack.as_ptr().add(4) } as u64;
+        st.xmm[0] = in_xmm;
+        st.xmm[1] = [count, 0];
+        eng.call_guest_fn(&psrad_code, 0x50000, GuestArch::X86_64, &mut st)
+            .expect("psrad xmm1, xmm0");
+        let mut out_bytes = [0u8; 16];
+        out_bytes[0..8].copy_from_slice(&st.xmm[0][0].to_le_bytes());
+        out_bytes[8..16].copy_from_slice(&st.xmm[0][1].to_le_bytes());
+        for (i, &v) in lanes_in.iter().enumerate() {
+            let got = i32::from_le_bytes(out_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+            assert_eq!(got, v >> sh, "psrad lane {i} count={count}");
+        }
+    }
+}

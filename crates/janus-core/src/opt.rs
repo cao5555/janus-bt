@@ -564,6 +564,9 @@ fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
         IrInst::XmmShiftImm { dst, .. } | IrInst::XmmShiftBytesRight { dst, .. } => {
             (xb(dst), xb(dst), 0, false)
         }
+        IrInst::XmmShiftReg { dst, count, .. } => {
+            (xb(dst) | xsrc_r(count), xb(dst), xb(dst), false)
+        }
         IrInst::XmmConst { dst, .. } => (0, xb(dst), xb(dst), false),
         IrInst::XmmMovMaskB { src_xmm, .. } | IrInst::XmmToGpr { src_xmm, .. } => {
             (xb(src_xmm), 0, 0, false)
@@ -1004,6 +1007,7 @@ fn is_renamable_xmm_inst(inst: &IrInst) -> bool {
             | IrInst::XmmIntBin { .. }
             | IrInst::XmmCmpEq { .. }
             | IrInst::XmmShiftImm { .. }
+            | IrInst::XmmShiftReg { .. }
             | IrInst::XmmConst { .. }
             | IrInst::XmmPairAddF64 { .. }
             | IrInst::XmmFpMulLaneF64 { .. }
@@ -1079,6 +1083,10 @@ fn rename_xmm_regs(inst: &mut IrInst, map: &[(u8, u8)]) {
             m(rhs);
         }
         IrInst::XmmShiftImm { dst, .. } | IrInst::XmmConst { dst, .. } => m(dst),
+        IrInst::XmmShiftReg { dst, count, .. } => {
+            m(dst);
+            mx(count);
+        }
         _ => {}
     }
 }
@@ -1358,6 +1366,7 @@ fn try_slp_pack_f64_pair(
                 | IrInst::XmmIntBin { dst, .. }
                 | IrInst::XmmCmpEq { dst, .. }
                 | IrInst::XmmShiftImm { dst, .. }
+                | IrInst::XmmShiftReg { dst, .. }
                 | IrInst::XmmConst { dst, .. }
                 | IrInst::XmmPairAddF64 { dst, .. }
                 | IrInst::XmmFpMulLaneF64 { dst, .. } => dst == d2,
@@ -1513,6 +1522,7 @@ fn unroll_counted_ne_loops(region: &mut IrRegion, stats: &mut OptStats) -> usize
                 | IrInst::Rotate { dst, .. }
                 | IrInst::Rotate3 { dst, .. }
                 | IrInst::CvtFpToInt { dst_gpr: dst, .. }
+                | IrInst::CvtFpMemToInt { dst_gpr: dst, .. }
                 | IrInst::XmmToGpr { dst_gpr: dst, .. }
                 | IrInst::XmmMovMaskB { dst_gpr: dst, .. }
                     if dst == iv =>
@@ -1801,6 +1811,7 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::XmmCmpEq { src, .. }
         | IrInst::XmmUnpack { src, .. }
         | IrInst::XmmPackUsWb { src, .. }
+        | IrInst::XmmShiftReg { count: src, .. }
         | IrInst::XmmMulW { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
@@ -1818,6 +1829,7 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         IrInst::XmmToGpr { dst_gpr, .. }
         | IrInst::XmmMovMaskB { dst_gpr, .. }
         | IrInst::CvtFpToInt { dst_gpr, .. }
+        | IrInst::CvtFpMemToInt { dst_gpr, .. }
         | IrInst::ReadSysReg { dst: dst_gpr, .. } => {
             if *dst_gpr == r { None } else { Some(false) }
         }
@@ -1913,6 +1925,7 @@ fn shift_inst_mem_addrs(inst: &IrInst, ivs: &[(u8, u64)]) -> Option<IrInst> {
         | IrInst::XmmCmpEq { src, .. }
         | IrInst::XmmUnpack { src, .. }
         | IrInst::XmmPackUsWb { src, .. }
+        | IrInst::XmmShiftReg { count: src, .. }
         | IrInst::XmmMulW { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
@@ -2517,6 +2530,7 @@ fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
         | IrInst::XmmCmpEq { src, .. }
         | IrInst::XmmUnpack { src, .. }
         | IrInst::XmmPackUsWb { src, .. }
+        | IrInst::XmmShiftReg { count: src, .. }
         | IrInst::XmmMulW { src, .. }
         | IrInst::XmmPshufw { src, .. }
         | IrInst::XmmCvtIntToFpPacked { src, .. }
@@ -2691,9 +2705,8 @@ fn compute_flags_live_in(region: &IrRegion) -> Vec<bool> {
                 | Terminator::IndirectMemCallExt { .. }
                 | Terminator::IndirectBranch { .. }
                 | Terminator::IndirectMemBranch { .. }
-                | Terminator::Return
-                | Terminator::Arm64Return { .. }
                 | Terminator::Exit { .. } => true,
+                Terminator::Return | Terminator::Arm64Return { .. } => false,
             };
             for inst in b.insts.iter().rev() {
                 match inst {
@@ -2736,6 +2749,7 @@ fn compute_flags_live_in(region: &IrRegion) -> Vec<bool> {
 
 fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
     let n = region.blocks.len();
+    let is_arm64 = region.arch == GuestArch::Arm64;
     let live_in = compute_flags_live_in(region);
 
     let mut before = 0;
@@ -2758,9 +2772,8 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
             | Terminator::IndirectMemCallExt { .. }
             | Terminator::IndirectBranch { .. }
             | Terminator::IndirectMemBranch { .. }
-            | Terminator::Return
-            | Terminator::Arm64Return { .. }
             | Terminator::Exit { .. } => true,
+            Terminator::Return | Terminator::Arm64Return { .. } => false,
         };
         for inst in b.insts.iter_mut().rev() {
             match inst {
@@ -2802,11 +2815,25 @@ fn dead_flag_elimination(region: &mut IrRegion) -> OptStats {
                     }
                     live = false;
                 }
-                IrInst::Alu { op, set_flags, .. }
-                | IrInst::Alu3 { op, set_flags, .. }
-                | IrInst::Alu3Ext { op, set_flags, .. }
-                | IrInst::Alu3Shifted { op, set_flags, .. }
-                | IrInst::AluMem { op, set_flags, .. } => {
+                IrInst::Alu { op, dst, set_flags, .. }
+                | IrInst::Alu3 { op, dst, set_flags, .. }
+                | IrInst::Alu3Ext { op, dst, set_flags, .. }
+                | IrInst::Alu3Shifted { op, dst, set_flags, .. } => {
+                    // On ARM64, reg 31 means XZR/WZR only when `set_flags == true` (CMN/CMP/TST);
+                    // clearing `set_flags` turns it into SP!
+                    let keep_arm64_xzr = is_arm64 && *dst == 31;
+                    if *set_flags {
+                        before += 1;
+                        if !live && !keep_arm64_xzr {
+                            *set_flags = false;
+                            eliminated += 1;
+                        }
+                    }
+                    if op_clobbers_flags(*op) {
+                        live = false;
+                    }
+                }
+                IrInst::AluMem { op, set_flags, .. } => {
                     if *set_flags {
                         before += 1;
                         if !live {

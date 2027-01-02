@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-go:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Cargo test (workspace)
+        run: cargo test --workspace
+
+      - name: Cargo build release (workspace)
+        run: cargo build --release --workspace
+
+      - name: Verify CLI and C/C++ header (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          ./target/release/janus info
+          cc -fsyntax-only -Wall -Wextra -Werror -x c crates/janus-ffi/include/janus.h
+          c++ -fsyntax-only -Wall -Wextra -Werror -x c++ crates/janus-ffi/include/janus.h
+
+      - name: Go CGo tests (Unix)
+        if: runner.os != 'Windows'
+        working-directory: bindings/go/janus
+        run: go test -count=1 -v ./...
+
+      - name: Verify CLI and MSVC DLL artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\release\janus.exe info
+          if (-not (Test-Path target\release\janus_ffi.dll)) { throw "missing target\release\janus_ffi.dll" }
+          if (-not (Test-Path target\release\janus_ffi.dll.lib)) { throw "missing target\release\janus_ffi.dll.lib" }
+          Write-Host "MSVC janus.exe + janus_ffi.dll verified"
+
+      - name: Build janus-ffi (MinGW) and run Go CGo tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          cargo build --release -p janus-ffi --target x86_64-pc-windows-gnu
+          Copy-Item target\x86_64-pc-windows-gnu\release\janus_ffi.dll target\release\janus_ffi.dll -Force
+          Copy-Item target\x86_64-pc-windows-gnu\release\libjanus_ffi.dll.a target\release\libjanus_ffi.dll.a -Force
+          $env:CGO_ENABLED = "1"
+          $env:PATH = "$PWD\target\release;$env:PATH"
+          Push-Location bindings\go\janus
+          go test -count=1 -v ./...
+          Pop-Location

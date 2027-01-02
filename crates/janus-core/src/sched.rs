@@ -863,6 +863,13 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             e.latency = 2;
             e.pipe = Pipe::Fp;
         }
+        IrInst::XmmShiftReg { dst, count, .. } => {
+            e.xmm_read |= xmm_bit(dst);
+            apply_xmm_src_read(&mut e, count, 16, 4);
+            e.xmm_write |= xmm_bit(dst);
+            e.latency = 4;
+            e.pipe = Pipe::Fp;
+        }
         IrInst::XmmPackUsWb { dst, src } => {
             e.xmm_read |= xmm_bit(dst);
             apply_xmm_src_read(&mut e, src, 16, 3);
@@ -891,6 +898,15 @@ fn effects_of(inst: &IrInst) -> InstEffects {
             e.xmm_read |= xmm_bit(src_xmm);
             e.gpr_write |= gpr_bit(dst_gpr);
             e.latency = 4;
+            e.pipe = Pipe::Fp;
+        }
+        IrInst::CvtFpMemToInt {
+            dst_gpr, src_mem, ..
+        } => {
+            e.gpr_read |= addr_gpr_reads(src_mem);
+            e.mem_read = true;
+            e.gpr_write |= gpr_bit(dst_gpr);
+            e.latency = 7;
             e.pipe = Pipe::Fp;
         }
         IrInst::CvtFpToFp {
@@ -1016,6 +1032,7 @@ fn x86_lowering_clobbers_flags(inst: &IrInst) -> bool {
         | IrInst::XmmPairAddU64 { .. }
         | IrInst::XmmCvtIntToFpPacked { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmShiftImm { .. }
+        | IrInst::XmmShiftReg { count: XmmSrc::Reg(_), .. }
         | IrInst::XmmShiftBytesRight { .. }
         | IrInst::XmmUmaxB { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmMulUdq { src: XmmSrc::Reg(_), .. }
@@ -1024,6 +1041,7 @@ fn x86_lowering_clobbers_flags(inst: &IrInst) -> bool {
         | IrInst::XmmAddWidenU16 { .. }
         | IrInst::CvtIntToFp { .. }
         | IrInst::CvtFpToInt { .. }
+        | IrInst::CvtFpMemToInt { .. }
         | IrInst::CvtFpToFp { .. }
         | IrInst::GprToXmm { .. }
         | IrInst::XmmToGpr { .. }

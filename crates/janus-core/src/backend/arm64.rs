@@ -31,6 +31,7 @@ const SCR1: u32 = 17;
 const STATE_PTR: u32 = 19;
 const SCR2: u32 = 20;
 const SCR3: u32 = 21;
+const CALL_IBC_REG: u32 = 23;
 const XZR: u32 = 31;
 const SP: u32 = 31;
 
@@ -967,7 +968,7 @@ fn compute_multiblock_licm(
     // Outermost first (largest block count), tie-break by smaller header ID.
     loops.sort_by(|a, b| b.1.count_ones().cmp(&a.1.count_ones()).then_with(|| a.0.cmp(&b.0)));
 
-    const HOIST_REGS: [u32; 4] = [23, 24, 25, 26];
+    const HOIST_REGS: [u32; 3] = [24, 25, 26];
     let mut claimed = 0u128;
     for (h, lmask) in loops {
         if h == 0 || (claimed & lmask) != 0 {
@@ -1202,9 +1203,10 @@ impl Arm64Backend {
             Width::B64
         };
         // Dual-entry prologue tail:
+        // - Pin `X23 = state.call_ibc_ptr` once per region entry (zero L1 load per indirect call!).
         // - `BODY_ENTRY_OFFSET - 4` (`call_body_ptr` when non-leaf): pushes `X22` (`ret_va`) to `[RSP]`.
         // - `BODY_ENTRY_OFFSET` (`body_ptr`): skips push (caller / IBC already pushed `ret_va`).
-        em.emit(0xD503_201F); // NOP (16B alignment pad)
+        em.emit(ldr_uimm(Width::B64, CALL_IBC_REG, STATE_PTR, OFF_CALL_IBC_PTR));
         em.emit(0x1400_0002); // B +8 -> BODY_ENTRY_OFFSET (skip word 31)
         em.emit(str_pre_idx(
             ptr_w,
@@ -1321,8 +1323,8 @@ impl Arm64Backend {
                 )
             });
             if is_self_loop {
-                const HOIST_REGS: [u32; 4] = [23, 24, 25, 26];
-                let mut seen: Vec<u64> = Vec::with_capacity(4);
+                const HOIST_REGS: [u32; 3] = [24, 25, 26];
+                let mut seen: Vec<u64> = Vec::with_capacity(3);
                 for inst in &bb.insts {
                     if seen.len() >= HOIST_REGS.len() {
                         break;
@@ -2211,11 +2213,46 @@ impl Arm64Backend {
                         order,
                     } => {
                         let is64 = width.is_64();
-                        em.emit_addr(SCR3, dst_mem);
-                        em.emit_load_from(SCR1, SCR3, width, order, caps);
-                        let rhs = em.load_operand(SCR0, src, width, order, caps);
-                        em.emit_alu(op, is64, set_flags, SCR1, SCR1, rhs);
-                        em.emit_store_to(SCR1, SCR3, width, order, caps);
+                        let bytes = width.bytes() as i32;
+                        let plain_order = matches!(order, MemOrder::Relaxed)
+                            || (matches!(order, MemOrder::Tso) && caps.has_tso);
+                        let fast_base_disp = if plain_order
+                            && dst_mem.seg == SegBase::None
+                            && dst_mem.abs_base.is_none()
+                            && dst_mem.index.is_none()
+                        {
+                            dst_mem.base.filter(|_| {
+                                dst_mem.disp >= 0
+                                    && dst_mem.disp % bytes == 0
+                                    && (dst_mem.disp / bytes) <= 4095
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(base) = fast_base_disp {
+                            em.tso_plain_loads += 1;
+                            em.addr_modes_fused += 1;
+                            em.emit(ldr_uimm(width, SCR1, base as u32, dst_mem.disp as u32));
+                            match (op, src) {
+                                (AluBinOp::Add, Operand::Imm(k)) if k <= 4095 => {
+                                    em.emit(add_imm12(is64, set_flags, SCR1, SCR1, k as u32));
+                                }
+                                (AluBinOp::Sub, Operand::Imm(k)) if k <= 4095 => {
+                                    em.emit(sub_imm12(is64, set_flags, SCR1, SCR1, k as u32));
+                                }
+                                _ => {
+                                    let rhs = em.load_operand(SCR0, src, width, order, caps);
+                                    em.emit_alu(op, is64, set_flags, SCR1, SCR1, rhs);
+                                }
+                            }
+                            em.emit(str_uimm(width, SCR1, base as u32, dst_mem.disp as u32));
+                        } else {
+                            em.emit_addr(SCR3, dst_mem);
+                            em.emit_load_from(SCR1, SCR3, width, order, caps);
+                            let rhs = em.load_operand(SCR0, src, width, order, caps);
+                            em.emit_alu(op, is64, set_flags, SCR1, SCR1, rhs);
+                            em.emit_store_to(SCR1, SCR3, width, order, caps);
+                        }
                         if set_flags {
                             match op {
                                 AluBinOp::Sub => cf_inverted = true,
@@ -2909,6 +2946,10 @@ impl Arm64Backend {
                             tail_loop_off as isize - wi_tail_back as isize,
                         ));
                         let done_off = em.words.len();
+                        if val_r == CALL_IBC_REG {
+                            // Restore pinned `X23 = call_ibc_ptr` (does not alter NZCV flags).
+                            em.emit(ldr_uimm(Width::B64, CALL_IBC_REG, STATE_PTR, OFF_CALL_IBC_PTR));
+                        }
 
                         em.words[wi_cbz] = encode_branch(
                             FixupKind::Cbz(stride_r),
@@ -3779,6 +3820,45 @@ impl Arm64Backend {
                             em.emit(0x6F00_0400 | (imm << 16) | (d << 5) | d); // USHR
                         }
                     }
+                    IrInst::XmmShiftReg {
+                        dst,
+                        count,
+                        elem_size,
+                        left,
+                        arithmetic,
+                    } => {
+                        let d = dst as u32;
+                        let elem_bits = elem_size.bytes() * 8;
+                        let clamp_max = if arithmetic { elem_bits - 1 } else { elem_bits };
+                        match count {
+                            XmmSrc::Reg(s) => {
+                                // UMOV X16, Vs.D[0]
+                                em.emit(0x4E08_3C00 | ((s as u32) << 5) | SCR0);
+                            }
+                            XmmSrc::Mem(addr) => {
+                                em.emit_load_mem(SCR0, addr, Width::B64, MemOrder::Tso, caps);
+                            }
+                        }
+                        // Preserve NZCV (x86 SSE2 PSLL/PSRL/PSRA never modify EFLAGS).
+                        em.emit(0xD53B_4200 | SCR2); // MRS X20, NZCV
+                        em.emit(sub_imm12(true, true, XZR, SCR0, clamp_max)); // CMP X16, #clamp_max
+                        em.emit(movz(true, SCR1, clamp_max as u16, 0));       // MOVZ X17, #clamp_max
+                        em.emit(0x9A80_0000 | (SCR1 << 16) | (3 << 12) | (SCR0 << 5) | SCR0); // CSEL X16, X16, X17, LO
+                        em.emit(0xD51B_4200 | SCR2); // MSR NZCV, X20
+                        if !left {
+                            em.emit(sub_reg(true, false, SCR0, XZR, SCR0)); // NEG X16, X16
+                        }
+                        em.emit(dup_general(elem_size, 17, SCR0)); // DUP V17.{8H/4S/2D}, X16
+                        let size = match elem_size {
+                            Width::B16 => 1u32,
+                            Width::B32 => 2u32,
+                            Width::B64 => 3u32,
+                            Width::B8 => 0u32,
+                        };
+                        let u_bit = if arithmetic { 0u32 } else { 1u32 };
+                        // USHL (u=1) / SSHL (u=0) Vd.{8H/4S/2D}, Vd, V17
+                        em.emit(0x4E20_4400 | (u_bit << 29) | (size << 22) | (17 << 16) | (d << 5) | d);
+                    }
                     IrInst::XmmPackUsWb { dst, src } => {
                         let d = dst as u32;
                         let vscr = em.next_vscr();
@@ -3844,6 +3924,20 @@ impl Arm64Backend {
                             matches!(fp_elem, SimdElem::F64),
                             dst_gpr as u32,
                             src_xmm as u32,
+                        ));
+                    }
+                    IrInst::CvtFpMemToInt {
+                        dst_gpr,
+                        src_mem,
+                        int_width,
+                        fp_elem,
+                    } => {
+                        let s = em.load_xmm_src(16, XmmSrc::Mem(src_mem), fp_elem);
+                        em.emit(fcvtzs(
+                            int_width.is_64(),
+                            matches!(fp_elem, SimdElem::F64),
+                            dst_gpr as u32,
+                            s,
                         ));
                     }
                     IrInst::CvtFpToFp {
@@ -4454,15 +4548,14 @@ impl Arm64Backend {
                         debug_assert_eq!(em.words.len(), slot0_wi + 15);
                     }
                     // Per-site inline 16K Call-IBC probe (`leaf_bl_offset` / `call_body_ptr`) ending in `BLR X17`.
-                    em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_CALL_IBC_PTR));
                     let wi_null = em.words.len();
                     em.emit(0xB400_0000);
                     call_ibc_miss_fixups.push(LabelFixup {
                         word_idx: wi_null,
-                        kind: FixupKind::Cbz(SCR1),
+                        kind: FixupKind::Cbz(CALL_IBC_REG),
                     });
                     em.emit(ubfx64(SCR2, SCR0, 2, 14));
-                    em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4));
+                    em.emit(add_reg_lsl(true, SCR1, CALL_IBC_REG, SCR2, 4));
                     em.emit(ldp_off(SCR2, SCR1, SCR1, 0));
                     em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
                     let wi_miss = em.words.len();
@@ -4535,15 +4628,14 @@ impl Arm64Backend {
                         });
                         debug_assert_eq!(em.words.len(), slot0_wi + 15);
                     }
-                    em.emit(ldr_uimm(Width::B64, SCR1, STATE_PTR, OFF_CALL_IBC_PTR));
                     let wi_null = em.words.len();
                     em.emit(0xB400_0000);
                     call_ibc_miss_fixups.push(LabelFixup {
                         word_idx: wi_null,
-                        kind: FixupKind::Cbz(SCR1),
+                        kind: FixupKind::Cbz(CALL_IBC_REG),
                     });
                     em.emit(ubfx64(SCR2, SCR0, 2, 14));
-                    em.emit(add_reg_lsl(true, SCR1, SCR1, SCR2, 4));
+                    em.emit(add_reg_lsl(true, SCR1, CALL_IBC_REG, SCR2, 4));
                     em.emit(ldp_off(SCR2, SCR1, SCR1, 0));
                     em.emit(sub_reg(true, true, XZR, SCR2, SCR0));
                     let wi_miss = em.words.len();
@@ -4872,6 +4964,9 @@ impl Arm64Backend {
             && switch_tables.is_empty()
             && !leaf_ret_sites.is_empty()
         {
+            while (em.words.len() * 4) % 16 != 0 {
+                em.emit(0xD503_201F); // 16-byte align leaf fast entry
+            }
             let copy_start = em.words.len();
             leaf_bl_offset = Some((copy_start * 4) as u32);
             for wi in body_start_w..body_end_w {
@@ -6072,6 +6167,7 @@ fn inst_written_gpr_mask(inst: &IrInst) -> u16 {
         | IrInst::Sbb { dst, .. }
         | IrInst::Bswap { dst, .. }
         | IrInst::CvtFpToInt { dst_gpr: dst, .. }
+        | IrInst::CvtFpMemToInt { dst_gpr: dst, .. }
         | IrInst::XmmToGpr { dst_gpr: dst, .. }
         | IrInst::XmmMovMaskB { dst_gpr: dst, .. }
         | IrInst::BitScan { dst, .. }

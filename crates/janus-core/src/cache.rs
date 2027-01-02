@@ -6,8 +6,8 @@ use crate::ir::{GuestArch, SideTableEntry};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"JNSCH008";
-const BUNDLE_MAGIC: &[u8; 8] = b"JNSBIN05";
+const MAGIC: &[u8; 8] = b"JNSCH009";
+const BUNDLE_MAGIC: &[u8; 8] = b"JNSBIN06";
 
 /// Rewrite a recorded guest-VA immediate inside translated machine code for `new_base_va`.
 pub fn apply_aot_reloc(code: &mut [u8], reloc: AotReloc, new_base_va: u64) -> bool {
