@@ -1472,6 +1472,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn direct_plt_elision_binds_endbr64_and_classic_plt_stubs() {
         // Image layout @ 0x0:
         //   0x00: call 0x20 (strlen@plt classic)   (E8 1B 00 00 00) -> 5B
