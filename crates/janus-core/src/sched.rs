@@ -799,10 +799,17 @@ fn effects_of(inst: &IrInst) -> InstEffects {
         IrInst::XmmIntBin { dst, src, .. }
         | IrInst::XmmBit { dst, src, .. }
         | IrInst::XmmCmpEq { dst, src, .. }
+        | IrInst::XmmCmpGt { dst, src, .. }
         | IrInst::XmmUnpack { dst, src, .. } => {
             e.xmm_read |= xmm_bit(dst);
             apply_xmm_src_read(&mut e, src, 16, 2);
             e.xmm_write |= xmm_bit(dst);
+        }
+        IrInst::XmmFpMinMax { dst, src, elem, .. } => {
+            e.xmm_read |= xmm_bit(dst);
+            apply_xmm_src_read(&mut e, src, elem_bytes(elem), 4);
+            e.xmm_write |= xmm_bit(dst);
+            e.pipe = Pipe::Fp;
         }
         IrInst::XmmPshufd { dst, src, .. } => {
             apply_xmm_src_read(&mut e, src, 16, 2);
@@ -1027,6 +1034,8 @@ fn x86_lowering_clobbers_flags(inst: &IrInst) -> bool {
         | IrInst::XmmPairAddF64 { .. }
         | IrInst::XmmFpMulLaneF64 { .. }
         | IrInst::XmmCmpEq { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmCmpGt { src: XmmSrc::Reg(_), .. }
+        | IrInst::XmmFpMinMax { src: XmmSrc::Reg(_), .. }
         | IrInst::XmmCmpEqZero { .. }
         | IrInst::XmmZeroExt { .. }
         | IrInst::XmmPairAddU64 { .. }

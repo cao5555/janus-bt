@@ -204,10 +204,30 @@ impl MappedElf {
                     image[slot..slot + 8].copy_from_slice(&val.to_le_bytes());
                     relocs_applied += 1;
                 }
-                R_X86_64_64 if r.sym_vaddr != 0 => {
-                    let val = guest_base
-                        .wrapping_add(r.sym_vaddr.wrapping_sub(min_va))
-                        .wrapping_add(r.addend as u64);
+                R_X86_64_64 => {
+                    let val = if r.sym_vaddr != 0 {
+                        guest_base
+                            .wrapping_add(r.sym_vaddr.wrapping_sub(min_va))
+                            .wrapping_add(r.addend as u64)
+                    } else if matches!(r.sym_name.as_str(), "stdout" | "_IO_2_1_stdout_") {
+                        0x7FFF_B200_0000_0001u64.wrapping_add(r.addend as u64)
+                    } else if matches!(r.sym_name.as_str(), "stderr" | "_IO_2_1_stderr_") {
+                        0x7FFF_B200_0000_0002u64.wrapping_add(r.addend as u64)
+                    } else if r.sym_name == "__stack_chk_guard" {
+                        0x595A_A200_DEAD_BEEFu64.wrapping_add(r.addend as u64)
+                    } else if !r.sym_name.is_empty() {
+                        let sv = if let Some(&sv) = stub_map.get(&r.sym_name) {
+                            sv
+                        } else {
+                            let sv = 0x7FFF_B300_0000_0000u64 + ((import_stubs.len() as u64) * 16);
+                            stub_map.insert(r.sym_name.clone(), sv);
+                            import_stubs.push((r.sym_name.clone(), sv));
+                            sv
+                        };
+                        sv.wrapping_add(r.addend as u64)
+                    } else {
+                        continue;
+                    };
                     image[slot..slot + 8].copy_from_slice(&val.to_le_bytes());
                     relocs_applied += 1;
                 }
@@ -1178,6 +1198,7 @@ impl SyscallHandler for LinuxSyscallHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "aarch64")]
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
 
     #[test]
@@ -1610,5 +1631,96 @@ mod tests {
         assert_eq!(eng.native_thunk_hits, 2);
         // Inline BL thunk trampolines keep entry + both post-PLT continuations in 1 single region!
         assert_eq!(eng.region_count(), 1);
+    }
+
+    #[test]
+    fn relocates_external_r_x86_64_64_to_shared_import_stub() {
+        // Synthetic dynamic PIE ELF64 with:
+        // - R_X86_64_64 @ 0x20 -> external `malloc` (sym_vaddr=0, addend=0) e.g. cJSON global_hooks
+        // - R_X86_64_JUMP_SLOT @ 0x28 -> external `malloc` (must share exact same stub VA!)
+        // - R_X86_64_64 @ 0x30 -> external `free` (sym_vaddr=0, addend=0)
+        let mut payload = vec![0u8; 0x40];
+        payload[0] = 0xC3;
+
+        let dynstr = b"\0malloc\0free\0";
+        let mut dynsym = vec![0u8; 24 * 3]; // null, malloc, free
+        dynsym[24..28].copy_from_slice(&1u32.to_le_bytes());
+        dynsym[28] = 0x12; // STB_GLOBAL | STT_FUNC (SHN_UNDEF, st_value=0)
+        dynsym[48..52].copy_from_slice(&8u32.to_le_bytes());
+        dynsym[52] = 0x12;
+
+        let mut rela = vec![0u8; 24 * 3];
+        // Entry 0: R_X86_64_64 @ 0x20 -> malloc (sym 1)
+        rela[0..8].copy_from_slice(&0x20u64.to_le_bytes());
+        rela[8..16].copy_from_slice(&((1u64 << 32) | (R_X86_64_64 as u64)).to_le_bytes());
+        // Entry 1: R_X86_64_JUMP_SLOT @ 0x28 -> malloc (sym 1)
+        rela[24..32].copy_from_slice(&0x28u64.to_le_bytes());
+        rela[32..40].copy_from_slice(&((1u64 << 32) | (R_X86_64_JUMP_SLOT as u64)).to_le_bytes());
+        // Entry 2: R_X86_64_64 @ 0x30 -> free (sym 2)
+        rela[48..56].copy_from_slice(&0x30u64.to_le_bytes());
+        rela[56..64].copy_from_slice(&((2u64 << 32) | (R_X86_64_64 as u64)).to_le_bytes());
+
+        let mut buf = vec![0u8; 64 + 56 + payload.len()];
+        buf[0..4].copy_from_slice(ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        buf[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[72..80].copy_from_slice(&120u64.to_le_bytes());
+        buf[96..104].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf[104..112].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf[120..120 + payload.len()].copy_from_slice(&payload);
+
+        let dynsym_off = buf.len();
+        buf.extend_from_slice(&dynsym);
+        let dynstr_off = buf.len();
+        buf.extend_from_slice(dynstr);
+        let rela_off = buf.len();
+        buf.extend_from_slice(&rela);
+        let sh_off = buf.len();
+        buf.resize(sh_off + 64 * 4, 0);
+        buf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&4u16.to_le_bytes());
+        // Sec 1: SHT_DYNSYM (11), link = 2, entsize = 24
+        let s1 = sh_off + 64;
+        buf[s1 + 4..s1 + 8].copy_from_slice(&11u32.to_le_bytes());
+        buf[s1 + 24..s1 + 32].copy_from_slice(&(dynsym_off as u64).to_le_bytes());
+        buf[s1 + 32..s1 + 40].copy_from_slice(&(dynsym.len() as u64).to_le_bytes());
+        buf[s1 + 40..s1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        buf[s1 + 56..s1 + 64].copy_from_slice(&24u64.to_le_bytes());
+        // Sec 2: SHT_STRTAB (3)
+        let s2 = sh_off + 128;
+        buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        buf[s2 + 24..s2 + 32].copy_from_slice(&(dynstr_off as u64).to_le_bytes());
+        buf[s2 + 32..s2 + 40].copy_from_slice(&(dynstr.len() as u64).to_le_bytes());
+        // Sec 3: SHT_RELA (4), link = 1, entsize = 24
+        let s3 = sh_off + 192;
+        buf[s3 + 4..s3 + 8].copy_from_slice(&4u32.to_le_bytes());
+        buf[s3 + 24..s3 + 32].copy_from_slice(&(rela_off as u64).to_le_bytes());
+        buf[s3 + 32..s3 + 40].copy_from_slice(&(rela.len() as u64).to_le_bytes());
+        buf[s3 + 40..s3 + 44].copy_from_slice(&1u32.to_le_bytes());
+        buf[s3 + 56..s3 + 64].copy_from_slice(&24u64.to_le_bytes());
+
+        let mapped = MappedElf::from_bytes(&buf).expect("map elf with external R_X86_64_64");
+        assert_eq!(mapped.relocs_applied, 3);
+        let malloc_data_ptr = u64::from_le_bytes(mapped.image[0x20..0x28].try_into().unwrap());
+        let malloc_got_ptr = u64::from_le_bytes(mapped.image[0x28..0x30].try_into().unwrap());
+        let free_data_ptr = u64::from_le_bytes(mapped.image[0x30..0x38].try_into().unwrap());
+        assert_ne!(malloc_data_ptr, 0);
+        assert_eq!(
+            malloc_data_ptr, malloc_got_ptr,
+            "&malloc (R_X86_64_64) must equal malloc@GOT (R_X86_64_JUMP_SLOT)"
+        );
+        assert_ne!(free_data_ptr, 0);
+        assert_ne!(free_data_ptr, malloc_data_ptr);
+
+        let syms = mapped.all_thunk_symbols();
+        assert!(syms.iter().any(|(n, va)| n == "malloc" && *va == malloc_data_ptr));
+        assert!(syms.iter().any(|(n, va)| n == "free" && *va == free_data_ptr));
     }
 }

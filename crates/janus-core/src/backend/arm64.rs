@@ -2286,29 +2286,95 @@ impl Arm64Backend {
                     } => {
                         let d = dst as u32;
                         let is64 = width.is_64();
+                        let eff_cf_inverted = cf_inverted || region.arch == GuestArch::Arm64;
+                        if !eff_cf_inverted && matches!(cc, CondCode::A | CondCode::Be) {
+                            let (n, immr, imms) = encode_arm64_bitmask_imm(true, 1u64 << 29).unwrap();
+                            em.emit(0xD53B_4200 | SCR2); // MRS SCR2, NZCV
+                            em.emit(logical_imm(true, 2, SCR2, SCR2, n, immr, imms)); // EOR SCR2, SCR2, #(1<<29)
+                            em.emit(0xD51B_4200 | SCR2); // MSR NZCV, SCR2
+                            cf_inverted = true;
+                        }
                         let rhs = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
-                        em.emit(csel(is64, d, rhs, d, cc_to_arm64(cc)));
+                        let arm_cc = cc_to_arm64_cf(cc, cf_inverted || region.arch == GuestArch::Arm64);
+                        em.emit(csel(is64, d, rhs, d, arm_cc));
                     }
                     IrInst::SetCc { cc, dst } => {
                         let d = dst as u32;
-                        em.emit(cset(false, SCR0, cc_to_arm64(cc)));
+                        let eff_cf_inverted = cf_inverted || region.arch == GuestArch::Arm64;
+                        if !eff_cf_inverted && matches!(cc, CondCode::A | CondCode::Be) {
+                            let (n, immr, imms) = encode_arm64_bitmask_imm(true, 1u64 << 29).unwrap();
+                            em.emit(0xD53B_4200 | SCR2); // MRS SCR2, NZCV
+                            em.emit(logical_imm(true, 2, SCR2, SCR2, n, immr, imms)); // EOR SCR2, SCR2, #(1<<29)
+                            em.emit(0xD51B_4200 | SCR2); // MSR NZCV, SCR2
+                            cf_inverted = true;
+                        }
+                        let arm_cc = cc_to_arm64_cf(cc, cf_inverted || region.arch == GuestArch::Arm64);
+                        em.emit(cset(false, SCR0, arm_cc));
                         em.emit(bfi(true, d, SCR0, 8));
                     }
                     IrInst::Div { src, width, signed } => {
-                        let is64 = width.is_64();
                         let rax = REG_RAX as u32;
                         let rdx = REG_RDX as u32;
                         let divisor = em.load_operand(SCR0, src, width, MemOrder::Tso, caps);
-                        let q = if signed {
-                            sdiv_reg(is64, SCR1, rax, divisor)
-                        } else {
-                            udiv_reg(is64, SCR1, rax, divisor)
-                        };
-                        em.emit(q);
-                        // remainder = dividend - quotient * divisor
-                        em.emit(msub_reg(is64, SCR2, SCR1, divisor, rax));
-                        em.emit(mov_reg(is64, rax, SCR1));
-                        em.emit(mov_reg(is64, rdx, SCR2));
+                        match width {
+                            Width::B8 => {
+                                // 8-bit x86 DIV/IDIV: AX / src8 -> AL = quot, AH = rem.
+                                if signed {
+                                    em.emit(sbfm(false, SCR2, rax, 0, 15));
+                                    em.emit(sbfm(false, SCR0, divisor, 0, 7));
+                                    em.emit(sdiv_reg(false, SCR1, SCR2, SCR0));
+                                } else {
+                                    em.emit(ubfm(false, SCR2, rax, 0, 15));
+                                    em.emit(ubfm(false, SCR0, divisor, 0, 7));
+                                    em.emit(udiv_reg(false, SCR1, SCR2, SCR0));
+                                }
+                                em.emit(msub_reg(false, SCR2, SCR1, SCR0, SCR2));
+                                em.emit(ubfm(false, SCR1, SCR1, 0, 7));
+                                em.emit(0x2A00_2000 | (SCR2 << 16) | (SCR1 << 5) | SCR1); // ORR W17, W17, W18, LSL #8
+                                em.emit(bfi(true, rax, SCR1, 16));
+                            }
+                            Width::B16 => {
+                                // 16-bit x86 DIV/IDIV: DX:AX / src16 -> AX = quot, DX = rem.
+                                em.emit(ubfm(false, SCR2, rax, 0, 15));
+                                em.emit(0x2A00_4000 | (rdx << 16) | (SCR2 << 5) | SCR2); // ORR W18, W18, W2, LSL #16
+                                if signed {
+                                    em.emit(sbfm(false, SCR0, divisor, 0, 15));
+                                    em.emit(sdiv_reg(false, SCR1, SCR2, SCR0));
+                                } else {
+                                    em.emit(ubfm(false, SCR0, divisor, 0, 15));
+                                    em.emit(udiv_reg(false, SCR1, SCR2, SCR0));
+                                }
+                                em.emit(msub_reg(false, SCR2, SCR1, SCR0, SCR2));
+                                em.emit(bfi(true, rax, SCR1, 16));
+                                em.emit(bfi(true, rdx, SCR2, 16));
+                            }
+                            Width::B32 => {
+                                // 32-bit x86 DIV/IDIV: EDX:EAX / src32 -> EAX = quot, EDX = rem.
+                                em.emit(ubfm(true, SCR2, rax, 0, 31));
+                                em.emit(0xAA00_8000 | (rdx << 16) | (SCR2 << 5) | SCR2); // ORR X18, X18, X2, LSL #32
+                                if signed {
+                                    em.emit(sbfm(true, SCR0, divisor, 0, 31));
+                                    em.emit(sdiv_reg(true, SCR1, SCR2, SCR0));
+                                } else {
+                                    em.emit(ubfm(true, SCR0, divisor, 0, 31));
+                                    em.emit(udiv_reg(true, SCR1, SCR2, SCR0));
+                                }
+                                em.emit(msub_reg(true, SCR2, SCR1, SCR0, SCR2));
+                                em.emit(mov_reg(false, rax, SCR1));
+                                em.emit(mov_reg(false, rdx, SCR2));
+                            }
+                            Width::B64 => {
+                                let q = if signed {
+                                    sdiv_reg(true, SCR1, rax, divisor)
+                                } else {
+                                    udiv_reg(true, SCR1, rax, divisor)
+                                };
+                                em.emit(q);
+                                em.emit(msub_reg(true, SCR2, SCR1, divisor, rax));
+                                em.emit(mov_reg(true, rax, SCR1));
+                                em.emit(mov_reg(true, rdx, SCR2));
+                            }
+                        }
                     }
                     IrInst::MulWide { src, width, signed } => {
                         let is64 = width.is_64();
@@ -3632,10 +3698,35 @@ impl Arm64Backend {
                         let rhs = em.load_xmm_src(vscr, src, elem);
                         em.emit(fp_sqrt(matches!(elem, SimdElem::F64), d, rhs));
                     }
+                    IrInst::XmmFpMinMax {
+                        dst,
+                        src,
+                        elem,
+                        is_max,
+                    } => {
+                        let d = dst as u32;
+                        let vscr = em.next_vscr();
+                        let rhs = em.load_xmm_src(vscr, src, elem);
+                        let is_f64 = matches!(elem, SimdElem::F64);
+                        let preserve_flags =
+                            flag_use_after(bb, cur_bi, flags_live_out[idx]) != FlagUse::Dead;
+                        if preserve_flags {
+                            em.emit(0xD53B_4200 | SCR2); // MRS SCR2, NZCV
+                        }
+                        em.emit(fp_cmp(is_f64, d, rhs));
+                        // Exact x86 semantics (`IF (DEST >/< SRC) DEST ELSE SRC`; returns SRC on NaN or ±0.0):
+                        // ARM64 `GT` (12) is true iff ordered `>`, `MI` (4) is true iff ordered `<`.
+                        let cond = if is_max { 12u32 } else { 4u32 };
+                        em.emit(fp_csel(is_f64, d, d, rhs, cond));
+                        if preserve_flags {
+                            em.emit(0xD51B_4200 | SCR2); // MSR NZCV, SCR2
+                        }
+                    }
                     IrInst::XmmCmp { lhs, rhs, elem } => {
                         let vscr = em.next_vscr();
                         let r = em.load_xmm_src(vscr, rhs, elem);
                         em.emit(fp_cmp(matches!(elem, SimdElem::F64), lhs as u32, r));
+                        cf_inverted = true;
                     }
                     IrInst::XmmIntBin {
                         dst,
@@ -3752,6 +3843,16 @@ impl Arm64Backend {
                         let vscr = em.next_vscr();
                         let r = em.load_xmm_src(vscr, src, SimdElem::Bits128);
                         em.emit(neon_cmeq(size_bits(elem_size), d, d, r));
+                    }
+                    IrInst::XmmCmpGt {
+                        dst,
+                        src,
+                        elem_size,
+                    } => {
+                        let d = dst as u32;
+                        let vscr = em.next_vscr();
+                        let r = em.load_xmm_src(vscr, src, SimdElem::Bits128);
+                        em.emit(neon_cmgt(size_bits(elem_size), d, d, r));
                     }
                     IrInst::XmmUnpack {
                         dst,
@@ -4287,34 +4388,45 @@ impl Arm64Backend {
                                 });
                             }
                         }
-                    } else if target == idx + 1 && fallthrough != idx + 1 {
-                        // Invert condition to avoid an extra unconditional branch.
-                        let wi = em.words.len();
-                        em.emit(0x5400_0000);
-                        fixups.push(Fixup {
-                            word_idx: wi,
-                            src_bb: idx,
-                            target_bb: fallthrough,
-                            kind: FixupKind::BCond(cc_to_arm64(cc) ^ 1),
-                        });
                     } else {
-                        let wi = em.words.len();
-                        em.emit(0x5400_0000);
-                        fixups.push(Fixup {
-                            word_idx: wi,
-                            src_bb: idx,
-                            target_bb: target,
-                            kind: FixupKind::BCond(cc_to_arm64(cc)),
-                        });
-                        if fallthrough != idx + 1 {
-                            let wf = em.words.len();
-                            em.emit(0x1400_0000);
+                        let eff_cf_inverted = cf_inverted || region.arch == GuestArch::Arm64;
+                        if !eff_cf_inverted && matches!(cc, CondCode::A | CondCode::Be) {
+                            let (n, immr, imms) = encode_arm64_bitmask_imm(true, 1u64 << 29).unwrap();
+                            em.emit(0xD53B_4200 | SCR2); // MRS SCR2, NZCV
+                            em.emit(logical_imm(true, 2, SCR2, SCR2, n, immr, imms)); // EOR SCR2, SCR2, #(1<<29)
+                            em.emit(0xD51B_4200 | SCR2); // MSR NZCV, SCR2
+                            cf_inverted = true;
+                        }
+                        let arm_cc = cc_to_arm64_cf(cc, cf_inverted || region.arch == GuestArch::Arm64);
+                        if target == idx + 1 && fallthrough != idx + 1 {
+                            // Invert condition to avoid an extra unconditional branch.
+                            let wi = em.words.len();
+                            em.emit(0x5400_0000);
                             fixups.push(Fixup {
-                                word_idx: wf,
+                                word_idx: wi,
                                 src_bb: idx,
                                 target_bb: fallthrough,
-                                kind: FixupKind::B,
+                                kind: FixupKind::BCond(arm_cc ^ 1),
                             });
+                        } else {
+                            let wi = em.words.len();
+                            em.emit(0x5400_0000);
+                            fixups.push(Fixup {
+                                word_idx: wi,
+                                src_bb: idx,
+                                target_bb: target,
+                                kind: FixupKind::BCond(arm_cc),
+                            });
+                            if fallthrough != idx + 1 {
+                                let wf = em.words.len();
+                                em.emit(0x1400_0000);
+                                fixups.push(Fixup {
+                                    word_idx: wf,
+                                    src_bb: idx,
+                                    target_bb: fallthrough,
+                                    kind: FixupKind::B,
+                                });
+                            }
                         }
                     }
                 }
@@ -5798,6 +5910,17 @@ impl Emitter {
     }
 }
 
+fn cc_to_arm64_cf(cc: CondCode, cf_inverted: bool) -> u32 {
+    if !cf_inverted {
+        match cc {
+            CondCode::B => return 2,  // HS (C == 1 means x86 CF == 1 after ADD/AND/OR/XOR)
+            CondCode::Ae => return 3, // LO (C == 0 means x86 CF == 0 after ADD/AND/OR/XOR)
+            _ => {}
+        }
+    }
+    cc_to_arm64(cc)
+}
+
 fn cc_to_arm64(cc: CondCode) -> u32 {
     match cc {
         CondCode::E => 0,
@@ -5806,6 +5929,8 @@ fn cc_to_arm64(cc: CondCode) -> u32 {
         CondCode::B => 3,
         CondCode::S => 4,
         CondCode::Ns => 5,
+        CondCode::O | CondCode::P => 6,
+        CondCode::No | CondCode::Np => 7,
         CondCode::A => 8,
         CondCode::Be => 9,
         CondCode::Ge => 10,
@@ -6068,6 +6193,10 @@ fn fp_cmp(is_f64: bool, vn: u32, vm: u32) -> u32 {
     0x1E20_2000 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5)
 }
 
+fn fp_csel(is_f64: bool, vd: u32, vn: u32, vm: u32, cond: u32) -> u32 {
+    0x1E20_0C00 | ((is_f64 as u32) << 22) | (vm << 16) | (cond << 12) | (vn << 5) | vd
+}
+
 fn neon_fadd(is_f64: bool, vd: u32, vn: u32, vm: u32) -> u32 {
     0x4E20_D400 | ((is_f64 as u32) << 22) | (vm << 16) | (vn << 5) | vd
 }
@@ -6106,6 +6235,10 @@ fn neon_eor_16b(vd: u32, vn: u32, vm: u32) -> u32 {
 
 fn neon_cmeq(sz: u32, vd: u32, vn: u32, vm: u32) -> u32 {
     0x6E20_8C00 | (sz << 22) | (vm << 16) | (vn << 5) | vd
+}
+
+fn neon_cmgt(sz: u32, vd: u32, vn: u32, vm: u32) -> u32 {
+    0x4E20_3400 | (sz << 22) | (vm << 16) | (vn << 5) | vd
 }
 
 fn neon_zip(sz: u32, high: bool, vd: u32, vn: u32, vm: u32) -> u32 {

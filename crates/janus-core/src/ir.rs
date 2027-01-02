@@ -57,6 +57,10 @@ pub enum CondCode {
     Ae,
     S,
     Ns,
+    O,
+    No,
+    P,
+    Np,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -638,6 +642,13 @@ pub enum IrInst {
         src: XmmSrc,
         elem: SimdElem,
     },
+    /// Scalar FP min/max with exact x86 semantics (`IF (dst >/< src) dst ELSE src`; returns `src` on NaN or ±0.0).
+    XmmFpMinMax {
+        dst: u8,
+        src: XmmSrc,
+        elem: SimdElem,
+        is_max: bool,
+    },
     XmmCmp {
         lhs: u8,
         rhs: XmmSrc,
@@ -660,6 +671,12 @@ pub enum IrInst {
         imm8: u8,
     },
     XmmCmpEq {
+        dst: u8,
+        src: XmmSrc,
+        elem_size: Width,
+    },
+    /// Packed signed greater-than compare (`PCMPGTB/W/D`, ARM64 `CMGT Vd.{16B/8H/4S}`).
+    XmmCmpGt {
         dst: u8,
         src: XmmSrc,
         elem_size: Width,

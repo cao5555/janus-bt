@@ -130,6 +130,7 @@ pub fn emit_x64_arm64_thunk_trampoline(
         reloc_range: None,
         relocs: Vec::new(),
         is_arm64: true,
+        arm64_cf_inverted: true,
         has_avx2: false,
         has_fma: false,
         gpr_map: [None; 32],
@@ -478,7 +479,9 @@ fn compute_remap_plan(region: &IrRegion) -> RegRemapPlan {
                 | IrInst::XmmIntBin { dst, src, .. }
                 | IrInst::XmmBit { dst, src, .. }
                 | IrInst::XmmPshufd { dst, src, .. }
-                | IrInst::XmmCmpEq { dst, src, .. } => {
+                | IrInst::XmmCmpEq { dst, src, .. }
+                | IrInst::XmmCmpGt { dst, src, .. }
+                | IrInst::XmmFpMinMax { dst, src, .. } => {
                     ug(dst, &mut xmm_uses, &mut xmm_score, w);
                     tally_xsrc(src, &mut gpr_uses, &mut gpr_score, &mut xmm_uses, &mut xmm_score, w);
                 }
@@ -741,6 +744,7 @@ impl X86_64Backend {
             reloc_range: opts.reloc_range,
             relocs: Vec::new(),
             is_arm64,
+            arm64_cf_inverted: true,
             has_avx2: opts.caps.has_avx2,
             has_fma: opts.caps.has_fma,
             gpr_map,
@@ -811,6 +815,7 @@ impl X86_64Backend {
 
         for (idx, bb) in region.blocks.iter().enumerate() {
             bb_offsets[idx] = em.code.len();
+            em.arm64_cf_inverted = true;
             for inst in &bb.insts {
                 em.emit_inst(inst)?;
             }
@@ -830,14 +835,15 @@ impl X86_64Backend {
                     target,
                     fallthrough,
                 } => {
+                    let xcc = em.x86_cc(cc);
                     if target == idx + 1 && fallthrough != idx + 1 {
-                        let off = em.jcc_rel32_placeholder(cc_to_x86(cc) ^ 1);
+                        let off = em.jcc_rel32_placeholder(xcc ^ 1);
                         fixups.push(Rel32Fixup {
                             disp_off: off,
                             target_bb: fallthrough,
                         });
                     } else {
-                        let off = em.jcc_rel32_placeholder(cc_to_x86(cc));
+                        let off = em.jcc_rel32_placeholder(xcc);
                         fixups.push(Rel32Fixup {
                             disp_off: off,
                             target_bb: target,
@@ -1300,6 +1306,9 @@ struct X64Emitter {
     reloc_range: Option<(u64, u64)>,
     relocs: Vec<AotReloc>,
     is_arm64: bool,
+    /// For ARM64 guests, `true` when host x86 `CF == !ARM64_C` (after `SUBS`/`CMP`/`CCMP`/`FCMP`),
+    /// `false` when host x86 `CF == ARM64_C` (after `ADDS`/`CMN`/`ANDS`/`TST`).
+    arm64_cf_inverted: bool,
     has_avx2: bool,
     has_fma: bool,
     gpr_map: [Option<u8>; 32],
@@ -1553,7 +1562,43 @@ impl X64Emitter {
         }
     }
 
+    fn x86_cc(&mut self, cc: CondCode) -> u8 {
+        if self.is_arm64 && !self.arm64_cf_inverted {
+            match cc {
+                CondCode::B => return 3,  // JAE (CF == 0 == ARM64 LO after ADDS/CMN/ANDS)
+                CondCode::Ae => return 2, // JB  (CF == 1 == ARM64 HS after ADDS/CMN/ANDS)
+                CondCode::A | CondCode::Be => {
+                    self.emit_u8(0xF5); // CMC: invert CF so JA/JBE match ARM64 HI/LS
+                    self.arm64_cf_inverted = true;
+                }
+                _ => {}
+            }
+        }
+        cc_to_x86(cc)
+    }
+
     fn emit_inst(&mut self, inst: &IrInst) -> Result<(), String> {
+        if self.is_arm64 {
+            match *inst {
+                IrInst::Alu { op, set_flags: true, .. }
+                | IrInst::Alu3 { op, set_flags: true, .. }
+                | IrInst::Alu3Ext { op, set_flags: true, .. }
+                | IrInst::Alu3Shifted { op, set_flags: true, .. }
+                | IrInst::AluMem { op, set_flags: true, .. } => {
+                    self.arm64_cf_inverted = op == AluBinOp::Sub;
+                }
+                IrInst::Cmp { .. }
+                | IrInst::CmpMem { .. }
+                | IrInst::XmmCmp { .. }
+                | IrInst::Neg { set_flags: true, .. } => {
+                    self.arm64_cf_inverted = true;
+                }
+                IrInst::Test { .. } | IrInst::TestMem { .. } => {
+                    self.arm64_cf_inverted = false;
+                }
+                _ => {}
+            }
+        }
         match *inst {
             IrInst::GuestPc(va) => {
                 self.side_table.push(SideTableEntry {
@@ -2027,7 +2072,8 @@ impl X64Emitter {
                         }
                     }
                 }
-                self.cmovcc_rr(is64, cc_to_x86(cc), RDX, RAX);
+                let xcc = self.x86_cc(cc);
+                self.cmovcc_rr(is64, xcc, RDX, RAX);
                 if !(self.is_arm64 && dst == 31) {
                     self.store_guest_gpr(dst, RDX, width);
                 }
@@ -2123,14 +2169,16 @@ impl X64Emitter {
             } => {
                 let d_hr = self.load_guest_gpr(RAX, dst, width);
                 let s_hr = self.load_operand(RCX, src, width);
-                self.cmovcc_rr(width.is_64(), cc_to_x86(cc), d_hr, s_hr);
+                let xcc = self.x86_cc(cc);
+                self.cmovcc_rr(width.is_64(), xcc, d_hr, s_hr);
                 if self.pinned_gpr(dst).is_none() || matches!(width, Width::B8 | Width::B16) {
                     self.store_guest_gpr(dst, d_hr, width);
                 }
             }
             IrInst::SetCc { cc, dst } => {
                 let d_hr = self.load_guest_gpr(RAX, dst, Width::B64);
-                self.setcc_r8(cc_to_x86(cc), d_hr);
+                let xcc = self.x86_cc(cc);
+                self.setcc_r8(xcc, d_hr);
                 self.store_guest_gpr(dst, d_hr, Width::B64);
             }
             IrInst::Cmp { lhs, rhs, width } => {
@@ -2509,6 +2557,25 @@ impl X64Emitter {
                     self.store_xmm(dst, d_hx, elem);
                 }
             }
+            IrInst::XmmFpMinMax {
+                dst,
+                src,
+                elem,
+                is_max,
+            } => {
+                let d_hx = self.load_xmm(XSCR0, dst, elem);
+                let s_hx = self.load_xmm_src(XSCR1, src, elem);
+                let prefix = if matches!(elem, SimdElem::F64) {
+                    Some(0xF2)
+                } else {
+                    Some(0xF3)
+                };
+                let opc = if is_max { 0x5F } else { 0x5D }; // MAXSD/MAXSS or MINSD/MINSS
+                self.sse_rr(prefix, opc, d_hx, s_hx);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, elem);
+                }
+            }
             IrInst::XmmCmp { lhs, rhs, elem } => {
                 let l_hx = self.load_xmm(XSCR0, lhs, elem);
                 let r_hx = self.load_xmm_src(XSCR1, rhs, elem);
@@ -2582,6 +2649,23 @@ impl X64Emitter {
                     self.store_xmm(dst, d_hx, SimdElem::Bits128);
                 }
             }
+            IrInst::XmmCmpGt {
+                dst,
+                src,
+                elem_size,
+            } => {
+                let d_hx = self.load_xmm(XSCR0, dst, SimdElem::Bits128);
+                let s_hx = self.load_xmm_src(XSCR1, src, SimdElem::Bits128);
+                let opc = match elem_size {
+                    Width::B8 => 0x64,
+                    Width::B16 => 0x65,
+                    _ => 0x66,
+                };
+                self.sse_rr(Some(0x66), opc, d_hx, s_hx);
+                if self.pinned_xmm(dst).is_none() {
+                    self.store_xmm(dst, d_hx, SimdElem::Bits128);
+                }
+            }
             IrInst::XmmCmpEqZero {
                 dst,
                 src,
@@ -2613,7 +2697,9 @@ impl X64Emitter {
             } => {
                 // If !cc, jump to set_nzcv; else compare lhs and rhs and jump past set_nzcv.
                 let is64 = width.is_64();
-                let jfalse_off = self.jcc_rel32_placeholder(cc_to_x86(cc) ^ 1);
+                let xcc = self.x86_cc(cc);
+                let jfalse_off = self.jcc_rel32_placeholder(xcc ^ 1);
+                self.arm64_cf_inverted = true;
                 let l_hr = self.load_guest_gpr(RAX, lhs, width);
                 let r_hr = self.load_operand(RCX, rhs, width);
                 self.cmp_rr(is64, l_hr, r_hr);
@@ -5148,6 +5234,8 @@ fn modrm(md: u8, reg: u8, rm: u8) -> u8 {
 
 fn cc_to_x86(cc: CondCode) -> u8 {
     match cc {
+        CondCode::O => 0,
+        CondCode::No => 1,
         CondCode::B => 2,
         CondCode::Ae => 3,
         CondCode::E => 4,
@@ -5156,6 +5244,8 @@ fn cc_to_x86(cc: CondCode) -> u8 {
         CondCode::A => 7,
         CondCode::S => 8,
         CondCode::Ns => 9,
+        CondCode::P => 10,
+        CondCode::Np => 11,
         CondCode::L => 12,
         CondCode::Ge => 13,
         CondCode::Le => 14,

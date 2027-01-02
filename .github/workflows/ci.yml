@@ -26,6 +26,10 @@ jobs:
       - name: Cargo test (workspace)
         run: cargo test --workspace
 
+      - name: Native x86_64 JIT execution tests (verbose)
+        if: runner.arch == 'X64'
+        run: cargo test -p janus-core --test x64_exec_tests -- --nocapture
+
       - name: Cargo build release (workspace)
         run: cargo build --release --workspace
 

@@ -533,6 +533,8 @@ fn inst_xmm_rw(inst: &IrInst) -> (u16, u16, u16, bool) {
         IrInst::XmmIntBin { dst, src, .. }
         | IrInst::XmmBit { dst, src, .. }
         | IrInst::XmmCmpEq { dst, src, .. }
+        | IrInst::XmmCmpGt { dst, src, .. }
+        | IrInst::XmmFpMinMax { dst, src, .. }
         | IrInst::XmmUnpack { dst, src, .. }
         | IrInst::XmmPackUsWb { dst, src }
         | IrInst::XmmMulW { dst, src, .. }
@@ -1006,6 +1008,8 @@ fn is_renamable_xmm_inst(inst: &IrInst) -> bool {
             | IrInst::XmmPshufd { .. }
             | IrInst::XmmIntBin { .. }
             | IrInst::XmmCmpEq { .. }
+            | IrInst::XmmCmpGt { .. }
+            | IrInst::XmmFpMinMax { .. }
             | IrInst::XmmShiftImm { .. }
             | IrInst::XmmShiftReg { .. }
             | IrInst::XmmConst { .. }
@@ -1064,7 +1068,9 @@ fn rename_xmm_regs(inst: &mut IrInst, map: &[(u8, u8)]) {
         | IrInst::XmmUnpack { dst, src, .. }
         | IrInst::XmmPshufd { dst, src, .. }
         | IrInst::XmmIntBin { dst, src, .. }
-        | IrInst::XmmCmpEq { dst, src, .. } => {
+        | IrInst::XmmCmpEq { dst, src, .. }
+        | IrInst::XmmCmpGt { dst, src, .. }
+        | IrInst::XmmFpMinMax { dst, src, .. } => {
             m(dst);
             mx(src);
         }
@@ -1365,6 +1371,8 @@ fn try_slp_pack_f64_pair(
                 | IrInst::XmmPshufd { dst, .. }
                 | IrInst::XmmIntBin { dst, .. }
                 | IrInst::XmmCmpEq { dst, .. }
+                | IrInst::XmmCmpGt { dst, .. }
+                | IrInst::XmmFpMinMax { dst, .. }
                 | IrInst::XmmShiftImm { dst, .. }
                 | IrInst::XmmShiftReg { dst, .. }
                 | IrInst::XmmConst { dst, .. }
@@ -1809,6 +1817,8 @@ fn check_iv_in_inst(inst: &IrInst, r: u8) -> Option<bool> {
         | IrInst::XmmBit { src, .. }
         | IrInst::XmmPshufd { src, .. }
         | IrInst::XmmCmpEq { src, .. }
+        | IrInst::XmmCmpGt { src, .. }
+        | IrInst::XmmFpMinMax { src, .. }
         | IrInst::XmmUnpack { src, .. }
         | IrInst::XmmPackUsWb { src, .. }
         | IrInst::XmmShiftReg { count: src, .. }
@@ -1923,6 +1933,8 @@ fn shift_inst_mem_addrs(inst: &IrInst, ivs: &[(u8, u64)]) -> Option<IrInst> {
         | IrInst::XmmBit { src, .. }
         | IrInst::XmmPshufd { src, .. }
         | IrInst::XmmCmpEq { src, .. }
+        | IrInst::XmmCmpGt { src, .. }
+        | IrInst::XmmFpMinMax { src, .. }
         | IrInst::XmmUnpack { src, .. }
         | IrInst::XmmPackUsWb { src, .. }
         | IrInst::XmmShiftReg { count: src, .. }
@@ -2528,6 +2540,8 @@ fn inst_gpr_rw(inst: &IrInst) -> (u32, u32) {
         | IrInst::XmmBit { src, .. }
         | IrInst::XmmPshufd { src, .. }
         | IrInst::XmmCmpEq { src, .. }
+        | IrInst::XmmCmpGt { src, .. }
+        | IrInst::XmmFpMinMax { src, .. }
         | IrInst::XmmUnpack { src, .. }
         | IrInst::XmmPackUsWb { src, .. }
         | IrInst::XmmShiftReg { count: src, .. }

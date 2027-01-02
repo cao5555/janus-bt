@@ -515,6 +515,162 @@ fn sysv_int_arg(st: &CpuState, idx: usize) -> u64 {
     }
 }
 
+fn format_c_float(
+    v: f64,
+    spec: u8,
+    precision: Option<usize>,
+    width: usize,
+    zero_pad: bool,
+    left_align: bool,
+    plus_sign: bool,
+    space_sign: bool,
+    alt_form: bool,
+) -> String {
+    let upper = matches!(spec, b'F' | b'E' | b'G');
+    if v.is_nan() || v.is_infinite() {
+        let sign = if v.is_sign_negative() && !v.is_nan() {
+            "-"
+        } else if !v.is_nan() && plus_sign {
+            "+"
+        } else if !v.is_nan() && space_sign {
+            " "
+        } else {
+            ""
+        };
+        let word = if v.is_nan() {
+            if upper { "NAN" } else { "nan" }
+        } else if upper {
+            "INF"
+        } else {
+            "inf"
+        };
+        let s = format!("{sign}{word}");
+        if width > s.len() {
+            let pad = " ".repeat(width - s.len());
+            return if left_align {
+                format!("{s}{pad}")
+            } else {
+                format!("{pad}{s}")
+            };
+        }
+        return s;
+    }
+
+    let neg = v.is_sign_negative();
+    let abs = v.abs();
+    let sign_prefix = if neg {
+        "-"
+    } else if plus_sign {
+        "+"
+    } else if space_sign {
+        " "
+    } else {
+        ""
+    };
+    let fmt_exp = |e_ch: char, exp: i32| -> String {
+        let esign = if exp < 0 { '-' } else { '+' };
+        let eabs = exp.unsigned_abs();
+        format!("{e_ch}{esign}{eabs:02}")
+    };
+    let e_ch = if upper { 'E' } else { 'e' };
+
+    let body = match spec {
+        b'f' | b'F' => {
+            let prec = precision.unwrap_or(6);
+            let mut s = format!("{abs:.prec$}");
+            if alt_form && prec == 0 {
+                s.push('.');
+            }
+            s
+        }
+        b'e' | b'E' => {
+            let prec = precision.unwrap_or(6);
+            let raw = format!("{abs:.prec$e}");
+            let (mant, exp_str) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
+            let exp: i32 = exp_str.parse().unwrap_or(0);
+            let mut s = mant.to_string();
+            if alt_form && prec == 0 {
+                s.push('.');
+            }
+            s.push_str(&fmt_exp(e_ch, exp));
+            s
+        }
+        b'g' | b'G' => {
+            // C99 7.21.6.1: precision 0 is taken as 1; default precision is 6.
+            let p = precision.unwrap_or(6).max(1);
+            let raw = format!("{abs:.prec$e}", prec = p - 1);
+            let (mant, exp_str) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
+            let exp: i32 = exp_str.parse().unwrap_or(0);
+            let digits: String = mant
+                .bytes()
+                .filter(|&b| b != b'.')
+                .map(|b| b as char)
+                .collect();
+            let mut s = String::with_capacity(p + 8);
+            if exp < -4 || exp >= p as i32 {
+                s.push_str(&digits[..1]);
+                let frac = &digits[1..];
+                let frac_out = if alt_form {
+                    frac
+                } else {
+                    frac.trim_end_matches('0')
+                };
+                if !frac_out.is_empty() || alt_form {
+                    s.push('.');
+                    s.push_str(frac_out);
+                }
+                s.push_str(&fmt_exp(e_ch, exp));
+            } else if exp >= 0 {
+                let split = (exp as usize) + 1;
+                s.push_str(&digits[..split]);
+                let frac = &digits[split..];
+                let frac_out = if alt_form {
+                    frac
+                } else {
+                    frac.trim_end_matches('0')
+                };
+                if !frac_out.is_empty() || alt_form {
+                    s.push('.');
+                    s.push_str(frac_out);
+                }
+            } else {
+                let leading_zeros = (-exp - 1) as usize;
+                let mut frac = String::with_capacity(leading_zeros + digits.len());
+                for _ in 0..leading_zeros {
+                    frac.push('0');
+                }
+                frac.push_str(&digits);
+                let frac_out = if alt_form {
+                    frac.as_str()
+                } else {
+                    frac.trim_end_matches('0')
+                };
+                s.push('0');
+                if !frac_out.is_empty() || alt_form {
+                    s.push('.');
+                    s.push_str(frac_out);
+                }
+            }
+            s
+        }
+        _ => format!("{abs}"),
+    };
+
+    let total = sign_prefix.len() + body.len();
+    if width > total {
+        let pad = width - total;
+        if left_align {
+            format!("{sign_prefix}{body}{}", " ".repeat(pad))
+        } else if zero_pad {
+            format!("{sign_prefix}{}{body}", "0".repeat(pad))
+        } else {
+            format!("{}{sign_prefix}{body}", " ".repeat(pad))
+        }
+    } else {
+        format!("{sign_prefix}{body}")
+    }
+}
+
 fn format_sysv_varargs(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize) -> Vec<u8> {
     if fmt_ptr.is_null() {
         return Vec::new();
@@ -539,8 +695,19 @@ fn format_sysv_varargs(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize) ->
             continue;
         }
         let mut zero_pad = false;
-        if fmt[i] == b'0' {
-            zero_pad = true;
+        let mut left_align = false;
+        let mut plus_sign = false;
+        let mut space_sign = false;
+        let mut alt_form = false;
+        while i < fmt.len() {
+            match fmt[i] {
+                b'0' => zero_pad = true,
+                b'-' => left_align = true,
+                b'+' => plus_sign = true,
+                b' ' => space_sign = true,
+                b'#' => alt_form = true,
+                _ => break,
+            }
             i += 1;
         }
         let mut width = 0usize;
@@ -570,7 +737,7 @@ fn format_sysv_varargs(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize) ->
         }
         let spec = fmt[i];
         i += 1;
-        let pad_ch = if zero_pad { '0' } else { ' ' };
+        let pad_ch = if zero_pad && !left_align { '0' } else { ' ' };
         let piece = match spec {
             b'd' | b'i' => {
                 let raw = sysv_int_arg(st, int_idx);
@@ -652,7 +819,7 @@ fn format_sysv_varargs(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize) ->
                 out.push(ch);
                 continue;
             }
-            b'f' | b'F' | b'e' | b'g' => {
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
                 let v = if fp_idx < 8 {
                     let x = xmm_f64(st, fp_idx);
                     fp_idx += 1;
@@ -660,8 +827,10 @@ fn format_sysv_varargs(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize) ->
                 } else {
                     0.0
                 };
-                let prec = precision.unwrap_or(6);
-                format!("{v:.prec$}")
+                format_c_float(
+                    v, spec, precision, width, zero_pad, left_align, plus_sign, space_sign,
+                    alt_form,
+                )
             }
             other => {
                 out.push(b'%');
@@ -855,8 +1024,19 @@ fn format_sysv_into_buf(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize, o
             continue;
         }
         let mut zero_pad = false;
-        if fmt[i] == b'0' {
-            zero_pad = true;
+        let mut left_align = false;
+        let mut plus_sign = false;
+        let mut space_sign = false;
+        let mut alt_form = false;
+        while i < fmt.len() {
+            match fmt[i] {
+                b'0' => zero_pad = true,
+                b'-' => left_align = true,
+                b'+' => plus_sign = true,
+                b' ' => space_sign = true,
+                b'#' => alt_form = true,
+                _ => break,
+            }
             i += 1;
         }
         let mut width = 0usize;
@@ -886,7 +1066,7 @@ fn format_sysv_into_buf(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize, o
         }
         let spec = fmt[i];
         i += 1;
-        let pad_b = if zero_pad { b'0' } else { b' ' };
+        let pad_b = if zero_pad && !left_align { b'0' } else { b' ' };
         match spec {
             b'd' | b'i' => {
                 let raw = sysv_int_arg(st, int_idx);
@@ -898,7 +1078,7 @@ fn format_sysv_into_buf(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize, o
                 let total_len = dlen + neg as usize;
                 if width > total_len {
                     let pad = width - total_len;
-                    if zero_pad && neg {
+                    if zero_pad && !left_align && neg {
                         push_byte(out, &mut written, b'-');
                         for _ in 0..pad {
                             push_byte(out, &mut written, b'0');
@@ -951,7 +1131,7 @@ fn format_sysv_into_buf(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize, o
                 int_idx += 1;
                 push_byte(out, &mut written, ch);
             }
-            b'f' | b'F' | b'e' | b'g' => {
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
                 let v = if fp_idx < 8 {
                     let x = xmm_f64(st, fp_idx);
                     fp_idx += 1;
@@ -959,8 +1139,10 @@ fn format_sysv_into_buf(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize, o
                 } else {
                     0.0
                 };
-                let prec = precision.unwrap_or(6);
-                let s = format!("{v:.prec$}");
+                let s = format_c_float(
+                    v, spec, precision, width, zero_pad, left_align, plus_sign, space_sign,
+                    alt_form,
+                );
                 push_slice(out, &mut written, s.as_bytes());
             }
             other => {
@@ -970,6 +1152,389 @@ fn format_sysv_into_buf(st: &CpuState, fmt_ptr: *const u8, mut int_idx: usize, o
         }
     }
     written
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanLen {
+    Default,
+    Half,
+    HalfHalf,
+    Long,
+    LongLong,
+}
+
+#[inline]
+fn is_c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+fn scan_f64_token(slice: &[u8]) -> Option<(f64, usize)> {
+    let mut i = 0usize;
+    let start = i;
+    if i < slice.len() && matches!(slice[i], b'+' | b'-') {
+        i += 1;
+    }
+    let after_sign = i;
+    let rem = &slice[after_sign..];
+    if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"inf") {
+        let len = if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"infinity") {
+            after_sign + 8
+        } else {
+            after_sign + 3
+        };
+        let neg = slice[start] == b'-';
+        return Some((if neg { f64::NEG_INFINITY } else { f64::INFINITY }, len));
+    }
+    if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"nan") {
+        return Some((f64::NAN, after_sign + 3));
+    }
+    let mut digits = false;
+    while i < slice.len() && slice[i].is_ascii_digit() {
+        digits = true;
+        i += 1;
+    }
+    if i < slice.len() && slice[i] == b'.' {
+        i += 1;
+        while i < slice.len() && slice[i].is_ascii_digit() {
+            digits = true;
+            i += 1;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    if i < slice.len() && matches!(slice[i], b'e' | b'E') {
+        let epos = i;
+        i += 1;
+        if i < slice.len() && matches!(slice[i], b'+' | b'-') {
+            i += 1;
+        }
+        let mut edig = false;
+        while i < slice.len() && slice[i].is_ascii_digit() {
+            edig = true;
+            i += 1;
+        }
+        if !edig {
+            i = epos;
+        }
+    }
+    let s = std::str::from_utf8(&slice[start..i]).ok()?;
+    let val = s.parse::<f64>().ok()?;
+    Some((val, i))
+}
+
+fn scan_int_token(slice: &[u8], base_in: u32) -> Option<(u64, usize)> {
+    let mut i = 0usize;
+    let mut neg = false;
+    if i < slice.len() {
+        match slice[i] {
+            b'-' => {
+                neg = true;
+                i += 1;
+            }
+            b'+' => i += 1,
+            _ => {}
+        }
+    }
+    let mut base = base_in;
+    if base == 0 {
+        if i < slice.len() && slice[i] == b'0' {
+            if i + 2 < slice.len()
+                && matches!(slice[i + 1], b'x' | b'X')
+                && slice[i + 2].is_ascii_hexdigit()
+            {
+                base = 16;
+                i += 2;
+            } else {
+                base = 8;
+            }
+        } else {
+            base = 10;
+        }
+    } else if base == 16
+        && i + 2 < slice.len()
+        && slice[i] == b'0'
+        && matches!(slice[i + 1], b'x' | b'X')
+        && slice[i + 2].is_ascii_hexdigit()
+    {
+        i += 2;
+    }
+    let mut val = 0u64;
+    let mut any = false;
+    while i < slice.len() {
+        let ch = slice[i];
+        let d = match ch {
+            b'0'..=b'9' => (ch - b'0') as u32,
+            b'a'..=b'z' => (ch - b'a' + 10) as u32,
+            b'A'..=b'Z' => (ch - b'A' + 10) as u32,
+            _ => break,
+        };
+        if d >= base {
+            break;
+        }
+        any = true;
+        val = val.wrapping_mul(base as u64).wrapping_add(d as u64);
+        i += 1;
+    }
+    if !any {
+        return None;
+    }
+    Some((if neg { val.wrapping_neg() } else { val }, i))
+}
+
+unsafe fn write_scanned_int(dst: u64, val: u64, len_mod: ScanLen) {
+    if dst == 0 {
+        return;
+    }
+    match len_mod {
+        ScanLen::HalfHalf => ptr::write_unaligned(dst as *mut u8, val as u8),
+        ScanLen::Half => ptr::write_unaligned(dst as *mut u16, val as u16),
+        ScanLen::Default => ptr::write_unaligned(dst as *mut u32, val as u32),
+        ScanLen::Long | ScanLen::LongLong => ptr::write_unaligned(dst as *mut u64, val),
+    }
+}
+
+pub fn thunk_x64_sscanf(st: &mut CpuState) {
+    let str_ptr = arg_ptr(st, REG_RDI) as *const u8;
+    let fmt_ptr = arg_ptr(st, REG_RSI) as *const u8;
+    if str_ptr.is_null() || fmt_ptr.is_null() {
+        set_ret(st, (-1i32) as i64 as u64);
+        return;
+    }
+    let input = unsafe { read_cstr_bytes(str_ptr) };
+    let fmt = unsafe { read_cstr_bytes(fmt_ptr) };
+    let mut in_pos = 0usize;
+    let mut fmt_pos = 0usize;
+    let mut int_idx = 2usize;
+    let mut matched: i32 = 0;
+    let mut input_failure = false;
+
+    while fmt_pos < fmt.len() {
+        if is_c_space(fmt[fmt_pos]) {
+            while fmt_pos < fmt.len() && is_c_space(fmt[fmt_pos]) {
+                fmt_pos += 1;
+            }
+            while in_pos < input.len() && is_c_space(input[in_pos]) {
+                in_pos += 1;
+            }
+            continue;
+        }
+        if fmt[fmt_pos] != b'%' {
+            if in_pos < input.len() && input[in_pos] == fmt[fmt_pos] {
+                in_pos += 1;
+                fmt_pos += 1;
+                continue;
+            }
+            if in_pos >= input.len() {
+                input_failure = true;
+            }
+            break;
+        }
+        fmt_pos += 1;
+        if fmt_pos >= fmt.len() {
+            break;
+        }
+        if fmt[fmt_pos] == b'%' {
+            while in_pos < input.len() && is_c_space(input[in_pos]) {
+                in_pos += 1;
+            }
+            if in_pos < input.len() && input[in_pos] == b'%' {
+                in_pos += 1;
+                fmt_pos += 1;
+                continue;
+            }
+            if in_pos >= input.len() {
+                input_failure = true;
+            }
+            break;
+        }
+        let suppress = if fmt[fmt_pos] == b'*' {
+            fmt_pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut width_val = 0usize;
+        let mut has_width = false;
+        while fmt_pos < fmt.len() && fmt[fmt_pos].is_ascii_digit() {
+            has_width = true;
+            width_val = width_val
+                .saturating_mul(10)
+                .saturating_add((fmt[fmt_pos] - b'0') as usize);
+            fmt_pos += 1;
+        }
+        let max_width = if has_width && width_val > 0 {
+            Some(width_val)
+        } else {
+            None
+        };
+        let mut len_mod = ScanLen::Default;
+        if fmt_pos < fmt.len() {
+            match fmt[fmt_pos] {
+                b'h' => {
+                    fmt_pos += 1;
+                    if fmt_pos < fmt.len() && fmt[fmt_pos] == b'h' {
+                        fmt_pos += 1;
+                        len_mod = ScanLen::HalfHalf;
+                    } else {
+                        len_mod = ScanLen::Half;
+                    }
+                }
+                b'l' => {
+                    fmt_pos += 1;
+                    if fmt_pos < fmt.len() && fmt[fmt_pos] == b'l' {
+                        fmt_pos += 1;
+                        len_mod = ScanLen::LongLong;
+                    } else {
+                        len_mod = ScanLen::Long;
+                    }
+                }
+                b'z' => {
+                    fmt_pos += 1;
+                    len_mod = ScanLen::Long;
+                }
+                _ => {}
+            }
+        }
+        if fmt_pos >= fmt.len() {
+            break;
+        }
+        let spec = fmt[fmt_pos];
+        fmt_pos += 1;
+
+        if spec == b'n' {
+            if !suppress {
+                let dst = sysv_int_arg(st, int_idx);
+                int_idx += 1;
+                unsafe { write_scanned_int(dst, in_pos as u64, len_mod) };
+            }
+            continue;
+        }
+
+        if spec != b'c' {
+            while in_pos < input.len() && is_c_space(input[in_pos]) {
+                in_pos += 1;
+            }
+        }
+        if in_pos >= input.len() {
+            input_failure = true;
+            break;
+        }
+        let limit = match max_width {
+            Some(w) => in_pos.saturating_add(w).min(input.len()),
+            None => input.len(),
+        };
+        let slice = &input[in_pos..limit];
+
+        match spec {
+            b'g' | b'G' | b'f' | b'F' | b'e' | b'E' => {
+                let Some((val, consumed)) = scan_f64_token(slice) else {
+                    break;
+                };
+                in_pos += consumed;
+                if !suppress {
+                    let dst = sysv_int_arg(st, int_idx);
+                    int_idx += 1;
+                    if dst != 0 {
+                        unsafe {
+                            if matches!(len_mod, ScanLen::Long | ScanLen::LongLong) {
+                                ptr::write_unaligned(dst as *mut f64, val);
+                            } else {
+                                ptr::write_unaligned(dst as *mut f32, val as f32);
+                            }
+                        }
+                    }
+                    matched += 1;
+                }
+            }
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
+                let base = match spec {
+                    b'd' | b'u' => 10,
+                    b'x' | b'X' => 16,
+                    b'o' => 8,
+                    _ => 0,
+                };
+                let Some((val, consumed)) = scan_int_token(slice, base) else {
+                    break;
+                };
+                in_pos += consumed;
+                if !suppress {
+                    let dst = sysv_int_arg(st, int_idx);
+                    int_idx += 1;
+                    unsafe { write_scanned_int(dst, val, len_mod) };
+                    matched += 1;
+                }
+            }
+            b's' => {
+                let mut n = 0usize;
+                while n < slice.len() && !is_c_space(slice[n]) {
+                    n += 1;
+                }
+                if n == 0 {
+                    break;
+                }
+                if !suppress {
+                    let dst = sysv_int_arg(st, int_idx) as *mut u8;
+                    int_idx += 1;
+                    if !dst.is_null() {
+                        unsafe {
+                            ptr::copy_nonoverlapping(slice.as_ptr(), dst, n);
+                            *dst.add(n) = 0;
+                        }
+                    }
+                    matched += 1;
+                }
+                in_pos += n;
+            }
+            b'c' => {
+                let want = max_width.unwrap_or(1);
+                let take = want.min(input.len() - in_pos);
+                if take == 0 {
+                    input_failure = true;
+                    break;
+                }
+                if !suppress {
+                    let dst = sysv_int_arg(st, int_idx) as *mut u8;
+                    int_idx += 1;
+                    if !dst.is_null() {
+                        unsafe {
+                            ptr::copy_nonoverlapping(input.as_ptr().add(in_pos), dst, take);
+                        }
+                    }
+                    matched += 1;
+                }
+                in_pos += take;
+            }
+            _ => break,
+        }
+    }
+
+    let ret = if matched == 0 && input_failure {
+        (-1i32) as i64 as u64
+    } else {
+        matched as i64 as u64
+    };
+    set_ret(st, ret);
+}
+
+pub fn thunk_x64_tolower(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    let out = if (b'A' as i32..=b'Z' as i32).contains(&c) {
+        c + 32
+    } else {
+        c
+    };
+    set_ret(st, out as i64 as u64);
+}
+
+pub fn thunk_x64_toupper(st: &mut CpuState) {
+    let c = arg_u64(st, REG_RDI) as i32;
+    let out = if (b'a' as i32..=b'z' as i32).contains(&c) {
+        c - 32
+    } else {
+        c
+    };
+    set_ret(st, out as i64 as u64);
 }
 
 // --- Stdlib & Runtime Thunks (9) ---
@@ -1269,6 +1834,7 @@ const SYSV_X86_64_THUNKS: &[(&str, NativeThunkFn)] = &[
     ("memset", thunk_x64_memset),
     ("bzero", thunk_x64_bzero),
     ("memcmp", thunk_x64_memcmp),
+    ("bcmp", thunk_x64_memcmp),
     ("memchr", thunk_x64_memchr),
     ("strlen", thunk_x64_strlen),
     ("strnlen", thunk_x64_strnlen),
@@ -1314,6 +1880,9 @@ const SYSV_X86_64_THUNKS: &[(&str, NativeThunkFn)] = &[
     ("fprintf", thunk_x64_fprintf),
     ("snprintf", thunk_x64_snprintf),
     ("sprintf", thunk_x64_sprintf),
+    ("sscanf", thunk_x64_sscanf),
+    ("tolower", thunk_x64_tolower),
+    ("toupper", thunk_x64_toupper),
     ("atoi", thunk_x64_atoi),
     ("atol", thunk_x64_atol),
     ("abs", thunk_x64_abs),
@@ -1735,6 +2304,24 @@ extern "C" fn fast_strtol(s: u64, endptr: u64, base: u64) -> u64 {
 extern "C" fn fast_strtoul(s: u64, endptr: u64, base: u64) -> u64 {
     unsafe { parse_c_int(s as *const u8, endptr as *mut *const u8, base as i32, false) }
 }
+extern "C" fn fast_tolower(c: u64, _a1: u64, _a2: u64) -> u64 {
+    let ci = c as i32;
+    let out = if (b'A' as i32..=b'Z' as i32).contains(&ci) {
+        ci + 32
+    } else {
+        ci
+    };
+    out as i64 as u64
+}
+extern "C" fn fast_toupper(c: u64, _a1: u64, _a2: u64) -> u64 {
+    let ci = c as i32;
+    let out = if (b'a' as i32..=b'z' as i32).contains(&ci) {
+        ci - 32
+    } else {
+        ci
+    };
+    out as i64 as u64
+}
 extern "C" fn fast_pthread_self(_a0: u64, _a1: u64, _a2: u64) -> u64 {
     1
 }
@@ -1765,7 +2352,7 @@ pub fn lookup_sysv_x86_64_fast_thunk(name: &str) -> Option<FastThunkKind> {
         "memcpy" | "memmove" => FastThunkKind::DirectSysVInt3(fast_memcpy as *const () as usize),
         "memset" => FastThunkKind::DirectSysVInt3(fast_memset as *const () as usize),
         "bzero" => FastThunkKind::DirectSysVInt3(fast_bzero as *const () as usize),
-        "memcmp" => FastThunkKind::DirectSysVInt3(fast_memcmp as *const () as usize),
+        "memcmp" | "bcmp" => FastThunkKind::DirectSysVInt3(fast_memcmp as *const () as usize),
         "memchr" => FastThunkKind::DirectSysVInt3(fast_memchr as *const () as usize),
         "strlen" => FastThunkKind::DirectSysVInt3(fast_strlen as *const () as usize),
         "strnlen" => FastThunkKind::DirectSysVInt3(fast_strnlen as *const () as usize),
@@ -1784,6 +2371,8 @@ pub fn lookup_sysv_x86_64_fast_thunk(name: &str) -> Option<FastThunkKind> {
         "atol" => FastThunkKind::DirectSysVInt3(fast_atol as *const () as usize),
         "abs" => FastThunkKind::DirectSysVInt3(fast_abs as *const () as usize),
         "labs" => FastThunkKind::DirectSysVInt3(fast_labs as *const () as usize),
+        "tolower" => FastThunkKind::DirectSysVInt3(fast_tolower as *const () as usize),
+        "toupper" => FastThunkKind::DirectSysVInt3(fast_toupper as *const () as usize),
         "strcat" => FastThunkKind::DirectSysVInt3(fast_strcat as *const () as usize),
         "strncat" => FastThunkKind::DirectSysVInt3(fast_strncat as *const () as usize),
         "strdup" => FastThunkKind::DirectSysVInt3(fast_strdup as *const () as usize),
@@ -1823,7 +2412,7 @@ mod tests {
 
     #[test]
     fn test_sysv_x64_mem_and_string_thunks() {
-        assert_eq!(sysv_x86_64_thunk_count(), 75);
+        assert_eq!(sysv_x86_64_thunk_count(), 79);
         assert!(lookup_sysv_x86_64_thunk("memcpy@GLIBC_2.14").is_some());
         assert!(lookup_sysv_x86_64_thunk("pow@@GLIBC_2.29").is_some());
         assert!(lookup_sysv_x86_64_thunk("_strlen").is_some());
@@ -2177,5 +2766,168 @@ mod tests {
         assert!(lookup_sysv_x86_64_fast_thunk("pthread_mutex_lock").is_some());
         assert!(lookup_sysv_x86_64_fast_thunk("strtol").is_some());
         assert!(lookup_sysv_x86_64_fast_thunk("strtod").is_none());
+    }
+
+    #[test]
+    fn test_phase70_bcmp_tolower_toupper_sscanf_and_c99_printf_g() {
+        // 1. bcmp (normal + fast thunk alias to memcmp)
+        assert!(lookup_sysv_x86_64_thunk("bcmp").is_some());
+        assert!(lookup_sysv_x86_64_fast_thunk("bcmp").is_some());
+        let mut st = CpuState::default();
+        let a = b"lz4_block";
+        let b = b"lz4_block";
+        let c = b"lz4_blocx";
+        st.regs[REG_RDI as usize] = a.as_ptr() as u64;
+        st.regs[REG_RSI as usize] = b.as_ptr() as u64;
+        st.regs[REG_RDX as usize] = a.len() as u64;
+        (lookup_sysv_x86_64_thunk("bcmp").unwrap())(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize], 0);
+        st.regs[REG_RSI as usize] = c.as_ptr() as u64;
+        (lookup_sysv_x86_64_thunk("bcmp").unwrap())(&mut st);
+        assert_ne!(st.regs[REG_RAX as usize], 0);
+
+        // 2. tolower / toupper (normal + fast, ASCII + EOF)
+        assert!(lookup_sysv_x86_64_fast_thunk("tolower").is_some());
+        assert!(lookup_sysv_x86_64_fast_thunk("toupper").is_some());
+        for (inp, exp_lo, exp_hi) in [
+            (b'A' as i32, b'a' as i32, b'A' as i32),
+            (b'Z' as i32, b'z' as i32, b'Z' as i32),
+            (b'a' as i32, b'a' as i32, b'A' as i32),
+            (b'z' as i32, b'z' as i32, b'Z' as i32),
+            (b'5' as i32, b'5' as i32, b'5' as i32),
+            (-1i32, -1i32, -1i32),
+        ] {
+            st.regs[REG_RDI as usize] = inp as i64 as u64;
+            thunk_x64_tolower(&mut st);
+            assert_eq!(st.regs[REG_RAX as usize] as i32, exp_lo);
+            assert_eq!(fast_tolower(inp as i64 as u64, 0, 0) as i32, exp_lo);
+            st.regs[REG_RDI as usize] = inp as i64 as u64;
+            thunk_x64_toupper(&mut st);
+            assert_eq!(st.regs[REG_RAX as usize] as i32, exp_hi);
+            assert_eq!(fast_toupper(inp as i64 as u64, 0, 0) as i32, exp_hi);
+        }
+
+        // 3. sscanf: cJSON.c:583 `sscanf(number_buffer, "%lg", &test)` + ints/hex/str/char/literals
+        let mut parsed_d: f64 = 0.0;
+        for (s, exp) in [
+            (b"0\0".as_slice(), 0.0f64),
+            (b"123.456\0".as_slice(), 123.456),
+            (b"1e-05\0".as_slice(), 1e-5),
+            (b"1e+20\0".as_slice(), 1e20),
+            (b"-3.141592653589793\0".as_slice(), -3.141592653589793),
+        ] {
+            parsed_d = -999.0;
+            st.regs[REG_RDI as usize] = s.as_ptr() as u64;
+            st.regs[REG_RSI as usize] = b"%lg\0".as_ptr() as u64;
+            st.regs[REG_RDX as usize] = (&mut parsed_d as *mut f64) as u64;
+            thunk_x64_sscanf(&mut st);
+            assert_eq!(st.regs[REG_RAX as usize] as i32, 1);
+            assert_eq!(parsed_d.to_bits(), exp.to_bits());
+        }
+
+        // Multi-item sscanf: %d, %x, %s, %c, %lf, literal match
+        let mut v_i32: i32 = 0;
+        let mut v_u32: u32 = 0;
+        let mut v_str = [0u8; 16];
+        let mut v_ch: u8 = 0;
+        st.regs[REG_RDI as usize] = b"k=-42 0x1aB hello!Z\0".as_ptr() as u64;
+        st.regs[REG_RSI as usize] = b"k=%d %x %5s!%c\0".as_ptr() as u64;
+        st.regs[REG_RDX as usize] = (&mut v_i32 as *mut i32) as u64;
+        st.regs[REG_RCX as usize] = (&mut v_u32 as *mut u32) as u64;
+        st.regs[REG_R8 as usize] = v_str.as_mut_ptr() as u64;
+        st.regs[REG_R9 as usize] = (&mut v_ch as *mut u8) as u64;
+        thunk_x64_sscanf(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize] as i32, 4);
+        assert_eq!(v_i32, -42);
+        assert_eq!(v_u32, 0x1ab);
+        assert_eq!(&v_str[..6], b"hello\0");
+        assert_eq!(v_ch, b'Z');
+
+        // sscanf EOF on empty string
+        st.regs[REG_RDI as usize] = b"   \0".as_ptr() as u64;
+        st.regs[REG_RSI as usize] = b"%lg\0".as_ptr() as u64;
+        st.regs[REG_RDX as usize] = (&mut parsed_d as *mut f64) as u64;
+        thunk_x64_sscanf(&mut st);
+        assert_eq!(st.regs[REG_RAX as usize] as i32, -1);
+
+        // 4. C99 %1.15g / %1.17g / %g / %G / %#g / %e / %E formatting + cJSON 26-byte buffer bound
+        let test_vals: &[f64] = &[
+            0.0,
+            -0.0,
+            1.0,
+            123.456,
+            0.0001,
+            1e-5,
+            1e-100,
+            1e14,
+            1e15,
+            1e20,
+            -3.141592653589793,
+            9.9999999,
+            1.7976931348623157e308,
+        ];
+        let test_fmts: &[&[u8]] = &[
+            b"%1.15g\0",
+            b"%1.17g\0",
+            b"%g\0",
+            b"%G\0",
+            b"%#g\0",
+            b"%.0g\0",
+            b"%.4e\0",
+            b"%.4E\0",
+        ];
+
+        #[cfg(unix)]
+        extern "C" {
+            fn snprintf(
+                s: *mut std::ffi::c_char,
+                n: usize,
+                format: *const std::ffi::c_char,
+                ...
+            ) -> std::ffi::c_int;
+        }
+
+        for &fmt in test_fmts {
+            for &val in test_vals {
+                let mut out_buf = [0u8; 64];
+                st.regs[REG_RDI as usize] = out_buf.as_mut_ptr() as u64;
+                st.regs[REG_RSI as usize] = fmt.as_ptr() as u64;
+                st.xmm[0][0] = val.to_bits();
+                thunk_x64_sprintf(&mut st);
+                let len = st.regs[REG_RAX as usize] as usize;
+                let got = std::str::from_utf8(&out_buf[..len]).expect("utf8");
+                if fmt == b"%1.15g\0" || fmt == b"%1.17g\0" {
+                    assert!(
+                        len <= 25,
+                        "cJSON number_buffer[26] overflow for fmt={} val={val}: '{got}' (len={len})",
+                        std::str::from_utf8(&fmt[..fmt.len() - 1]).unwrap()
+                    );
+                }
+
+                // Also verify format_sysv_varargs matches format_sysv_into_buf identically.
+                let varargs_out = format_sysv_varargs(&st, fmt.as_ptr(), 2);
+                assert_eq!(varargs_out, &out_buf[..len]);
+
+                #[cfg(unix)]
+                {
+                    let mut c_buf = [0u8; 64];
+                    let c_len = unsafe {
+                        snprintf(
+                            c_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                            c_buf.len(),
+                            fmt.as_ptr() as *const std::ffi::c_char,
+                            val,
+                        )
+                    } as usize;
+                    let expected = std::str::from_utf8(&c_buf[..c_len]).expect("c utf8");
+                    assert_eq!(
+                        got,
+                        expected,
+                        "C99 snprintf mismatch for fmt={} val={val:?}",
+                        std::str::from_utf8(&fmt[..fmt.len() - 1]).unwrap()
+                    );
+                }
+            }
+        }
     }
 }

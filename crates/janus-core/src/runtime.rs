@@ -396,13 +396,14 @@ impl ExecutionEngine {
             }
         }
 
-        let (mut region, inlined_calls) = X86Frontend.lift_region_with_opts(
-            code,
-            base_va,
-            entry_va,
-            arch,
-            self.config.enable_inline && self.config.enable_dfe,
-        )?;
+        let (mut region, inlined_calls, discovered_jump_targets) = X86Frontend
+            .lift_region_with_targets(
+                code,
+                base_va,
+                entry_va,
+                arch,
+                self.config.enable_inline && self.config.enable_dfe,
+            )?;
         let mut opt_stats = optimize_region_full(
             &mut region,
             self.config.enable_dfe,
@@ -410,7 +411,7 @@ impl ExecutionEngine {
             self.config.enable_sched,
         );
         opt_stats.inlined_calls = inlined_calls;
-        let mut exit_continuations = Vec::new();
+        let mut exit_continuations = discovered_jump_targets;
         for blk in &region.blocks {
             match blk.term {
                 Terminator::Exit { next_rip, reason }
