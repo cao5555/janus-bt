@@ -2975,6 +2975,7 @@ fn test_phase56_ldp_fp_pairing() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase56_strided_store_8x_and_stride1() {
     use janus_core::ir::{
         AluBinOp, BasicBlock, CondCode, GuestArch, IrInst, IrRegion, MemAddr, MemOrder, Operand,
@@ -3079,6 +3080,7 @@ fn test_phase56_strided_store_8x_and_stride1() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase56_xmm_fill_loop_dczva() {
     use janus_core::ir::{
         AluBinOp, BasicBlock, CondCode, GuestArch, IrInst, IrRegion, MemAddr, SegBase, SimdElem,
@@ -3603,6 +3605,7 @@ fn test_phase58_bittest_tbz_and_bsr_not() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase58_scaled_xmm_fill_loop() {
     use janus_core::backend::arm64::Arm64Backend;
     use janus_core::backend::HostBackend;
@@ -3691,6 +3694,7 @@ fn test_phase58_scaled_xmm_fill_loop() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase59_bitmask_imm_encoding_and_movn_shifted_cmp() {
     use janus_core::backend::arm64::Arm64Backend;
     use janus_core::backend::HostBackend;
