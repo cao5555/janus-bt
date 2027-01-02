@@ -1,4 +1,4 @@
-# Janus (janus) Architecture
+# Janus Architecture
 
 ## Layered Layout
 
