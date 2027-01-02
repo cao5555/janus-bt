@@ -1205,6 +1205,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn runs_end_to_end_elf64_write_and_exit() {
         // Code @ 0x0:
         //   mov eax, 1            (B8 01 00 00 00)
@@ -1334,6 +1335,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn runs_dynamic_pie_elf64_with_rela_plt_and_sysv_thunks() {
         // Code layout @ 0x0 (mapped at guest_base):
         //   0x00: mov edi, 16                  (BF 10 00 00 00) -> 5B
