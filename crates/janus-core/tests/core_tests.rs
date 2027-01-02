@@ -1,3 +1,4 @@
+#![cfg_attr(not(target_arch = "aarch64"), allow(dead_code, unused_imports))]
 use janus_core::backend::arm64::Arm64Backend;
 use janus_core::backend::HostBackend;
 use janus_core::cache::AotCache;
@@ -27,6 +28,7 @@ fn x86_64_loop_bytes() -> Vec<u8> {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_x86_64_loop_and_dfe() {
     let code = x86_64_loop_bytes();
     let mut eng = ExecutionEngine::new(EngineConfig {
@@ -62,6 +64,7 @@ fn test_x86_64_loop_and_dfe() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_multi_function_call_ret_and_ibc_hits() {
     let code = vec![
         // caller @ 0x3000
@@ -100,6 +103,7 @@ fn test_multi_function_call_ret_and_ibc_hits() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_indirect_call_loop_ibc_hits() {
     let code = vec![
         // @ 0x3800 (+0):
@@ -143,6 +147,7 @@ fn test_indirect_call_loop_ibc_hits() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_indirect_call_reg() {
     // mov rbx, 0x5010; call rbx; ret; [pad]; add rax, 42; ret
     let code = vec![
@@ -165,6 +170,7 @@ fn test_indirect_call_reg() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_expanded_x86_64_isa() {
     // neg rax; not rbx; cmp rax, rbx; cmovl rcx, rdx; sete r8b; mov eax, -5; cdq; mov r9d, 2; idiv r9d; ret
     let code = vec![
@@ -242,6 +248,7 @@ impl SyscallHandler for MockIntHandler {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_i386_int80_dispatch_and_resume() {
     let code = vec![
         0xB8, 20, 0, 0, 0,
@@ -284,6 +291,7 @@ fn test_aot_cache_hit() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_mem_load_executes_on_apple_silicon() {
     let buf = [0x1122_3344_5566_7788u64];
     let code = vec![0x48, 0x8B, 0x06, 0xC3];
@@ -301,6 +309,7 @@ fn test_arm64_frontend_invalid_opcode_rejected() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_sse2_scalar_f64_and_ucomisd_branch() {
     // xmm0 = 10.0, xmm1 = 6.0
     // addsd xmm0, xmm1   -> 16.0
@@ -337,6 +346,7 @@ fn test_sse2_scalar_f64_and_ucomisd_branch() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_sse2_packed_128bit_simd() {
     // movups xmm0, [rsi]; movups xmm1, [rdi]; addps xmm0, xmm1; mulps xmm0, xmm1; movups [rdx], xmm0;
     // movups xmm2, [rsi]; paddd xmm2, xmm1; pxor xmm3, xmm3; ret
@@ -369,6 +379,7 @@ fn test_sse2_packed_128bit_simd() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_lse_atomics_cmpxchg_and_xadd() {
     let mut slot: u64 = 100;
     // lock cmpxchg [rdi], rsi  (expects rax==100 -> writes 200, rax stays 100)
@@ -398,6 +409,7 @@ fn test_lse_atomics_cmpxchg_and_xadd() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_rep_movsb_and_rep_stosb() {
     let src = b"Hello janus REP MOVSB!";
     let mut dst = vec![0u8; src.len()];
@@ -424,6 +436,7 @@ fn test_rep_movsb_and_rep_stosb() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_fs_tls_bitscan_rotate_and_indirect_mem_jmp() {
     let tls_block: [u64; 2] = [0x1111_2222_3333_4444, 0xCAFE_BABE_DEAD_BEEF];
     let target_va: u64 = 0xB020;
@@ -457,6 +470,7 @@ fn test_fs_tls_bitscan_rotate_and_indirect_mem_jmp() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_addr_mode_fusion_and_post_index_ldr() {
     let data: [u64; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
     let mut frame: [u64; 4] = [0; 4];
@@ -492,6 +506,7 @@ fn test_addr_mode_fusion_and_post_index_ldr() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_leaf_call_inlining_and_madd_cbz() {
     // caller @ 0xD000:
     //   call callee (0xD010)
@@ -551,6 +566,7 @@ fn test_leaf_call_inlining_and_madd_cbz() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_imm_shift_encoding() {
     // shl rax, 3; shr rbx, 5; sar ecx, 4; xor r8d, r8d; ret
     let code = vec![
@@ -574,6 +590,7 @@ fn test_imm_shift_encoding() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_vec_sum_u64_exact_odd_and_large_lengths() {
     let code = vec![
         0x48, 0x31, 0xC0,       // xor rax, rax
@@ -625,6 +642,7 @@ fn test_vec_sum_u64_exact_odd_and_large_lengths() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_direct_branch_patching_in_jit_arena() {
     let code = vec![
         // caller @ 0x4000
@@ -665,6 +683,7 @@ fn test_direct_branch_patching_in_jit_arena() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_hardware_ras_recursion_and_modified_ret_fallback() {
     // 1. Recursive sum_to_n(rdi) 200 levels deep exercising multi-level (x22, x30) shadow RAS.
     let rec_code = vec![
@@ -727,6 +746,7 @@ fn test_hardware_ras_recursion_and_modified_ret_fallback() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_rep_movs_stos_large_unaligned_and_overlap() {
     let movs_code = vec![0xF3, 0xA4, 0xC3]; // rep movsb; ret
     let stos_code = vec![0xF3, 0xAA, 0xC3]; // rep stosb; ret
@@ -790,6 +810,7 @@ fn test_rep_movs_stos_large_unaligned_and_overlap() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_bswap_imm_rotate_and_8bit_cmp_alu_adc() {
     let byte_mem: u8 = 1;
     // bswap eax; ror ebx, 7; rol ecx, 5; cmp byte ptr [rsi], 1; adc rdx, 10;
@@ -830,6 +851,7 @@ fn test_bswap_imm_rotate_and_8bit_cmp_alu_adc() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_sse2_pshufd_pcmpeq_punpck_and_movd_mem() {
     let word_mem: u32 = 0x0403_0201;
     let code = vec![
@@ -869,6 +891,7 @@ fn test_sse2_pshufd_pcmpeq_punpck_and_movd_mem() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_licm_const_hoist_and_ea_cse() {
     let mut buf = vec![0u32; 8196];
     for (i, v) in buf.iter_mut().enumerate() {
@@ -919,6 +942,7 @@ fn test_licm_const_hoist_and_ea_cse() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_native_thunk_route_memcpy_and_memset() {
     use janus_core::runtime::{thunk_sysv_memcpy, thunk_sysv_memset};
     let src: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(5).wrapping_add(3)).collect();
@@ -961,6 +985,7 @@ fn test_native_thunk_route_memcpy_and_memset() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_strided_store_loop_4x_unroll_exact() {
     // Exact SIEVE1M inner loop shape:
     //   mov byte ptr [rdx + rax], 1; add rdx, rcx; cmp rdx, rdi; jb loop; ret
@@ -1007,6 +1032,7 @@ fn test_strided_store_loop_4x_unroll_exact() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_counted_ne_loop_2x_unroll_and_neg_base_cache() {
     let mut data = vec![0u8; 2048];
     // Place recognizable u32s at offsets 512 (-1536), 1024 (-1024), 1536 (-512) relative to base=2048.
@@ -1048,6 +1074,7 @@ fn test_counted_ne_loop_2x_unroll_and_neg_base_cache() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_ir_and_arm64_instruction_scheduler_hoists_loads() {
     // 4x unrolled SGEMM-style scalar FP multiply-add chain reading disjoint slots.
     let mat_a: [f32; 4] = [1.25, -2.5, 3.75, 0.5];
@@ -1112,6 +1139,7 @@ fn test_ir_and_arm64_instruction_scheduler_hoists_loads() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_scheduler_preserves_flags_movk_bfi_and_aliasing() {
     // Tests:
     // 1. 64-bit MOVZ+MOVK constant materialization (MOVK RMW on rd)
@@ -1207,6 +1235,7 @@ fn assert_valid_x86_64_code(bytes: &[u8]) {
     assert!(count > 0, "empty x86_64 code buffer");
 }
 
+#[cfg(target_arch = "aarch64")]
 fn run_x86_64_sysv_roundtrip(x64_code: &[u8], arm_state: &mut CpuState) {
     // Round-trip execute emitted x86_64 machine code on host via X86Frontend -> Arm64Backend!
     let mut stack = vec![0u8; 8192];
@@ -1235,6 +1264,7 @@ fn run_x86_64_sysv_roundtrip(x64_code: &[u8], arm_state: &mut CpuState) {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_arm64_to_x86_64_roundtrip_alu_loop_and_csel() {
     // ARM64 function @ 0x1000:
     //   pacibsp            (0xD503_237F)
@@ -1299,6 +1329,7 @@ fn test_arm64_to_x86_64_roundtrip_alu_loop_and_csel() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_arm64_to_x86_64_roundtrip_mem_ldp_stp_stack_and_tpidrro() {
     let data: [u64; 6] = [10, 20, 30, 40, 50, 60];
     let mut gstack = vec![0u8; 4096];
@@ -1355,6 +1386,7 @@ fn test_arm64_to_x86_64_roundtrip_mem_ldp_stp_stack_and_tpidrro() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_arm64_to_x86_64_roundtrip_fp_and_neon() {
     let vec_a: [f32; 4] = [1.0, 2.5, -3.0, 4.25];
     let vec_b: [f32; 4] = [2.0, 4.0, 1.5, -2.0];
@@ -1454,6 +1486,7 @@ fn test_arm64_to_x86_64_win64_abi_and_encoding() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_arm64_to_x86_64_roundtrip_csinc_csneg_msub_umulh_udiv_shifted() {
     // Tests real Apple clang -O3 ARM64 idioms:
     //   cmp x0, x1
@@ -1501,6 +1534,7 @@ fn test_arm64_to_x86_64_roundtrip_csinc_csneg_msub_umulh_udiv_shifted() {
     assert_eq!(st.arm64_reg(9) as u32, u32::MAX); // bit 0 of 5 is 1 -> sign-extended -1
 }
 
+#[cfg(target_arch = "aarch64")]
 fn run_x86_64_arena_roundtrip(
     arena_base: *const u8,
     arena_used: usize,
@@ -1537,6 +1571,7 @@ fn run_x86_64_arena_roundtrip(
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_x86_64_runtime_patched_call_ret_shadow_ras_and_ibc_roundtrip() {
     use janus_core::backend::x86_64::verify_x86_64_encoding;
     use janus_core::backend::X86HostAbi;
@@ -1611,6 +1646,7 @@ fn test_x86_64_runtime_patched_call_ret_shadow_ras_and_ibc_roundtrip() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_x86_64_shadow_ras_mismatch_unwinds_cleanly() {
     use janus_core::backend::x86_64::verify_x86_64_encoding;
     use janus_core::backend::X86HostAbi;
@@ -1717,6 +1753,7 @@ fn test_c_ffi_arm64_to_x86_64_win64_and_sysv() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_x86_64_hot_register_remapping_eliminates_spills_and_preserves_caller_regs() {
     use janus_core::backend::x86_64::verify_x86_64_encoding;
     use janus_core::backend::X86HostAbi;
@@ -1795,6 +1832,7 @@ fn test_x86_64_hot_register_remapping_eliminates_spills_and_preserves_caller_reg
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_x86_64_avx2_and_fma3_vex_encoding_and_roundtrip_sse2() {
     use janus_core::backend::x86_64::verify_x86_64_encoding;
     use janus_core::backend::X86HostAbi;
@@ -1912,6 +1950,7 @@ fn test_x86_64_avx2_and_fma3_vex_encoding_and_roundtrip_sse2() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_arm64_to_x86_64_neon_movi_ushr_mla_umull_xtn_uaddw_scvtf_rev64_ext_tbl_roundtrip() {
     use janus_core::backend::x86_64::verify_x86_64_encoding;
     use janus_core::backend::X86HostAbi;
@@ -2030,6 +2069,7 @@ fn test_arm64_to_x86_64_neon_movi_ushr_mla_umull_xtn_uaddw_scvtf_rev64_ext_tbl_r
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_mov_rotate_and_alu3_fusion_and_stp_q_pairing() {
     use janus_core::ir::{AluBinOp, CondCode, IrInst, MemAddr, MemOrder, Operand, SegBase, Terminator, Width};
     use janus_core::opt::optimize_region_full;
@@ -2159,6 +2199,7 @@ fn test_mov_rotate_and_alu3_fusion_and_stp_q_pairing() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase51_zero_idioms_shifted_alu_fusion_licm_base_disp_and_push_pop_pair() {
     use janus_core::backend::arm64::Arm64Backend;
     use janus_core::backend::HostBackend;
@@ -2319,6 +2360,7 @@ fn test_phase51_zero_idioms_shifted_alu_fusion_licm_base_disp_and_push_pop_pair(
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase52_x86_64_cold_eviction_sib_addressing_and_lean_shifted_alu() {
     use janus_core::backend::x86_64::verify_x86_64_encoding;
     use janus_core::backend::X86HostAbi;
@@ -2408,6 +2450,7 @@ fn test_phase52_x86_64_cold_eviction_sib_addressing_and_lean_shifted_alu() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase53_x86_64_imm_alu_cmp_lea_and_commutative_dst_eq_rhs() {
     use janus_core::backend::x86_64::verify_x86_64_encoding;
     use janus_core::backend::X86HostAbi;
@@ -2456,6 +2499,7 @@ fn test_phase53_x86_64_imm_alu_cmp_lea_and_commutative_dst_eq_rhs() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase54_bt_cvtdq2pd_pmovmskb_and_unpckpd() {
     let code: Vec<u8> = vec![
         // mov eax, 0x0000_0000
@@ -2620,6 +2664,7 @@ fn test_phase55_arm64_to_x86_64_real_c_app_ops() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase55_nbody64_init_and_ops_runtime() {
     use janus_core::backend::X86HostAbi;
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
@@ -2804,6 +2849,7 @@ fn test_phase55_nbody64_init_and_ops_runtime() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase56_xmm_perm_chains_and_tbl() {
     use janus_core::ir::{IrInst, IrRegion, GuestArch, SimdElem, Width, XmmSrc};
     use janus_core::opt::optimize_region_full;
@@ -2879,6 +2925,7 @@ fn test_phase56_xmm_perm_chains_and_tbl() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase56_ldp_fp_pairing() {
     use janus_core::ir::GuestArch;
     use janus_core::state::{CpuState, REG_RAX, REG_RCX};
@@ -3142,6 +3189,7 @@ fn test_phase56_xmm_fill_loop_dczva() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase57_fp_peepholes_and_slp_f64_sqrt_div() {
     use janus_core::ir::GuestArch;
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
@@ -3244,6 +3292,7 @@ fn test_phase57_fp_peepholes_and_slp_f64_sqrt_div() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase57_hoisted_base_disps_alu_mem_and_store() {
     use janus_core::ir::GuestArch;
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
@@ -3305,6 +3354,7 @@ fn test_phase57_hoisted_base_disps_alu_mem_and_store() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase58_switch_table_lifted_and_exact() {
     use janus_core::ir::{GuestArch, Terminator};
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
@@ -3386,6 +3436,7 @@ fn test_phase58_switch_table_lifted_and_exact() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase58_bitmask_imm_and_b8_cmp_test_exact() {
     use janus_core::backend::arm64::Arm64Backend;
     use janus_core::backend::HostBackend;
@@ -3488,6 +3539,7 @@ fn test_phase58_bitmask_imm_and_b8_cmp_test_exact() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase58_bittest_tbz_and_bsr_not() {
     use janus_core::ir::GuestArch;
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
@@ -3706,6 +3758,7 @@ fn test_phase59_bitmask_imm_encoding_and_movn_shifted_cmp() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase59_fast_b8_alu_zext_ldrsw_test_tbz_and_multiblock_licm() {
     use janus_core::ir::GuestArch;
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
@@ -3799,6 +3852,7 @@ fn test_phase59_fast_b8_alu_zext_ldrsw_test_tbz_and_multiblock_licm() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase60_arm64_2slot_pic_mono_bi_megamorphic() {
     use janus_core::ir::GuestArch;
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
@@ -3857,6 +3911,7 @@ fn test_phase60_arm64_2slot_pic_mono_bi_megamorphic() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase60_whole_binary_aot_bundle_roundtrip() {
     use janus_core::cache::AotBundle;
     use janus_core::ir::GuestArch;
@@ -3965,6 +4020,7 @@ fn test_phase60_x64_bmi2_direct_xmm_movsx_tbz_and_pic() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase61_aot_bundle_follows_syscall_continuations() {
     use janus_core::cache::AotBundle;
     use janus_core::runtime::{EngineConfig, ExecutionEngine, SyscallHandler};
@@ -4107,6 +4163,7 @@ fn test_phase61_x64_runtime_preload_aot_bundle_and_skip_pic_slot() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase62_relocatable_arm64_aot_bundle_aslr_shift() {
     use janus_core::cache::AotBundle;
     use janus_core::runtime::{EngineConfig, ExecutionEngine, SyscallHandler};
@@ -4274,6 +4331,7 @@ fn test_phase62_relocatable_x64_aot_bundle_and_ffi_v3_runtime() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase63_endbr64_and_indirect_mem_branch_2slot_pic() {
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
     use janus_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
@@ -4324,6 +4382,7 @@ fn test_phase63_endbr64_and_indirect_mem_branch_2slot_pic() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase64_inline_arm64_thunk_trampoline_zero_exits() {
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
     use janus_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
@@ -4365,6 +4424,7 @@ fn test_phase64_inline_arm64_thunk_trampoline_zero_exits() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase64_indirect_call_shadow_ras_and_7word_call_pic() {
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
     use janus_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSI, REG_RSP, SENTINEL_RETURN_VA};
@@ -4409,6 +4469,7 @@ fn test_phase64_indirect_call_shadow_ras_and_7word_call_pic() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase65_fast_direct_abi_and_inline_sqrt_trampoline() {
     use janus_core::runtime::{EngineConfig, ExecutionEngine, FastThunkKind};
     use janus_core::state::{CpuState, REG_RAX, REG_RDI, REG_RSP, SENTINEL_RETURN_VA};
@@ -4500,6 +4561,7 @@ fn test_phase65_fast_direct_abi_and_inline_sqrt_trampoline() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase66_pure_leaf_bl_zero_load_entry_and_vtable4() {
     use janus_core::backend::arm64::Arm64Backend;
     use janus_core::caps::TargetCaps;
@@ -4618,6 +4680,7 @@ fn test_phase66_x64_inline_arm64_thunk_trampoline_win64_and_sysv() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase67_call_ibc_offset_and_polymorphic_promote() {
     use janus_core::backend::X86HostAbi;
     use janus_core::ir::GuestArch;
@@ -4690,6 +4753,7 @@ fn test_phase67_call_ibc_offset_and_polymorphic_promote() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase67_store_high_byte_ch_to_mem() {
     use janus_core::ir::GuestArch;
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
@@ -4716,6 +4780,7 @@ fn test_phase67_store_high_byte_ch_to_mem() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase67_cbz_fusion_preserves_live_flags_for_three_way_branch() {
     use janus_core::ir::GuestArch;
     use janus_core::opt::optimize_region_full;
@@ -4762,6 +4827,7 @@ fn test_phase67_cbz_fusion_preserves_live_flags_for_three_way_branch() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase68_multiblock_memory_pure_rsp_leaf_and_zero_push_call() {
     use janus_core::backend::arm64::Arm64Backend;
     use janus_core::backend::CompileOpts;
@@ -4849,6 +4915,7 @@ fn test_phase68_noreturn_call_zero_padding_fallthrough() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase69_alumem_fast_path_and_return_dfe_and_16b_leaf_align() {
     use janus_core::backend::arm64::Arm64Backend;
     use janus_core::backend::CompileOpts;
@@ -4917,6 +4984,7 @@ fn test_phase69_alumem_fast_path_and_return_dfe_and_16b_leaf_align() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn test_phase69_xmm_shift_reg_runtime() {
     use janus_core::ir::GuestArch;
     use janus_core::runtime::{EngineConfig, ExecutionEngine};
